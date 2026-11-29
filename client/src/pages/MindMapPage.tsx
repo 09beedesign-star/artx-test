@@ -44,8 +44,8 @@ import { toast } from "sonner";
 import { callLLM } from "@/lib/ai";
 import { readCreationHistory, type CreationHistoryRecord } from "@/lib/creation-history";
 import { communityAuthHeaders } from "@/lib/community-client";
-import { ECOMMERCE_TEMPLATES } from "@/data/ecommerce-canvas-templates";
-import { CANVAS_SIZE_TEMPLATES, CANVAS_SIZE_TPL_CATEGORIES, type CanvasSizeTpl } from "@/data/canvas-size-templates";
+import { fetchInspirationFeed, type InspirationFeedItem } from "@/lib/inspiration-feed";
+import { CREATION_HISTORY_TAG_COLORS } from "@/lib/creation-history-tags";
 
 // ─── 数据结构 ──────────────────────────────────────────────────────────────
 
@@ -354,18 +354,12 @@ export default function MindMapPage() {
 
   // 引入创意图弹窗
   const [showImportPanel, setShowImportPanel] = useState(false);
-  const [importCategory, setImportCategory] = useState<"local" | "history" | "template" | "community" | "canvas-size">("history");
-  const [importSelected, setImportSelected] = useState<Set<string>>(new Set());
-  const [importTagFilter, setImportTagFilter] = useState<string>("");
-  const [importEditMode, setImportEditMode] = useState(false);
-  const [importSortBy, setImportSortBy] = useState<"time" | "tag">("time");
-  const [showPublishModal, setShowPublishModal] = useState(false);
-  const [publishImages, setPublishImages] = useState<string[]>([]);
-  const [canvasSizeCategoryFilter, setCanvasSizeCategoryFilter] = useState<string>("all");
+  const [importCategory, setImportCategory] = useState<"local" | "history" | "template" | "community">("history");
   
   // 实际数据源
   const [creationHistoryRecords, setCreationHistoryRecords] = useState<CreationHistoryRecord[]>([]);
   const [communityPosts, setCommunityPosts] = useState<Array<{ id: string; imageUrl: string; title?: string; prompt?: string }>>([]);
+  const [inspirationItems, setInspirationItems] = useState<InspirationFeedItem[]>([]);
   
   // 灵感模板分页
   const [templatePage, setTemplatePage] = useState(1);
@@ -697,6 +691,16 @@ export default function MindMapPage() {
         // 加载创作历史
         const records = await readCreationHistory(user.id);
         setCreationHistoryRecords(records);
+      } else if (importCategory === "template") {
+        // 加载灵感模板(来自左侧边栏灵感模板页面的真实数据源)
+        try {
+          const controller = new AbortController();
+          const items = await fetchInspirationFeed(controller.signal, 900);
+          setInspirationItems(items);
+        } catch (error) {
+          console.error("Failed to load inspiration feed:", error);
+          setInspirationItems([]);
+        }
       } else if (importCategory === "community") {
         // 加载社区作品
         try {
@@ -717,13 +721,12 @@ export default function MindMapPage() {
           console.error("Failed to load community posts:", error);
         }
       }
-      // template 使用静态数据 ECOMMERCE_TEMPLATES，无需异步加载
     }
     
     void loadData();
   }, [showImportPanel, importCategory, user?.id]);
 
-  // 根据 importCategory 计算图片数据和映射表（用于批处理操作）
+  // 根据 importCategory 计算图片数据和映射表
   const { importItems, imageMap, totalTemplates, hasMoreTemplates } = useMemo(() => {
     const TAGS = ["UI", "插画", "海报", "图标", "背景"];
     let items: Array<{ imgId: string; label: string; tag: string; imgSrc: string; width?: number; height?: number; note?: string }> = [];
@@ -734,39 +737,22 @@ export default function MindMapPage() {
       items = creationHistoryRecords.map((record, i) => ({
         imgId: record.id,
         label: record.projectName || `创意-${i + 1}`,
-        // tagIds 是 TagColorId[] (字符串)，直接用索引 i 轮转分配标签
         tag: TAGS[i % TAGS.length],
         imgSrc: record.src,
       }));
     } else if (importCategory === "template") {
-      // 灵感模板分页：50 张一批次
-      total = ECOMMERCE_TEMPLATES.length;
+      // 灵感模板分页：50 张一批次（来自左侧边栏灵感模板页面的真实数据源）
+      total = inspirationItems.length;
       const startIdx = (templatePage - 1) * TEMPLATES_PER_PAGE;
       const endIdx = startIdx + TEMPLATES_PER_PAGE;
       hasMore = endIdx < total;
       
-      const pageTemplates = ECOMMERCE_TEMPLATES.slice(startIdx, endIdx);
-      items = pageTemplates.map((tpl, i) => ({
-        imgId: `tpl-${tpl.id}`,
-        label: tpl.name,
-        tag: TAGS[i % TAGS.length],
-        // 使用模板 ID 作为 seed 生成一致的缩略图
-        imgSrc: `https://picsum.photos/seed/ecom-${tpl.id}/400/300`,
-      }));
-    } else if (importCategory === "canvas-size") {
-      // 尺寸模板：根据分类过滤
-      const filteredTemplates = canvasSizeCategoryFilter === "all" 
-        ? CANVAS_SIZE_TEMPLATES 
-        : CANVAS_SIZE_TEMPLATES.filter(t => t.categoryId === canvasSizeCategoryFilter);
-      
-      items = filteredTemplates.map((tpl, i) => ({
-        imgId: `size-${tpl.id}`,
-        label: tpl.name,
-        tag: tpl.note || tpl.categoryId,
-        imgSrc: "", // 空白占位符，导入时会创建空白节点
-        width: tpl.width,
-        height: tpl.height,
-        note: tpl.note,
+      const pageItems = inspirationItems.slice(startIdx, endIdx);
+      items = pageItems.map((item, i) => ({
+        imgId: item.imageUrl, // 使用 imageUrl 作为唯一 ID
+        label: item.title,
+        tag: item.group || TAGS[i % TAGS.length],
+        imgSrc: item.imageUrl,
       }));
     } else if (importCategory === "community") {
       items = communityPosts.map((post, i) => ({
@@ -795,7 +781,7 @@ export default function MindMapPage() {
       totalTemplates: total,
       hasMoreTemplates: hasMore,
     };
-  }, [importCategory, creationHistoryRecords, communityPosts, canvasSizeCategoryFilter, templatePage]);
+  }, [importCategory, creationHistoryRecords, communityPosts, inspirationItems, templatePage]);
 
   const resetView = useCallback(() => {
     setZoom(1);
@@ -1052,7 +1038,6 @@ export default function MindMapPage() {
               {([
                 { key: "history", label: "创意历史", icon: "🕐" },
                 { key: "template", label: "灵感模板", icon: "✨" },
-                { key: "canvas-size", label: "画布尺寸", icon: "📐" },
                 { key: "community", label: "设计社区", icon: "🌐" },
                 { key: "local", label: "本地上传", icon: "📂" },
               ] as const).map(({ key, label, icon }) => (
@@ -1092,164 +1077,12 @@ export default function MindMapPage() {
                 style={{ borderBottom: `1px solid ${dark ? "#3f3f46" : "#e4e4e7"}` }}
               >
                 <div className="flex items-center gap-2 flex-1">
-                  {/* 画布尺寸分类过滤 */}
-                  {importCategory === "canvas-size" && (
-                    <select
-                      className="text-xs px-2 py-1"
-                      style={{
-                        borderRadius: 6,
-                        background: dark ? "#27272a" : "#f4f4f5",
-                        border: `1px solid ${dark ? "#52525b" : "#d4d4d8"}`,
-                        color: textClr,
-                        outline: "none",
-                        minWidth: 140,
-                      }}
-                      value={canvasSizeCategoryFilter}
-                      onChange={(e) => setCanvasSizeCategoryFilter(e.target.value)}
-                    >
-                      {CANVAS_SIZE_TPL_CATEGORIES.map((cat) => (
-                        <option key={cat.id} value={cat.id}>{cat.label}</option>
-                      ))}
-                    </select>
-                  )}
-                  
-                  {/* 其他分类的标签筛选 */}
-                  {importCategory !== "canvas-size" && (
-                    <input
-                      className="text-xs px-2 py-1"
-                      style={{
-                        borderRadius: 6,
-                        background: dark ? "#27272a" : "#f4f4f5",
-                        border: `1px solid ${dark ? "#52525b" : "#d4d4d8"}`,
-                        color: textClr,
-                        outline: "none",
-                        maxWidth: 140,
-                      }}
-                      placeholder="标签筛选…"
-                      value={importTagFilter}
-                      onChange={(e) => setImportTagFilter(e.target.value)}
-                    />
-                  )}
-                  
-                  {importCategory !== "local" && importCategory !== "canvas-size" && (
-                    <select
-                      className="text-xs px-2 py-1"
-                      style={{
-                        borderRadius: 6,
-                        background: dark ? "#27272a" : "#f4f4f5",
-                        border: `1px solid ${dark ? "#52525b" : "#d4d4d8"}`,
-                        color: textClr,
-                        outline: "none",
-                      }}
-                      value={importSortBy}
-                      onChange={(e) => setImportSortBy(e.target.value as "time" | "tag")}
-                    >
-                      <option value="time">按时间排序</option>
-                      <option value="tag">按标签排序</option>
-                    </select>
-                  )}
+                  {/* 预留工具栏位置 */}
                 </div>
                 <div className="flex items-center gap-2">
-                  {importCategory !== "local" && (
-                    <button
-                      onClick={() => {
-                        setImportEditMode((v) => !v);
-                        setImportSelected(new Set());
-                      }}
-                      className="flex items-center justify-center transition-colors"
-                      style={{
-                        width: 28,
-                        height: 28,
-                        borderRadius: 6,
-                        background: importEditMode ? "#6366f1" : "transparent",
-                        color: importEditMode ? "#fff" : textClr,
-                        border: `1px solid ${importEditMode ? "#6366f1" : (dark ? "#52525b" : "#d4d4d8")}`,
-                        cursor: "pointer",
-                      }}
-                      title={importEditMode ? "退出编辑" : "编辑"}
-                    >
-                      <Edit3 size={13} />
-                    </button>
-                  )}
-                  {importEditMode && importSelected.size > 0 && (
-                    <>
-                      <button
-                        onClick={() => {
-                          importSelected.forEach((imgId) => {
-                            const item = imageMap.get(imgId);
-                            if (item) {
-                              const newNode: MindMapNode = {
-                                id: uid(),
-                                label: item.label,
-                                children: [],
-                                imageUrl: item.imgSrc,
-                              };
-                              setRoot((r) => mapNode(r, "root", (n) => ({ ...n, children: [...n.children, newNode] })));
-                            }
-                          });
-                          setImportSelected(new Set());
-                          setShowImportPanel(false);
-                          setImportEditMode(false);
-                          toast.success(`已导入 ${importSelected.size} 张到画布`);
-                        }}
-                        className="text-xs px-2 py-1"
-                        style={{
-                          borderRadius: 6,
-                          background: "#6366f1",
-                          color: "#fff",
-                          border: "none",
-                          cursor: "pointer",
-                        }}
-                      >
-                        导入画布
-                      </button>
-                      <button
-                        onClick={() => {
-                          importSelected.forEach((imgId) => {
-                            const item = imageMap.get(imgId);
-                            if (item) {
-                              const link = document.createElement("a");
-                              link.href = item.imgSrc;
-                              link.download = `${item.label}.jpg`;
-                              link.click();
-                            }
-                          });
-                          toast.success(`已下载 ${importSelected.size} 张图片`);
-                        }}
-                        className="text-xs px-2 py-1"
-                        style={{
-                          borderRadius: 6,
-                          background: dark ? "#3f3f46" : "#f4f4f5",
-                          color: textClr,
-                          border: `1px solid ${dark ? "#52525b" : "#d4d4d8"}`,
-                          cursor: "pointer",
-                        }}
-                      >
-                        下载
-                      </button>
-                      <button
-                        onClick={() => {
-                          setShowPublishModal(true);
-                          setPublishImages(Array.from(importSelected));
-                        }}
-                        className="text-xs px-2 py-1"
-                        style={{
-                          borderRadius: 6,
-                          background: dark ? "#3f3f46" : "#f4f4f5",
-                          color: textClr,
-                          border: `1px solid ${dark ? "#52525b" : "#d4d4d8"}`,
-                          cursor: "pointer",
-                        }}
-                      >
-                        发布到社区
-                      </button>
-                    </>
-                  )}
                   <button
                     onClick={() => {
                       setShowImportPanel(false);
-                      setImportSelected(new Set());
-                      setImportEditMode(false);
                     }}
                     style={{
                       background: "transparent",
@@ -1318,36 +1151,16 @@ export default function MindMapPage() {
                       const TAGS = ["UI", "插画", "海报", "图标", "背景"];
                       
                       // 使用预计算的 importItems
-                      let items = [...importItems];
-                      
-                      // 筛选
-                      items = items.filter(({ tag, label }) =>
-                        !importTagFilter || tag.includes(importTagFilter) || label.includes(importTagFilter)
-                      );
-
-                      // 按标签排序
-                      if (importSortBy === "tag") {
-                        items.sort((a, b) => TAGS.indexOf(a.tag) - TAGS.indexOf(b.tag));
-                      }
+                      const items = importItems;
 
                       return items.map(({ imgId, label, tag, imgSrc }) => {
-                        const isChosen = importSelected.has(imgId);
                         return (
                           <div
                             key={imgId}
-                            onClick={() => {
-                              if (importEditMode) {
-                                setImportSelected((prev) => {
-                                  const next = new Set(prev);
-                                  isChosen ? next.delete(imgId) : next.add(imgId);
-                                  return next;
-                                });
-                              }
-                            }}
-                            className="flex flex-col cursor-pointer"
+                            className="flex flex-col"
                             style={{
                               borderRadius: 6,
-                              border: `2px solid ${isChosen && importEditMode ? "#6366f1" : "transparent"}`,
+                              border: "2px solid transparent",
                               overflow: "hidden",
                               position: "relative",
                             }}
@@ -1361,63 +1174,46 @@ export default function MindMapPage() {
                                 alt={label}
                                 style={{ width: "100%", aspectRatio: "10/7", objectFit: "cover", display: "block" }}
                               />
-                              {/* 编辑模式选中遮罩 */}
-                              {importEditMode && isChosen && (
-                                <div style={{
-                                  position: "absolute", inset: 0,
-                                  background: "rgba(99,102,241,0.35)",
-                                  display: "flex", alignItems: "center", justifyContent: "center",
-                                }}>
-                                  <div style={{
-                                    width: 18, height: 18, borderRadius: "50%",
-                                    background: "#6366f1", border: "2px solid #fff",
-                                    display: "flex", alignItems: "center", justifyContent: "center",
-                                    fontSize: 11, color: "#fff", fontWeight: "bold",
-                                  }}>✓</div>
-                                </div>
-                              )}
-                              {/* hover 导入到画布按钮（非编辑模式） */}
-                              {!importEditMode && (
-                                <div style={{
-                                  position: "absolute", inset: 0,
-                                  background: "rgba(0,0,0,0.5)",
-                                  display: "flex", alignItems: "center", justifyContent: "center",
-                                  opacity: 0,
-                                  transition: "opacity 0.15s",
-                                }}
-                                  className="import-hover-overlay"
-                                  onMouseEnter={(e) => { (e.currentTarget as HTMLDivElement).style.opacity = "1"; }}
-                                  onMouseLeave={(e) => { (e.currentTarget as HTMLDivElement).style.opacity = "0"; }}
+                              {/* hover 导入到画布按钮 */}
+                              <div style={{
+                                position: "absolute", inset: 0,
+                                background: "rgba(0,0,0,0.5)",
+                                display: "flex", alignItems: "center", justifyContent: "center",
+                                opacity: 0,
+                                transition: "opacity 0.15s",
+                              }}
+                                className="import-hover-overlay"
+                                onMouseEnter={(e) => { (e.currentTarget as HTMLDivElement).style.opacity = "1"; }}
+                                onMouseLeave={(e) => { (e.currentTarget as HTMLDivElement).style.opacity = "0"; }}
+                              >
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const newNode: MindMapNode = {
+                                      id: uid(),
+                                      label,
+                                      children: [],
+                                      imageUrl: imgSrc,
+                                    };
+                                    setRoot((r) => mapNode(r, "root", (n) => ({ ...n, children: [...n.children, newNode] })));
+                                    setShowImportPanel(false);
+                                    toast.success("已导入到画布");
+                                  }}
+                                  style={{
+                                    background: "rgba(255,255,255,0.95)",
+                                    color: "#18181b",
+                                    border: "none",
+                                    borderRadius: 4,
+                                    padding: "3px 7px",
+                                    fontSize: 10,
+                                    cursor: "pointer",
+                                    fontWeight: 500,
+                                    whiteSpace: "nowrap",
+                                  }}
                                 >
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      const newNode: MindMapNode = {
-                                        id: uid(),
-                                        label,
-                                        children: [],
-                                        imageUrl: imgSrc,
-                                      };
-                                      setRoot((r) => mapNode(r, "root", (n) => ({ ...n, children: [...n.children, newNode] })));
-                                      setShowImportPanel(false);
-                                      toast.success("已导入到画布");
-                                    }}
-                                    style={{
-                                      background: "rgba(255,255,255,0.95)",
-                                      color: "#18181b",
-                                      border: "none",
-                                      borderRadius: 4,
-                                      padding: "3px 7px",
-                                      fontSize: 10,
-                                      cursor: "pointer",
-                                      fontWeight: 500,
-                                      whiteSpace: "nowrap",
-                                    }}
-                                  >
-                                    导入到画布
-                                  </button>
-                                </div>
-                              )}
+                                  导入到画布
+                                </button>
+                              </div>
                             </div>
 
                             {/* 图片信息 + 下载按钮 */}
@@ -1494,188 +1290,6 @@ export default function MindMapPage() {
         )}
 
         {/* 发布到社区弹窗 */}
-        {showPublishModal && (
-          <div
-            className="absolute inset-0 z-30 flex items-center justify-center"
-            style={{ background: "rgba(0,0,0,0.6)" }}
-            onClick={() => {
-              setShowPublishModal(false);
-              setPublishImages([]);
-            }}
-          >
-            <div
-              className="flex flex-col gap-3 p-4"
-              style={{
-                width: 480,
-                maxHeight: "80vh",
-                borderRadius: 12,
-                background: dark ? "#1c1c1f" : "#ffffff",
-                border: `1px solid ${dark ? "#3f3f46" : "#e4e4e7"}`,
-                boxShadow: dark ? "0 24px 64px rgba(0,0,0,0.7)" : "0 16px 48px rgba(0,0,0,0.2)",
-              }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold" style={{ color: textClr }}>发布到社区</span>
-                <button
-                  onClick={() => {
-                    setShowPublishModal(false);
-                    setPublishImages([]);
-                  }}
-                  style={{
-                    background: "transparent",
-                    border: "none",
-                    cursor: "pointer",
-                    color: dark ? "#71717a" : "#a1a1aa",
-                    fontSize: 16,
-                  }}
-                >✕</button>
-              </div>
-
-              {/* 图片上传区（最多 6 张） */}
-              <div
-                style={{
-                  borderRadius: 8,
-                  border: `2px dashed ${dark ? "#52525b" : "#d4d4d8"}`,
-                  background: dark ? "#18181b" : "#f9fafb",
-                  padding: 12,
-                  minHeight: 160,
-                }}
-              >
-                <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
-                  {Array.from({ length: 6 }, (_, idx) => {
-                    const imgId = publishImages[idx];
-                    return (
-                      <div
-                        key={idx}
-                        style={{
-                          aspectRatio: "1",
-                          borderRadius: 6,
-                          background: dark ? "#27272a" : "#e4e4e7",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          position: "relative",
-                          overflow: "hidden",
-                        }}
-                      >
-                        {imgId ? (
-                          <>
-                            <img
-                              src={`https://picsum.photos/seed/${imgId}/140/140`}
-                              alt=""
-                              style={{ width: "100%", height: "100%", objectFit: "cover" }}
-                            />
-                            <button
-                              onClick={() => {
-                                setPublishImages((prev) => prev.filter((_, i) => i !== idx));
-                              }}
-                              style={{
-                                position: "absolute",
-                                top: 2,
-                                right: 2,
-                                width: 18,
-                                height: 18,
-                                borderRadius: "50%",
-                                background: "rgba(0,0,0,0.6)",
-                                color: "#fff",
-                                border: "none",
-                                cursor: "pointer",
-                                fontSize: 10,
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "center",
-                              }}
-                            >✕</button>
-                          </>
-                        ) : (
-                          <label
-                            style={{
-                              cursor: publishImages.length >= 6 ? "not-allowed" : "pointer",
-                              width: "100%",
-                              height: "100%",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              opacity: publishImages.length >= 6 ? 0.4 : 1,
-                            }}
-                          >
-                            <Plus size={20} style={{ color: dark ? "#71717a" : "#a1a1aa" }} />
-                            {publishImages.length < 6 && (
-                              <input
-                                type="file"
-                                accept="image/*"
-                                multiple
-                                style={{ display: "none" }}
-                                onChange={(e) => {
-                                  const files = Array.from(e.target.files || []);
-                                  const remaining = 6 - publishImages.length;
-                                  if (files.length > remaining) {
-                                    toast.error(`单次发布不能超过 6 张，当前还可添加 ${remaining} 张`);
-                                    return;
-                                  }
-                                  const newIds = files.map((_, i) => `upload-${Date.now()}-${i}`);
-                                  setPublishImages((prev) => [...prev, ...newIds]);
-                                  e.target.value = "";
-                                }}
-                              />
-                            )}
-                          </label>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-                {publishImages.length >= 6 && (
-                  <p
-                    className="text-xs mt-2"
-                    style={{ color: "#ef4444", textAlign: "center" }}
-                  >单次发布不能超过 6 张</p>
-                )}
-              </div>
-
-              {/* 底部操作 */}
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  onClick={() => {
-                    setShowPublishModal(false);
-                    setPublishImages([]);
-                  }}
-                  className="text-sm px-4 py-2"
-                  style={{
-                    borderRadius: 8,
-                    background: "transparent",
-                    color: textClr,
-                    border: `1px solid ${dark ? "#52525b" : "#d4d4d8"}`,
-                    cursor: "pointer",
-                  }}
-                >取消</button>
-                <button
-                  onClick={() => {
-                    if (publishImages.length === 0) {
-                      toast.error("请至少选择 1 张图片");
-                      return;
-                    }
-                    toast.success(`已发布 ${publishImages.length} 张图片到社区`);
-                    setShowPublishModal(false);
-                    setPublishImages([]);
-                    setImportSelected(new Set());
-                    setImportEditMode(false);
-                  }}
-                  disabled={publishImages.length === 0}
-                  className="text-sm px-4 py-2"
-                  style={{
-                    borderRadius: 8,
-                    background: publishImages.length > 0 ? "#6366f1" : (dark ? "#52525b" : "#d4d4d8"),
-                    color: publishImages.length > 0 ? "#fff" : (dark ? "#71717a" : "#a1a1aa"),
-                    border: "none",
-                    cursor: publishImages.length > 0 ? "pointer" : "not-allowed",
-                  }}
-                >发布</button>
-              </div>
-            </div>
-          </div>
-        )}
         <svg
           ref={svgRef}
           className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing"
