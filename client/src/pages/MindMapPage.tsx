@@ -31,6 +31,7 @@ import {
   Download,
   Edit3,
   FileImage,
+  FileText,
   Loader2,
   Maximize2,
   Palette,
@@ -64,6 +65,8 @@ export type MindMapNode = {
   edgeStyle?: "solid" | "dashed";
   /** 图片节点：base64 或 object URL */
   imageUrl?: string;
+  /** 图片节点的文案描述 */
+  description?: string;
 };
 
 type LayoutNode = MindMapNode & {
@@ -76,7 +79,9 @@ type LayoutNode = MindMapNode & {
 
 const NODE_W = 140;
 const NODE_H = 36;
-const NODE_IMAGE_H = 120; // 图片节点高度
+const NODE_IMAGE_H = 120; // 图片节点高度(无描述时)
+const NODE_IMAGE_DESC_H = 160; // 图片节点高度(有描述时: 图片100 + label20 + description40)
+const DESC_MAX_LENGTH = 2000; // 描述最大字符数
 const H_GAP = 80;
 const V_GAP = 12;
 
@@ -99,7 +104,8 @@ function layoutTree(
   startY: number,
 ): { nodes: LayoutNode[]; height: number } {
   const x = depth * (NODE_W + H_GAP);
-  const nodeH = node.imageUrl ? NODE_IMAGE_H : NODE_H;
+  const hasDescription = node.imageUrl && node.description;
+  const nodeH = node.imageUrl ? (hasDescription ? NODE_IMAGE_DESC_H : NODE_IMAGE_H) : NODE_H;
 
   if (node.collapsed || node.children.length === 0) {
     return {
@@ -256,16 +262,18 @@ type ContextMenuProps = {
   y: number;
   nodeId: string;
   isRoot: boolean;
+  hasImage: boolean;
   dark: boolean;
   onAddChild: () => void;
   onDelete: () => void;
   onCopy: () => void;
+  onEditDescription: () => void;
   onClose: () => void;
 };
 
 const ContextMenu = ({
-  x, y, isRoot, dark,
-  onAddChild, onDelete, onCopy, onClose,
+  x, y, isRoot, hasImage, dark,
+  onAddChild, onDelete, onCopy, onEditDescription, onClose,
 }: ContextMenuProps) => {
   const bg = dark ? "#27272a" : "#ffffff";
   const border = dark ? "#3f3f46" : "#e4e4e7";
@@ -296,6 +304,9 @@ const ContextMenu = ({
     >
       <ContextMenuItem icon={<Plus size={13} />} label="创建子节点" color={text} onClick={() => { onAddChild(); onClose(); }} />
       <ContextMenuItem icon={<Copy size={13} />} label="复制节点" color={text} onClick={() => { onCopy(); onClose(); }} disabled={isRoot} />
+      {hasImage && (
+        <ContextMenuItem icon={<FileText size={13} />} label="编辑描述" color={text} onClick={() => { onEditDescription(); onClose(); }} />
+      )}
       <div style={{ borderTop: `1px solid ${border}`, margin: "3px 0" }} />
       <ContextMenuItem icon={<Trash2 size={13} />} label="删除节点" color={isRoot ? "#a1a1aa" : "#ef4444"} onClick={() => { onDelete(); onClose(); }} disabled={isRoot} />
     </div>
@@ -345,6 +356,10 @@ export default function MindMapPage() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingLabel, setEditingLabel] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // 编辑描述状态
+  const [editingDescId, setEditingDescId] = useState<string | null>(null);
+  const [editingDescription, setEditingDescription] = useState("");
 
   // 右键菜单
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; nodeId: string } | null>(null);
@@ -461,6 +476,22 @@ export default function MindMapPage() {
     }
     setEditingId(null);
   }, [editingId, editingLabel]);
+
+  // 编辑描述
+  const startEditDescription = useCallback((id: string, currentDesc: string) => {
+    setEditingDescId(id);
+    setEditingDescription(currentDesc || "");
+  }, []);
+
+  const commitDescriptionEdit = useCallback(() => {
+    if (!editingDescId) return;
+    const trimmed = editingDescription.trim().slice(0, DESC_MAX_LENGTH);
+    setRoot((r) =>
+      mapNode(r, editingDescId, (n) => ({ ...n, description: trimmed || undefined })),
+    );
+    setEditingDescId(null);
+    setEditingDescription("");
+  }, [editingDescId, editingDescription]);
 
   // 颜色变更
   const setNodeBgColor = useCallback((color: string | undefined) => {
@@ -645,7 +676,8 @@ export default function MindMapPage() {
           const svgY = (e.clientY - rect.top - pan.y) / zoom;
           // 检测是否落在已有节点上
           const target = layoutNodes.find((n) => {
-            const nH = n.imageUrl ? NODE_IMAGE_H : NODE_H;
+            const hasDesc = n.imageUrl && n.description;
+            const nH = n.imageUrl ? (hasDesc ? NODE_IMAGE_DESC_H : NODE_IMAGE_H) : NODE_H;
             return svgX >= n.x && svgX <= n.x + NODE_W && svgY >= n.y && svgY <= n.y + nH;
           });
           if (target && target.id !== dragEdge.fromId) {
@@ -809,19 +841,29 @@ export default function MindMapPage() {
       onClick={() => { setCtxMenu(null); }}
     >
       {/* ── 右键菜单 ── */}
-      {ctxMenu && (
-        <ContextMenu
-          x={ctxMenu.x}
-          y={ctxMenu.y}
-          nodeId={ctxMenu.nodeId}
-          isRoot={ctxMenu.nodeId === "root"}
-          dark={dark}
-          onAddChild={() => addChild(ctxMenu.nodeId)}
-          onDelete={() => deleteNode(ctxMenu.nodeId)}
-          onCopy={() => copyNode(ctxMenu.nodeId)}
-          onClose={() => setCtxMenu(null)}
-        />
-      )}
+      {ctxMenu && (() => {
+        const targetNode = findNode(root, ctxMenu.nodeId);
+        const hasImage = !!targetNode?.imageUrl;
+        return (
+          <ContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            nodeId={ctxMenu.nodeId}
+            isRoot={ctxMenu.nodeId === "root"}
+            hasImage={hasImage}
+            dark={dark}
+            onAddChild={() => addChild(ctxMenu.nodeId)}
+            onDelete={() => deleteNode(ctxMenu.nodeId)}
+            onCopy={() => copyNode(ctxMenu.nodeId)}
+            onEditDescription={() => {
+              if (targetNode) {
+                startEditDescription(ctxMenu.nodeId, targetNode.description || "");
+              }
+            }}
+            onClose={() => setCtxMenu(null)}
+          />
+        );
+      })()}
 
       {/* ── 左侧工具面板 ── */}
       <aside
@@ -1329,9 +1371,11 @@ export default function MindMapPage() {
               const isRoot = node.id === "root";
               const isSelected = selectedId === node.id;
               const isEditing = editingId === node.id;
+              const isEditingDesc = editingDescId === node.id;
               const hasChildren = node.children.length > 0;
               const hasImage = !!node.imageUrl;
-              const nodeH = hasImage ? NODE_IMAGE_H : NODE_H;
+              const hasDescription = hasImage && !!node.description;
+              const nodeH = hasImage ? (hasDescription ? NODE_IMAGE_DESC_H : NODE_IMAGE_H) : NODE_H;
 
               const fill = node.bgColor ?? (isRoot ? rootFill : nodeFill);
               const stroke = isSelected ? nodeSelectedStroke : nodeStroke;
@@ -1429,6 +1473,88 @@ export default function MindMapPage() {
                           ? node.label.slice(0, 14) + "…"
                           : node.label}
                       </text>
+                      
+                      {/* 图片节点描述区域 */}
+                      {(hasDescription || isEditingDesc) && (
+                        <>
+                          {/* 描述背景 */}
+                          <rect
+                            x={0}
+                            y={NODE_IMAGE_H}
+                            width={NODE_W}
+                            height={40}
+                            fill={fill}
+                            opacity={0.95}
+                          />
+                          
+                          {isEditingDesc ? (
+                            /* 描述编辑框 */
+                            <foreignObject x={4} y={NODE_IMAGE_H + 2} width={NODE_W - 8} height={36}>
+                              <textarea
+                                // @ts-ignore
+                                xmlns="http://www.w3.org/1999/xhtml"
+                                autoFocus
+                                maxLength={DESC_MAX_LENGTH}
+                                className="w-full h-full text-xs bg-transparent border border-gray-400 rounded px-1 py-0.5 outline-none resize-none"
+                                style={{ color: labelColor, lineHeight: "1.3" }}
+                                value={editingDescription}
+                                onChange={(e) => setEditingDescription(e.target.value)}
+                                onBlur={commitDescriptionEdit}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Escape") {
+                                    setEditingDescId(null);
+                                    setEditingDescription("");
+                                  }
+                                  e.stopPropagation();
+                                }}
+                                onClick={(e) => e.stopPropagation()}
+                                placeholder="添加描述..."
+                              />
+                            </foreignObject>
+                          ) : (
+                            /* 描述文字显示(支持2行) */
+                            <>
+                              <text
+                                x={NODE_W / 2}
+                                y={NODE_IMAGE_H + 10}
+                                textAnchor="middle"
+                                fontSize={9}
+                                fill={labelColor}
+                                opacity={0.75}
+                                style={{ userSelect: "none", pointerEvents: "none" }}
+                              >
+                                {(() => {
+                                  const desc = node.description || "";
+                                  const line1MaxLen = 20;
+                                  if (desc.length <= line1MaxLen) return desc;
+                                  // 第一行显示前20个字符
+                                  return desc.slice(0, line1MaxLen);
+                                })()}
+                              </text>
+                              {/* 第二行(如果描述超过20字符) */}
+                              {node.description && node.description.length > 20 && (
+                                <text
+                                  x={NODE_W / 2}
+                                  y={NODE_IMAGE_H + 22}
+                                  textAnchor="middle"
+                                  fontSize={9}
+                                  fill={labelColor}
+                                  opacity={0.75}
+                                  style={{ userSelect: "none", pointerEvents: "none" }}
+                                >
+                                  {(() => {
+                                    const desc = node.description;
+                                    const line2MaxLen = 20;
+                                    const remaining = desc.slice(20);
+                                    if (remaining.length <= line2MaxLen) return remaining;
+                                    return remaining.slice(0, line2MaxLen) + "…";
+                                  })()}
+                                </text>
+                              )}
+                            </>
+                          )}
+                        </>
+                      )}
                     </>
                   )}
 
