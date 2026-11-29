@@ -207,10 +207,12 @@ import {
   TEMPLATE_PANEL_TOGGLE_EVENT,
   TEMPLATE_SELECTION_EVENT,
   TEMPLATE_PLACE_EVENT,
+  SIZE_TEMPLATE_PLACE_EVENT,
   TEMPLATE_PRINT_EVENT,
   TEMPLATE_PIECE_PATCH_EVENT,
   TEMPLATE_PIECE_REFERENCE_EVENT,
   type TemplateActionDetail,
+  type SizeTemplateActionDetail,
 } from "./CanvasTemplatePanel";
 import {
   TEMPLATE_RESOLUTIONS,
@@ -30948,6 +30950,65 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       });
     };
 
+    /**
+     * 🔒 2026-11-29：尺寸模板加载处理
+     * 创建空白图片节点,尺寸由模板指定
+     */
+    const handleSizeTemplatePlace = (e: Event) => {
+      const detail = (e as CustomEvent<SizeTemplateActionDetail>).detail;
+      if (!detail?.width || !detail?.height) return;
+      
+      const bounds = nodesRef.current.map(n => {
+        const s = getCanvasNodeSize(n);
+        return { x: n.position.x, y: n.position.y, width: s.width, height: s.height };
+      });
+      const position = computeTemplatePlacement(bounds, { width: detail.width, height: detail.height });
+      
+      // 创建空白图片 Data URL (1x1 白色像素)
+      const blankImageSrc = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+      
+      const nodeId = `size-template-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const newNode: Node = {
+        id: nodeId,
+        type: "asset",
+        position,
+        style: { width: detail.width, height: detail.height },
+        zIndex: nextCanvasTopZ(nodesRef.current),
+        data: {
+          id: nodeId,
+          assetId: "size-template",
+          localSrc: blankImageSrc,
+          isGeneratingImage: false,
+          title: detail.name,
+          assetType: "尺寸模板",
+          tags: [`${detail.width}×${detail.height}`],
+          imgW: detail.width,
+          imgH: detail.height,
+        },
+      };
+      
+      pushHistory(nodesRef.current, edgesRef.current);
+      setNodes(nds => [
+        ...nds.map(n => ({ ...n, selected: false })),
+        newNode,
+      ]);
+      setSelectedNodeIds([nodeId]);
+      setCenter(
+        position.x + detail.width / 2,
+        position.y + detail.height / 2,
+        {
+          zoom: Math.max(
+            0.12,
+            Math.min(0.9, 640 / Math.max(detail.width, detail.height))
+          ),
+          duration: 500,
+        }
+      );
+      toast.success(`「${detail.name}」已放到画布右侧`, {
+        description: "0 积分 · 空白图片节点,可直接编辑",
+      });
+    };
+
     const handlePrint = async (e: Event) => {
       const detail = (e as CustomEvent<TemplateActionDetail>).detail;
       const { resolution, size } = resolveAction(detail);
@@ -31142,6 +31203,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     };
 
     window.addEventListener(TEMPLATE_PLACE_EVENT, handlePlace);
+    window.addEventListener(SIZE_TEMPLATE_PLACE_EVENT, handleSizeTemplatePlace);
     window.addEventListener(TEMPLATE_PRINT_EVENT, handlePrint);
     window.addEventListener(TEMPLATE_PIECE_PATCH_EVENT, handlePiecePatch);
     window.addEventListener(
@@ -31151,6 +31213,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     window.addEventListener(TEMPLATE_PIECE_COMMAND_EVENT, handlePieceCommand);
     return () => {
       window.removeEventListener(TEMPLATE_PLACE_EVENT, handlePlace);
+      window.removeEventListener(SIZE_TEMPLATE_PLACE_EVENT, handleSizeTemplatePlace);
       window.removeEventListener(TEMPLATE_PRINT_EVENT, handlePrint);
       window.removeEventListener(TEMPLATE_PIECE_PATCH_EVENT, handlePiecePatch);
       window.removeEventListener(

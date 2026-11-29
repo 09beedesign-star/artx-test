@@ -29,11 +29,13 @@ import {
 } from "@/lib/canvas-templates-release";
 import { FIGMA_LAYOUT_CATEGORIES, type FigmaLayout } from "@/lib/canvas-figma-layouts";
 import type { TemplateLayoutData } from "@/lib/canvas-template-types";
+import { CANVAS_SIZE_TEMPLATES, type CanvasSizeTpl } from "@/data/canvas-size-templates";
 
 export const TEMPLATE_PANEL_TOGGLE_EVENT = "canvas-template-panel-toggle";
 export const TEMPLATE_PANEL_CLOSE_EVENT = "canvas-template-panel-close";
 export const TEMPLATE_SELECTION_EVENT = "canvas-template-selection";
 export const TEMPLATE_PLACE_EVENT = "canvas-template-place";
+export const SIZE_TEMPLATE_PLACE_EVENT = "canvas-size-template-place";
 export const TEMPLATE_PRINT_EVENT = "canvas-template-print";
 export const TEMPLATE_PIECE_PATCH_EVENT = "canvas-template-piece-patch";
 export const TEMPLATE_PIECE_REFERENCE_EVENT = "canvas-template-piece-reference";
@@ -55,6 +57,13 @@ export interface TemplateActionDetail {
   bleedMm: number;
 }
 
+export interface SizeTemplateActionDetail {
+  templateId: string;
+  width: number;
+  height: number;
+  name: string;
+}
+
 /** 面板里一张卡片需要的全部信息（Figma 版式与老目录统一成这一种形状） */
 interface CardRow {
   i: string;
@@ -69,8 +78,10 @@ interface CardRow {
 }
 
 const LOCAL_TAB = "local";
+const PAPER_TAB = "paper";
+const DEVICE_TAB = "device";
 const THUMB_LONG = 320;
-/** 卡片缩略图框的宽高比（√2 横框）：横版铺满宽度，竖版按比例收窄、完整显示不裁切 */
+/** 卡片缩略图框的宽高比（√2 横框）：横版铺满宽度,竖版按比例收窄、完整显示不裁切 */
 const CARD_ASPECT = 1.414;
 
 function figmaThumb(layout: FigmaLayout): { src: string; containers: number } {
@@ -102,6 +113,30 @@ function localThumb(layout: TemplateLayoutData): { src: string; containers: numb
   return { src: svgToDataUrl(renderTemplateSvg(pieces, w, h, templateBackground(layout))), containers: pieces.length };
 }
 
+/**
+ * 尺寸模板缩略图生成器（纸张 / 设备分辨率）
+ * 显示白色背景矩形 + 中央尺寸标注
+ */
+function sizeThumb(tpl: CanvasSizeTpl): { src: string; containers: number } {
+  const aspect = tpl.width / tpl.height;
+  const h = THUMB_LONG;
+  const w = Math.round(h * aspect);
+  
+  // 生成 SVG: 白色背景 + 中央尺寸标注
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}">
+    <rect width="${w}" height="${h}" fill="#ffffff"/>
+    <rect x="1" y="1" width="${w - 2}" height="${h - 2}" fill="none" stroke="#e0e0e0" stroke-width="1"/>
+    <text x="${w / 2}" y="${h / 2 - 10}" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="16" font-weight="600" fill="#333333">
+      ${tpl.width} × ${tpl.height}
+    </text>
+    <text x="${w / 2}" y="${h / 2 + 15}" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#666666">
+      ${tpl.note || tpl.name}
+    </text>
+  </svg>`;
+  
+  return { src: svgToDataUrl(svg), containers: 0 };
+}
+
 const FIGMA_ROWS: Record<string, CardRow[]> = Object.fromEntries(
   FIGMA_LAYOUT_CATEGORIES.map(category => [
     category.id,
@@ -127,7 +162,38 @@ const LOCAL_ROWS: CardRow[] = TEMPLATE_CATALOG.layouts.map(layout => ({
   thumb: () => localThumb(layout),
 }));
 
-const ALL_ROWS: CardRow[] = [...Object.values(FIGMA_ROWS).flat(), ...LOCAL_ROWS];
+/** 纸张尺寸模板 */
+const PAPER_SIZE_ROWS: CardRow[] = CANVAS_SIZE_TEMPLATES
+  .filter(tpl => tpl.categoryId === "paper")
+  .map(tpl => ({
+    i: `size-${tpl.id}`,
+    n: tpl.name,
+    c: "国际通用纸张",
+    aspect: tpl.width / tpl.height,
+    paperId: "custom",
+    orientation: tpl.width > tpl.height ? "landscape" : "portrait",
+    thumb: () => sizeThumb(tpl),
+  }));
+
+/** 设备分辨率模板 */
+const DEVICE_SIZE_ROWS: CardRow[] = CANVAS_SIZE_TEMPLATES
+  .filter(tpl => tpl.categoryId === "device")
+  .map(tpl => ({
+    i: `size-${tpl.id}`,
+    n: tpl.name,
+    c: "数字终端设备",
+    aspect: tpl.width / tpl.height,
+    paperId: "custom",
+    orientation: tpl.width > tpl.height ? "landscape" : "portrait",
+    thumb: () => sizeThumb(tpl),
+  }));
+
+const ALL_ROWS: CardRow[] = [
+  ...Object.values(FIGMA_ROWS).flat(),
+  ...PAPER_SIZE_ROWS,
+  ...DEVICE_SIZE_ROWS,
+  ...LOCAL_ROWS,
+];
 
 /** 每张缩略图只渲染一次（103 张 SVG，切 tab 不重算） */
 const THUMB_CACHE = new Map<string, { src: string; containers: number }>();
@@ -139,6 +205,8 @@ function thumbOf(row: CardRow) {
 
 const TABS: { id: string; label: string; count: number }[] = [
   ...FIGMA_LAYOUT_CATEGORIES.map(c => ({ id: c.id, label: c.name, count: c.layouts.length })),
+  { id: PAPER_TAB, label: "国际通用纸张", count: PAPER_SIZE_ROWS.length },
+  { id: DEVICE_TAB, label: "数字终端设备", count: DEVICE_SIZE_ROWS.length },
   { id: LOCAL_TAB, label: "本地模板", count: LOCAL_ROWS.length },
 ];
 
@@ -179,23 +247,46 @@ export function CanvasTemplatePanel({ isDark }: { isDark: boolean }) {
   const rows = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
     if (kw) return ALL_ROWS.filter(layout => [layout.n, layout.c, layout.i].join(" ").toLowerCase().includes(kw));
-    return tab === LOCAL_TAB ? LOCAL_ROWS : (FIGMA_ROWS[tab] ?? []);
+    if (tab === LOCAL_TAB) return LOCAL_ROWS;
+    if (tab === PAPER_TAB) return PAPER_SIZE_ROWS;
+    if (tab === DEVICE_TAB) return DEVICE_SIZE_ROWS;
+    return FIGMA_ROWS[tab] ?? [];
   }, [keyword, tab]);
 
   const picked = useMemo(() => ALL_ROWS.find(r => r.i === pickedId) ?? null, [pickedId]);
 
   const place = (layoutId: string) => {
     const row = ALL_ROWS.find(r => r.i === layoutId);
+    if (!row) return;
+    
+    // 尺寸模板: 创建空白图片节点
+    if (layoutId.startsWith("size-")) {
+      const tplId = Number(layoutId.replace("size-", ""));
+      const tpl = CANVAS_SIZE_TEMPLATES.find(t => t.id === tplId);
+      if (!tpl) return;
+      
+      window.dispatchEvent(new CustomEvent(SIZE_TEMPLATE_PLACE_EVENT, {
+        detail: {
+          templateId: layoutId,
+          width: tpl.width,
+          height: tpl.height,
+          name: tpl.name,
+        } satisfies SizeTemplateActionDetail,
+      }));
+      return;
+    }
+    
+    // 普通模板: 走原有流程
     window.dispatchEvent(new CustomEvent(TEMPLATE_PLACE_EVENT, {
       detail: {
         layoutId,
-        paperId: row?.paperId ?? "a4",
-        orientation: row?.orientation ?? "portrait",
+        paperId: row.paperId,
+        orientation: row.orientation,
         resolutionId: "dpi-300",
         bleedMm: 0,
       } satisfies TemplateActionDetail,
     }));
-    // 成功反馈由画布在创建节点后给出，派发事件本身不代表加载成功。
+    // 成功反馈由画布在创建节点后给出,派发事件本身不代表加载成功。
   };
 
   if (!open) return null;
