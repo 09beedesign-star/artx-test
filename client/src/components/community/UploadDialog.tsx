@@ -2,7 +2,7 @@
  * UploadDialog — 创意社区上传对话框
  * 包含 5 项必选声明 + 免责条款确认 + 标签选择
  */
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 import { communityAuthHeaders } from "@/lib/community-client";
 import { useTheme } from "@/contexts/ThemeContext";
 import { X, Upload, AlertCircle, CheckCircle2 } from "lucide-react";
@@ -44,6 +44,41 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // 从创作历史预填图片时，自动 fetch imageUrl 转成 File，
+  // 使 canSubmit 直接满足，用户无需再手动选文件
+  useEffect(() => {
+    if (!open || !prefilledData?.imageUrl) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        // data URL / blob URL 直接可用；http(s) 远端地址需 fetch
+        const isRemote = /^https?:/i.test(prefilledData.imageUrl);
+        let blob: Blob;
+        if (isRemote) {
+          const res = await fetch(prefilledData.imageUrl);
+          if (!res.ok) throw new Error(`加载图片失败 (${res.status})`);
+          blob = await res.blob();
+        } else {
+          blob = await (await fetch(prefilledData.imageUrl)).blob();
+        }
+        if (!blob.type.startsWith("image/")) {
+          throw new Error("预填内容不是图片");
+        }
+        if (cancelled) return;
+        const ext = (blob.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
+        const file = new File([blob], `creation-${Date.now()}.${ext}`, { type: blob.type });
+        setSelectedFile(file);
+        setPreviewUrl(prefilledData.imageUrl!);
+        setError("");
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "预填图片加载失败，请手动选择文件");
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [open, prefilledData?.imageUrl]);
 
   const canSubmit = selectedFile && 
     isAiGenerated !== null && 
