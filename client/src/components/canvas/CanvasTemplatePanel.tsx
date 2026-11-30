@@ -10,7 +10,7 @@
  *   - 放置仍走 TEMPLATE_PLACE_EVENT，不消耗积分
  *   - 与 InfiniteCanvas 只走 window 事件，面板不持有节点状态
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Search, X } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -216,6 +216,33 @@ export function CanvasTemplatePanel({ isDark }: { isDark: boolean }) {
   const [keyword, setKeyword] = useState("");
   const [pickedId, setPickedId] = useState<string | null>(null);
 
+  // ── 拖拽移动 ────────────────────────────────────────────────────────────
+  const [pos, setPos] = useState({ x: 16, y: 92 });
+  const dragRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null);
+
+  const handleTitleMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragRef.current = { startX: e.clientX, startY: e.clientY, originX: pos.x, originY: pos.y };
+
+    const onMove = (ev: MouseEvent) => {
+      if (!dragRef.current) return;
+      const dx = ev.clientX - dragRef.current.startX;
+      const dy = ev.clientY - dragRef.current.startY;
+      setPos({
+        x: Math.max(0, dragRef.current.originX + dx),
+        y: Math.max(0, dragRef.current.originY + dy),
+      });
+    };
+    const onUp = () => {
+      dragRef.current = null;
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  };
+
   // ── 颜色系统（黑白） ────────────────────────────────────────────────────
   const bg   = isDark ? "#0d0d0d" : "#f0f0f0";
   const text = isDark ? "#f4f4f4" : "#161616";
@@ -298,7 +325,7 @@ export function CanvasTemplatePanel({ isDark }: { isDark: boolean }) {
       onMouseDown={e => e.stopPropagation()}
       onClick={e => e.stopPropagation()}
       style={{
-        position: "fixed", top: 92, left: 16, width: 560,
+        position: "fixed", top: pos.y, left: pos.x, width: 560,
         maxHeight: "calc(100vh - 124px)", height: 720,
         display: "flex", flexDirection: "column",
         borderRadius: 16, border: `1px solid ${line}`, background: bg,
@@ -306,8 +333,11 @@ export function CanvasTemplatePanel({ isDark }: { isDark: boolean }) {
         zIndex: 115, overflow: "hidden", color: text,
       }}
     >
-      {/* ── 标题栏 ───────────────────────────────────────────────────── */}
-      <div style={{ flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "18px 22px 0" }}>
+      {/* ── 标题栏（可拖拽移动）────────────────────────────────────────── */}
+      <div
+        onMouseDown={handleTitleMouseDown}
+        style={{ flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "18px 22px 0", cursor: dragRef.current ? "grabbing" : "grab", userSelect: "none" }}
+      >
         <h2 style={{ fontSize: 22, fontWeight: 650, letterSpacing: "-0.01em", margin: 0 }}>模板</h2>
         <button
           type="button" onClick={() => setOpen(false)} aria-label="关闭模板面板"
