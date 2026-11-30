@@ -30981,6 +30981,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         id: nodeId,
         type: "asset",
         position,
+        selected: true,
         style: { width: detail.width, height: detail.height },
         zIndex: nextCanvasTopZ(nodesRef.current),
         data: {
