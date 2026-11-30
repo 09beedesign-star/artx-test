@@ -239,17 +239,34 @@ export default function CreationHistoryPage() {
    *    Shift=范围多选（与文件管理器同一套心智）。
    *    所有点击图片的地方都默认 additive=true，不影响已选项。
    */
+  const MAX_UPLOAD_SELECT = 6;
+
   const toggleSelect = useCallback((id: string, event: ReactMouseEvent, additive = true) => {
     if (event.shiftKey && lastAnchorRef.current) {
       const a = orderedIds.indexOf(lastAnchorRef.current);
       const b = orderedIds.indexOf(id);
       if (a >= 0 && b >= 0) {
-        setSelectedIds(orderedIds.slice(Math.min(a, b), Math.max(a, b) + 1));
+        const range = orderedIds.slice(Math.min(a, b), Math.max(a, b) + 1);
+        setSelectedIds(prev => {
+          const merged = Array.from(new Set([...prev, ...range]));
+          if (merged.length > MAX_UPLOAD_SELECT) {
+            toast.warning(`一次最多只能选 ${MAX_UPLOAD_SELECT} 张图片上传`, { description: "超出部分已被忽略" });
+            return merged.slice(0, MAX_UPLOAD_SELECT);
+          }
+          return merged;
+        });
         return;
       }
     }
     if (additive || event.metaKey || event.ctrlKey) {
-      setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+      setSelectedIds(prev => {
+        if (prev.includes(id)) return prev.filter(x => x !== id);
+        if (prev.length >= MAX_UPLOAD_SELECT) {
+          toast.warning(`一次最多只能选 ${MAX_UPLOAD_SELECT} 张图片上传`);
+          return prev;
+        }
+        return [...prev, id];
+      });
     } else {
       setSelectedIds(prev => (prev.length === 1 && prev[0] === id ? [] : [id]));
     }
@@ -615,6 +632,7 @@ export default function CreationHistoryPage() {
                   <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))" }}>
                     {group.records.map(record => {
                       const selected = selectedSet.has(record.id);
+                      const selectDisabled = !selected && selectedIds.length >= MAX_UPLOAD_SELECT;
                       const tags = normalizeTagIds(record.tagIds);
                       return (
                         <div
@@ -682,16 +700,23 @@ export default function CreationHistoryPage() {
                             <button
                               type="button"
                               data-artx-history-select={record.id}
-                              title={selected ? "取消选中" : "选中这张图片"}
+                              title={selected ? "取消选中" : selectDisabled ? "一次最多选 6 张" : "选中这张图片"}
+                              disabled={selectDisabled}
                               onClick={event => {
                                 event.stopPropagation();
+                                if (selectDisabled) {
+                                  toast.warning("一次最多只能选 6 张图片上传");
+                                  return;
+                                }
                                 toggleSelect(record.id, event, true);
                               }}
                               className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-md"
                               style={{
-                                background: selected ? c.text : "rgba(255,255,255,0.92)",
-                                color: selected ? c.bg : "#161616",
-                                border: `1px solid ${selected ? c.text : "rgba(22,22,22,0.18)"}`,
+                                background: selected ? c.text : selectDisabled ? "rgba(120,120,120,0.5)" : "rgba(255,255,255,0.92)",
+                                color: selected ? c.bg : selectDisabled ? "rgba(255,255,255,0.4)" : "#161616",
+                                border: `1px solid ${selected ? c.text : selectDisabled ? "rgba(120,120,120,0.3)" : "rgba(22,22,22,0.18)"}`,
+                                cursor: selectDisabled ? "not-allowed" : "pointer",
+                                opacity: selectDisabled ? 0.5 : 1,
                               }}
                             >
                               {selected && <Check size={14} />}
