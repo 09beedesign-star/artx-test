@@ -6575,12 +6575,14 @@ function AssetInlineNote({
   open,
   editing,
   isDark,
+  parentWidth,
   onUpdate,
 }: {
   text: string;
   open: boolean;
   editing: boolean;
   isDark: boolean;
+  parentWidth?: number;
   onUpdate: (patch: Record<string, unknown>) => void;
 }) {
   const [draft, setDraft] = useState(text);
@@ -6625,13 +6627,22 @@ function AssetInlineNote({
     onUpdate({ note: nextText, noteOpen: true, noteEditing: false });
   };
 
+  /**
+   * 🔒 2026-12-01：备注框宽度动态适应父节点宽度
+   * - 如果传入了 parentWidth，则与父节点底部宽度对齐（最小 220px，最大父节点宽度）
+   * - 未传入时保持原固定宽度逻辑
+   */
+  const noteWidth = parentWidth
+    ? `min(${parentWidth}px, max(220px, ${parentWidth}px))`
+    : "min(320px, max(220px, 100%))";
+
   return (
     <div
       className="absolute nodrag nopan"
       style={{
         top: "calc(100% + 10px)",
         left: "50%",
-        width: "min(320px, max(220px, 100%))",
+        width: noteWidth,
         transform: "translateX(-50%)",
         zIndex: 5000,
         color: textColor,
@@ -11343,6 +11354,7 @@ function AssetNodeComponent({
           open={noteOpen}
           editing={noteEditing}
           isDark={isDark}
+          parentWidth={getNode(nodeId)?.style?.width as number | undefined}
           onUpdate={updateInlineNote}
         />
         {/* 四角缩放锚点：固定 6px 圆环 */}
@@ -13537,7 +13549,7 @@ function DraftImageNodeComponent({
 }) {
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === "dark";
-  const { deleteElements } = useReactFlow();
+  const { deleteElements, getNodes } = useReactFlow();
   const [prompt, setPrompt] = useState("");
   const [model, setModel] = useState("auto");
   const [imageCount, setImageCount] = useState(1);
@@ -13731,11 +13743,43 @@ function DraftImageNodeComponent({
      * 提示词优先（2026-11-15 用户规则）：写了张数/尺寸/分辨率 → 用提示词；
      * 没写 → 用本节点的张数 / 比例选择器。用户原话 trimmed 解析，不用改写后的 finalPrompt。
      */
-    const draftSizeDecision = resolveOutputSizeFromPromptAndSelector({
+    let draftSizeDecision = resolveOutputSizeFromPromptAndSelector({
       prompt: trimmed,
       selectorRatio: imageRatio,
       resolvedSelectorRatio: resolveImageRatio(ratio),
     });
+    
+    /**
+     * 🔒 2026-12-01：尺寸模板约束 AI 生成图片尺寸
+     * 如果草稿节点在尺寸模板内（通过 embeddedInFrame 判断），
+     * 则强制使用模板的 width 和 height 作为生成尺寸（考虑 40px 边距）。
+     * 这确保生成的图片不会被截断或超出模板范围。
+     */
+    const templateFrameId = data.embeddedInFrame as string | undefined;
+    if (templateFrameId) {
+      const allNodes = getNodes();
+      const templateFrame = allNodes.find(n => n.id === templateFrameId);
+      if (templateFrame && templateFrame.type === "canvasFrame") {
+        const frameData = templateFrame.data as Record<string, unknown>;
+        if (frameData.isSizeTemplate === true) {
+          const templateWidth = (frameData.width as number) || 0;
+          const templateHeight = (frameData.height as number) || 0;
+          const margin = 40; // 边距，避免内容被截断
+          if (templateWidth > margin * 2 && templateHeight > margin * 2) {
+            const targetWidth = templateWidth - margin * 2;
+            const targetHeight = templateHeight - margin * 2;
+            // 覆盖尺寸决策，保持提示词中的其他信息（如 matched）
+            draftSizeDecision = {
+              ...draftSizeDecision,
+              ratio: `${targetWidth}:${targetHeight}`,
+              width: targetWidth,
+              height: targetHeight,
+            };
+          }
+        }
+      }
+    }
+    
     const draftCount = resolveImageCountFromPromptAndSelector({
       prompt: trimmed,
       selectorCount: imageCount,
