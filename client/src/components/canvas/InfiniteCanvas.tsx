@@ -30964,8 +30964,17 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       });
       const position = computeTemplatePlacement(bounds, { width: detail.width, height: detail.height });
       
-      // 创建空白图片 Data URL (1x1 白色像素)
-      const blankImageSrc = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+      // 创建对应分辨率的白色图片 Data URL
+      // ⚠️ 不能用1×1像素的图片，否则 handleImageNaturalSizeLoaded 会按1×1的natural尺寸自动收缩节点
+      const canvas = document.createElement("canvas");
+      canvas.width = detail.width;
+      canvas.height = detail.height;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, detail.width, detail.height);
+      }
+      const blankImageSrc = canvas.toDataURL("image/png");
       
       const nodeId = `size-template-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const newNode: Node = {
