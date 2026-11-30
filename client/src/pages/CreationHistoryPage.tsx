@@ -597,18 +597,8 @@ export default function CreationHistoryPage() {
                       ? `需要重新授权才能继续写入本地文件夹「${folder.handle.name}」`
                       : folder.status === "unsupported"
                         ? "当前浏览器不支持本地文件夹，记录仅保存在本浏览器中"
-                        : "还没有设置本地保存文件夹，图片仅存在服务端 15 天"}
+                        : "还没有设置本地保存文件夹,图片仅存在服务端 15 天"}
                   </span>
-                  {folder.status !== "unsupported" && (
-                    <button
-                      type="button"
-                      onClick={folder.status === "needs-permission" ? handleGrant : handlePickFolder}
-                      className="shrink-0 rounded-full px-3.5 py-1.5"
-                      style={{ background: c.btnBg, color: c.btnFg, fontSize: 12, fontWeight: 600 }}
-                    >
-                      {folder.status === "needs-permission" ? "重新授权" : "选择 / 新建文件夹"}
-                    </button>
-                  )}
                 </div>
               )}
               {groups.map(group => (
