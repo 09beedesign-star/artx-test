@@ -49,18 +49,19 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   // 使 canSubmit 直接满足，用户无需再手动选文件
   useEffect(() => {
     if (!open || !prefilledData?.imageUrl) return;
+    const imageUrl: string = prefilledData.imageUrl;
     let cancelled = false;
     (async () => {
       try {
         // data URL / blob URL 直接可用；http(s) 远端地址需 fetch
-        const isRemote = /^https?:/i.test(prefilledData.imageUrl);
+        const isRemote = /^https?:/i.test(imageUrl);
         let blob: Blob;
         if (isRemote) {
-          const res = await fetch(prefilledData.imageUrl);
+          const res = await fetch(imageUrl);
           if (!res.ok) throw new Error(`加载图片失败 (${res.status})`);
           blob = await res.blob();
         } else {
-          blob = await (await fetch(prefilledData.imageUrl)).blob();
+          blob = await (await fetch(imageUrl)).blob();
         }
         if (!blob.type.startsWith("image/")) {
           throw new Error("预填内容不是图片");
@@ -69,7 +70,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
         const ext = (blob.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
         const file = new File([blob], `creation-${Date.now()}.${ext}`, { type: blob.type });
         setSelectedFile(file);
-        setPreviewUrl(prefilledData.imageUrl!);
+        setPreviewUrl(imageUrl);
         setError("");
       } catch (err) {
         if (!cancelled) {
