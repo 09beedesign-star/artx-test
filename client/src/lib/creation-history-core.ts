@@ -39,7 +39,7 @@ export interface CreationHistoryRecord {
   tagIds?: TagColorId[];
 }
 
-export type CreationHistorySortKey = "history" | "project" | "format" | "folder" | "time";
+export type CreationHistorySortKey = "history" | "project" | "format" | "folder" | "time" | "tag";
 
 export const CREATION_HISTORY_SORT_OPTIONS: Array<{ key: CreationHistorySortKey; label: string }> = [
   { key: "history", label: "历史" },
@@ -47,6 +47,7 @@ export const CREATION_HISTORY_SORT_OPTIONS: Array<{ key: CreationHistorySortKey;
   { key: "format", label: "图片格式" },
   { key: "folder", label: "所属项目" },
   { key: "time", label: "时间" },
+  { key: "tag", label: "标签颜色" },
 ];
 
 export const FORMAT_LABELS: Record<CreationImageFormat, string> = {
@@ -160,6 +161,14 @@ export function groupCreationHistory(
         return [`f:${r.format}`, FORMAT_LABELS[r.format] || "其他格式"];
       case "folder":
         return r.folderName ? [`d:${r.folderName}`, r.folderName] : ["d:", "未归类"];
+      case "tag": {
+        // 按标签颜色分组：记录可能有多个标签，取第一个标签作为分组依据；无标签的归入"无标签"
+        const tagIds = Array.isArray(r.tagIds) && r.tagIds.length > 0 ? r.tagIds : null;
+        if (!tagIds) return ["tag:none", "无标签"];
+        // 标签ID是字符串，直接用第一个
+        const firstTagId = String(tagIds[0]);
+        return [`tag:${firstTagId}`, firstTagId];
+      }
       case "time":
       default: {
         const label = dayLabel(r.createdAt, now);

@@ -731,8 +731,72 @@ export default function CreationHistoryPage() {
         </div>
       </div>
 
-      {/* ── 右侧：排序 + 本地文件夹 ── */}
+      {/* ── 右侧：本地文件夹 + 排序 + 标签 ── */}
       <aside className="flex w-[240px] shrink-0 flex-col gap-6 overflow-y-auto px-4 py-7" style={{ background: c.panel, borderLeft: `1px solid ${c.border}` }}>
+        {/* 🔒 本地文件夹区域移到最顶部（2026-11-30）*/}
+        {records.length > 0 && (
+          <div>
+            <span className="mb-2 block px-1" style={{ fontSize: 11, fontWeight: 600, color: c.sub, letterSpacing: "0.04em" }}>本地保存文件夹</span>
+            <div className="rounded-xl p-3" style={{ background: c.card }}>
+              {folder.status === "ready" || folder.status === "needs-permission" ? (
+                <>
+                  <p className="flex items-center gap-1.5 truncate" style={{ fontSize: 13, fontWeight: 600 }}>
+                    <FolderOpen size={14} />
+                    {folder.handle.name}
+                  </p>
+                  <p className="mt-1" style={{ fontSize: 11, color: c.sub }}>
+                    {folder.status === "ready" ? (pendingCount ? `${pendingCount} 张尚未保存到本地` : "全部图片已保存到本地") : "需要重新授权写入"}
+                  </p>
+                  <div className="mt-3 flex flex-col gap-1.5">
+                    {folder.status === "ready" && (
+                      <button
+                        type="button"
+                        data-artx-history-open-folder=""
+                        onClick={() => void openFolderView(folder.handle)}
+                        className="flex h-8 items-center justify-center gap-1.5 rounded-lg"
+                        style={{ background: c.btnBg, color: c.btnFg, fontSize: 12, fontWeight: 600 }}
+                      >
+                        <FolderOpen size={12} />
+                        打开本地文件夹
+                      </button>
+                    )}
+                    {folder.status === "needs-permission" ? (
+                      <button type="button" onClick={handleGrant} className="h-8 rounded-lg" style={{ background: c.btnBg, color: c.btnFg, fontSize: 12, fontWeight: 600 }}>
+                        重新授权
+                      </button>
+                    ) : pendingCount > 0 ? (
+                      <button type="button" disabled={syncing} onClick={() => void syncPending(folder.handle)} className="flex h-8 items-center justify-center gap-1.5 rounded-lg disabled:opacity-60" style={{ background: c.btnBg, color: c.btnFg, fontSize: 12, fontWeight: 600 }}>
+                        <RefreshCw size={12} className={syncing ? "animate-spin" : ""} />
+                        {syncing ? "保存中…" : "保存到本地"}
+                      </button>
+                    ) : null}
+                    <button type="button" onClick={handlePickFolder} className="h-8 rounded-lg" style={{ border: `1px solid ${c.text}`, color: c.text, fontSize: 12 }}>
+                      更换文件夹
+                    </button>
+                    <button type="button" onClick={() => void forgetLocalDirectory(ownerId)} className="h-7" style={{ color: c.sub, fontSize: 11.5 }}>
+                      断开文件夹
+                    </button>
+                  </div>
+                </>
+              ) : folder.status === "unsupported" ? (
+                <p style={{ fontSize: 11.5, lineHeight: 1.6, color: c.sub }}>当前浏览器不支持本地文件夹，请用 Chrome / Edge。</p>
+              ) : (
+                <>
+                  <p style={{ fontSize: 11.5, lineHeight: 1.6, color: c.sub }}>未设置。选择后生成的图片会自动存到这个文件夹。</p>
+                  <button type="button" onClick={handlePickFolder} className="mt-3 flex h-8 w-full items-center justify-center gap-1.5 rounded-lg" style={{ background: c.btnBg, color: c.btnFg, fontSize: 12, fontWeight: 600 }}>
+                    <FolderPlus size={13} />
+                    选择 / 新建文件夹
+                  </button>
+                </>
+              )}
+            </div>
+            <p className="mt-2 flex items-start gap-1 px-1" style={{ fontSize: 10.5, lineHeight: 1.6, color: c.sub }}>
+              <ShieldCheck size={11} className="mt-[3px] shrink-0" />
+              记录只存在本浏览器，图片只写入你选的文件夹，不会上传云端。
+            </p>
+          </div>
+        )}
+
         <div>
           <div className="mb-2 flex items-center justify-between px-1">
             <span style={{ fontSize: 11, fontWeight: 600, color: c.sub, letterSpacing: "0.04em" }}>排序方式</span>
@@ -797,67 +861,6 @@ export default function CreationHistoryPage() {
               </div>
             ))}
           </div>
-        </div>
-
-        <div>
-          <span className="mb-2 block px-1" style={{ fontSize: 11, fontWeight: 600, color: c.sub, letterSpacing: "0.04em" }}>本地保存文件夹</span>
-          <div className="rounded-xl p-3" style={{ background: c.card }}>
-            {folder.status === "ready" || folder.status === "needs-permission" ? (
-              <>
-                <p className="flex items-center gap-1.5 truncate" style={{ fontSize: 13, fontWeight: 600 }}>
-                  <FolderOpen size={14} />
-                  {folder.handle.name}
-                </p>
-                <p className="mt-1" style={{ fontSize: 11, color: c.sub }}>
-                  {folder.status === "ready" ? (pendingCount ? `${pendingCount} 张尚未保存到本地` : "全部图片已保存到本地") : "需要重新授权写入"}
-                </p>
-                <div className="mt-3 flex flex-col gap-1.5">
-                  {folder.status === "ready" && (
-                    <button
-                      type="button"
-                      data-artx-history-open-folder=""
-                      onClick={() => void openFolderView(folder.handle)}
-                      className="flex h-8 items-center justify-center gap-1.5 rounded-lg"
-                      style={{ background: c.btnBg, color: c.btnFg, fontSize: 12, fontWeight: 600 }}
-                    >
-                      <FolderOpen size={12} />
-                      打开本地文件夹
-                    </button>
-                  )}
-                  {folder.status === "needs-permission" ? (
-                    <button type="button" onClick={handleGrant} className="h-8 rounded-lg" style={{ background: c.btnBg, color: c.btnFg, fontSize: 12, fontWeight: 600 }}>
-                      重新授权
-                    </button>
-                  ) : pendingCount > 0 ? (
-                    <button type="button" disabled={syncing} onClick={() => void syncPending(folder.handle)} className="flex h-8 items-center justify-center gap-1.5 rounded-lg disabled:opacity-60" style={{ background: c.btnBg, color: c.btnFg, fontSize: 12, fontWeight: 600 }}>
-                      <RefreshCw size={12} className={syncing ? "animate-spin" : ""} />
-                      {syncing ? "保存中…" : "保存到本地"}
-                    </button>
-                  ) : null}
-                  <button type="button" onClick={handlePickFolder} className="h-8 rounded-lg" style={{ border: `1px solid ${c.text}`, color: c.text, fontSize: 12 }}>
-                    更换文件夹
-                  </button>
-                  <button type="button" onClick={() => void forgetLocalDirectory(ownerId)} className="h-7" style={{ color: c.sub, fontSize: 11.5 }}>
-                    断开文件夹
-                  </button>
-                </div>
-              </>
-            ) : folder.status === "unsupported" ? (
-              <p style={{ fontSize: 11.5, lineHeight: 1.6, color: c.sub }}>当前浏览器不支持本地文件夹，请用 Chrome / Edge。</p>
-            ) : (
-              <>
-                <p style={{ fontSize: 11.5, lineHeight: 1.6, color: c.sub }}>未设置。选择后生成的图片会自动存到这个文件夹。</p>
-                <button type="button" onClick={handlePickFolder} className="mt-3 flex h-8 w-full items-center justify-center gap-1.5 rounded-lg" style={{ background: c.btnBg, color: c.btnFg, fontSize: 12, fontWeight: 600 }}>
-                  <FolderPlus size={13} />
-                  选择 / 新建文件夹
-                </button>
-              </>
-            )}
-          </div>
-          <p className="mt-2 flex items-start gap-1 px-1" style={{ fontSize: 10.5, lineHeight: 1.6, color: c.sub }}>
-            <ShieldCheck size={11} className="mt-[3px] shrink-0" />
-            记录只存在本浏览器，图片只写入你选的文件夹，不会上传云端。
-          </p>
         </div>
       </aside>
 
