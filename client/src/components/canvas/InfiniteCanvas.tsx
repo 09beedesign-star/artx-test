@@ -38199,7 +38199,13 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
   );
   const selectedVisualNodeIds = selectedNodeIds.filter(id =>
     nodes.some(
-      n => n.id === id && (n.type === "asset" || n.type === "canvasFrame")
+      n =>
+        n.id === id &&
+        (n.type === "asset" ||
+          // 版式画板框（canvasFrame 带 templateLayoutId）选中时不走通用工具栏，
+          // 由 TemplatePieceNode 内的 NodeToolbar 负责显示专属命令条。
+          (n.type === "canvasFrame" &&
+            !(n.data as Record<string, unknown>).templateLayoutId))
     )
   );
   const multiImageSelectionActive = selectedImageNodeIds.length > 1;
