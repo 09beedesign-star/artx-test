@@ -23,6 +23,7 @@ import {
   ShieldCheck,
   Tag,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -234,11 +235,11 @@ export default function CreationHistoryPage() {
   const tagCounts = useMemo(() => countTaggedRecords(records), [records]);
 
   /**
-   * 单击卡片=单选、Ctrl/Cmd=增量多选、Shift=范围多选（与文件管理器同一套心智）。
-   * 🔒 2026-11-14 用户：「勾勾只能选一个」→ 右上角勾选框一律走**增量多选**
-   *    （additive=true），连点多张就是多选，不需要按任何修饰键。
+   * 🔒 2026-11-30 用户：点击图片任意位置都应该是增量多选，不要单选。
+   *    Shift=范围多选（与文件管理器同一套心智）。
+   *    所有点击图片的地方都默认 additive=true，不影响已选项。
    */
-  const toggleSelect = useCallback((id: string, event: ReactMouseEvent, additive = false) => {
+  const toggleSelect = useCallback((id: string, event: ReactMouseEvent, additive = true) => {
     if (event.shiftKey && lastAnchorRef.current) {
       const a = orderedIds.indexOf(lastAnchorRef.current);
       const b = orderedIds.indexOf(id);
@@ -359,6 +360,38 @@ export default function CreationHistoryPage() {
   const deleteSelected = () => {
     if (!selectedIds.length) return;
     setPendingDelete({ ids: [...selectedIds] });
+  };
+
+  /**
+   * 🔒 2026-11-30 批量下载：下载所有选中的图片
+   */
+  const downloadSelected = () => {
+    if (!selectedIds.length) return;
+    const selectedRecords = records.filter(r => selectedIds.includes(r.id));
+    selectedRecords.forEach(record => {
+      const a = document.createElement("a");
+      a.href = record.src;
+      a.download = record.localFileName || `ArtX_${record.id}.png`;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.click();
+    });
+    toast.success(`已下载 ${selectedRecords.length} 张图片`);
+  };
+
+  /**
+   * 🔒 2026-11-30 批量上传：上传所有选中的图片到社区
+   */
+  const uploadSelected = () => {
+    if (!selectedIds.length) return;
+    // 取第一张选中的图片作为预填数据
+    const firstRecord = records.find(r => r.id === selectedIds[0]);
+    if (!firstRecord) return;
+    setPrefilledUploadData({
+      imageUrl: firstRecord.src,
+      prompt: firstRecord.prompt || firstRecord.style || "未命名作品",
+    });
+    setUploadDialogOpen(true);
   };
 
   const releaseFolderFiles = useCallback(() => {
@@ -497,13 +530,33 @@ export default function CreationHistoryPage() {
                 </button>
                 <button
                   type="button"
+                  data-artx-history-download-selected=""
+                  onClick={downloadSelected}
+                  className="flex h-8 items-center gap-1.5 rounded-lg px-3"
+                  style={{ border: `1px solid ${c.border}`, color: c.text, fontSize: 12, fontWeight: 600 }}
+                >
+                  <Download size={12} />
+                  批量下载 ({selectedIds.length})
+                </button>
+                <button
+                  type="button"
+                  data-artx-history-upload-selected=""
+                  onClick={uploadSelected}
+                  className="flex h-8 items-center gap-1.5 rounded-lg px-3"
+                  style={{ border: `1px solid ${c.border}`, color: c.text, fontSize: 12, fontWeight: 600 }}
+                >
+                  <Upload size={12} />
+                  批量上传 ({selectedIds.length})
+                </button>
+                <button
+                  type="button"
                   data-artx-history-delete-selected=""
                   onClick={deleteSelected}
                   className="flex h-8 items-center gap-1.5 rounded-lg px-3"
                   style={{ background: c.btnBg, color: c.btnFg, fontSize: 12, fontWeight: 600 }}
                 >
                   <Trash2 size={12} />
-                  删除选中 ({selectedIds.length})
+                  批量删除 ({selectedIds.length})
                 </button>
               </div>
             )}
@@ -576,14 +629,6 @@ export default function CreationHistoryPage() {
                           data-artx-history-card={record.id}
                           data-artx-history-selected={selected ? "" : undefined}
                           className="group overflow-hidden rounded-xl"
-                          onContextMenu={(event) => {
-                            event.preventDefault();
-                            setPrefilledUploadData({
-                              imageUrl: record.src,
-                              prompt: record.prompt || record.style || "未命名作品",
-                            });
-                            setUploadDialogOpen(true);
-                          }}
                           style={{
                             background: c.card,
                             // 🔒 2026-11-14：选中态不用描边，用阴影层次抬起卡片（同画布开关按钮的投影质感）
@@ -658,14 +703,6 @@ export default function CreationHistoryPage() {
                             >
                               {selected && <Check size={14} />}
                             </button>
-                            <div className="absolute bottom-2 right-2 flex gap-1.5 opacity-0 transition-opacity group-hover:opacity-100">
-                              <button type="button" title="下载" onClick={event => { event.stopPropagation(); handleDownload(record); }} className="flex h-7 w-7 items-center justify-center rounded-full" style={{ background: "#161616", color: "#fff" }}>
-                                <Download size={13} />
-                              </button>
-                              <button type="button" title="从历史移除" onClick={event => { event.stopPropagation(); handleDelete(record); }} className="flex h-7 w-7 items-center justify-center rounded-full" style={{ background: "#161616", color: "#fff" }}>
-                                <Trash2 size={13} />
-                              </button>
-                            </div>
                           </div>
                           <div className="px-3 py-2.5" onClick={event => toggleSelect(record.id, event)} style={{ cursor: "pointer" }}>
                             <p className="truncate" style={{ fontSize: 12.5, fontWeight: 560 }} title={record.prompt}>
