@@ -17617,13 +17617,39 @@ function NodeContextMenu({
     },
   ];
 
+  /**
+   * 🔒 2026-12-01：尺寸模板画板框空白处右键菜单
+   */
+  const sizeTemplateFrameItems = [
+    {
+      icon: <Type size={13} />,
+      label: "创建文字",
+      action: "create-text",
+      color: iconColor,
+    },
+    {
+      icon: <Box size={13} />,
+      label: "创建图形",
+      action: "create-shape",
+      color: iconColor,
+    },
+    {
+      icon: <ImageIcon size={13} />,
+      label: "导入图片",
+      action: "import-image",
+      color: iconColor,
+    },
+  ];
+
   const items = menu.pasteOnly
     ? pasteItems
-    : isGroupContainerMenu
-      ? groupContainerItems
-      : isSelectionMenu
-        ? selectionItems
-        : singleItems;
+    : menu.nodeType === "sizeTemplateFrame"
+      ? sizeTemplateFrameItems
+      : isGroupContainerMenu
+        ? groupContainerItems
+        : isSelectionMenu
+          ? selectionItems
+          : singleItems;
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -30951,8 +30977,11 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     };
 
     /**
-     * 🔒 2026-11-29：尺寸模板加载处理
-     * 创建空白图片节点,尺寸由模板指定
+     * 🔒 2026-12-01：尺寸模板加载处理
+     * 创建 canvasFrame 节点（带 isSizeTemplate 标记），使其能够：
+     * 1. 范围内右键创建文字/图形/导入图片
+     * 2. 节点拖入拖出自动写入/清除 embeddedInFrame
+     * 3. 导出时联通范围内所有元素（JPEG/PNG/PSD）
      */
     const handleSizeTemplatePlace = (e: Event) => {
       const detail = (e as CustomEvent<SizeTemplateActionDetail>).detail;
@@ -30964,36 +30993,24 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       });
       const position = computeTemplatePlacement(bounds, { width: detail.width, height: detail.height });
       
-      // 创建对应分辨率的白色图片 Data URL
-      // ⚠️ 不能用1×1像素的图片，否则 handleImageNaturalSizeLoaded 会按1×1的natural尺寸自动收缩节点
-      const canvas = document.createElement("canvas");
-      canvas.width = detail.width;
-      canvas.height = detail.height;
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(0, 0, detail.width, detail.height);
-      }
-      const blankImageSrc = canvas.toDataURL("image/png");
-      
       const nodeId = `size-template-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const bgColor = withCanvasFrameAlpha("#ffffff");
       const newNode: Node = {
         id: nodeId,
-        type: "asset",
+        type: "canvasFrame",
         position,
         selected: true,
-        style: { width: detail.width, height: detail.height },
+        style: { width: detail.width, height: detail.height, background: bgColor },
         zIndex: nextCanvasTopZ(nodesRef.current),
         data: {
           id: nodeId,
-          assetId: "size-template",
-          localSrc: blankImageSrc,
-          isGeneratingImage: false,
           title: detail.name,
-          assetType: "尺寸模板",
-          tags: [`${detail.width}×${detail.height}`],
-          imgW: detail.width,
-          imgH: detail.height,
+          width: detail.width,
+          height: detail.height,
+          bgColor,
+          originalBgColor: "#ffffff",
+          templateLayoutId: "__size__",
+          isSizeTemplate: true,
         },
       };
       
@@ -31015,7 +31032,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         }
       );
       toast.success(`「${detail.name}」已放到画布右侧`, {
-        description: "0 积分 · 空白图片节点,可直接编辑",
+        description: "0 积分 · 右键空白处可创建文字/图形/导入图片",
       });
     };
 
@@ -32735,6 +32752,31 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       e.preventDefault();
       const rect = containerRef.current?.getBoundingClientRect();
       if (selectedNodeIds.length === 0) {
+        // 检测鼠标是否落在某个 size-template frame 内
+        const flowPos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+        const sizeTemplateFrame = nodesRef.current.find(n => {
+          if (n.type !== "canvasFrame") return false;
+          const data = n.data as Record<string, unknown>;
+          if (!data.isSizeTemplate) return false;
+          const w = typeof data.width === "number" ? data.width : 0;
+          const h = typeof data.height === "number" ? data.height : 0;
+          return (
+            flowPos.x >= n.position.x &&
+            flowPos.x <= n.position.x + w &&
+            flowPos.y >= n.position.y &&
+            flowPos.y <= n.position.y + h
+          );
+        });
+        if (sizeTemplateFrame) {
+          setNodeCtxMenu({
+            x: e.clientX - (rect?.left || 0),
+            y: e.clientY - (rect?.top || 0),
+            nodeId: sizeTemplateFrame.id,
+            nodeType: "sizeTemplateFrame",
+            pasteOnly: false,
+          });
+          return;
+        }
         setNodeCtxMenu({
           x: e.clientX - (rect?.left || 0),
           y: e.clientY - (rect?.top || 0),
@@ -32753,7 +32795,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         grouped: areNodesGrouped(selectedNodeIds),
       });
     },
-    [areNodesGrouped, selectedNodeIds]
+    [areNodesGrouped, selectedNodeIds, screenToFlowPosition]
   );
 
   // ── Node right-click via custom event ──
@@ -33336,6 +33378,113 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             setIsZoomingToEdit(false);
           }, 950);
         }
+      } else if (action === "create-text") {
+        // 🔒 2026-12-01：在尺寸模板画板框内创建文字节点
+        const frame = getNodes().find(n => n.id === nodeId);
+        if (!frame || frame.type !== "canvasFrame") return;
+        const frameData = frame.data as Record<string, unknown>;
+        if (!frameData.isSizeTemplate) return;
+        const w = typeof frameData.width === "number" ? frameData.width : 0;
+        const h = typeof frameData.height === "number" ? frameData.height : 0;
+        pushHistory();
+        const id = `text-${Date.now()}`;
+        const textNode: Node = {
+          id,
+          type: "text",
+          position: {
+            x: frame.position.x + w / 2 - 100,
+            y: frame.position.y + h / 2 - 20,
+          },
+          data: {
+            id,
+            text: "文字内容",
+            fontSize: 48,
+            color: "#000000",
+            embeddedInFrame: nodeId,
+          },
+          selected: true,
+        };
+        setNodes(nds => [...nds.map(n => ({ ...n, selected: false })), textNode]);
+        setSelectedNodeIds([id]);
+        toast("已创建文字节点", { description: "双击文字可编辑" });
+      } else if (action === "create-shape") {
+        // 🔒 2026-12-01：在尺寸模板画板框内创建图形节点
+        const frame = getNodes().find(n => n.id === nodeId);
+        if (!frame || frame.type !== "canvasFrame") return;
+        const frameData = frame.data as Record<string, unknown>;
+        if (!frameData.isSizeTemplate) return;
+        const w = typeof frameData.width === "number" ? frameData.width : 0;
+        const h = typeof frameData.height === "number" ? frameData.height : 0;
+        pushHistory();
+        const id = `shape-${Date.now()}`;
+        const shapeNode: Node = {
+          id,
+          type: "shape",
+          position: {
+            x: frame.position.x + w / 2 - 60,
+            y: frame.position.y + h / 2 - 60,
+          },
+          data: {
+            id,
+            shapeType: "rectangle",
+            width: 120,
+            height: 120,
+            fill: "#3b82f6",
+            stroke: "#2563eb",
+            strokeWidth: 2,
+            embeddedInFrame: nodeId,
+          },
+          selected: true,
+        };
+        setNodes(nds => [...nds.map(n => ({ ...n, selected: false })), shapeNode]);
+        setSelectedNodeIds([id]);
+        toast("已创建图形节点", { description: "点击图形可编辑属性" });
+      } else if (action === "import-image") {
+        // 🔒 2026-12-01：在尺寸模板画板框内导入图片
+        const frame = getNodes().find(n => n.id === nodeId);
+        if (!frame || frame.type !== "canvasFrame") return;
+        const frameData = frame.data as Record<string, unknown>;
+        if (!frameData.isSizeTemplate) return;
+        const w = typeof frameData.width === "number" ? frameData.width : 0;
+        const h = typeof frameData.height === "number" ? frameData.height : 0;
+        // 触发浏览器文件选择框
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/*";
+        input.onchange = async (e: Event) => {
+          const target = e.target as HTMLInputElement;
+          const file = target.files?.[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = async (evt: ProgressEvent<FileReader>) => {
+            const src = evt.target?.result as string;
+            if (!src) return;
+            pushHistory();
+            const id = `asset-${Date.now()}`;
+            const assetNode: Node = {
+              id,
+              type: "asset",
+              position: {
+                x: frame.position.x + w / 2 - 150,
+                y: frame.position.y + h / 2 - 150,
+              },
+              style: { width: 300, height: 300 },
+              data: {
+                id,
+                assetId: id,
+                localSrc: src,
+                title: file.name.replace(/\.\w+$/, ""),
+                embeddedInFrame: nodeId,
+              },
+              selected: true,
+            };
+            setNodes(nds => [...nds.map(n => ({ ...n, selected: false })), assetNode]);
+            setSelectedNodeIds([id]);
+            toast("已导入图片", { description: "图片已添加到画板框内" });
+          };
+          reader.readAsDataURL(file);
+        };
+        input.click();
       }
     },
     [
