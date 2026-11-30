@@ -37026,35 +37026,90 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         ctx.fillStyle = background;
         ctx.fillRect(0, 0, width, height);
       }
-      const embeddedAssets = nodesRef.current
-        .filter(
-          node =>
-            node.type === "asset" &&
-            ((node.data as Record<string, unknown>).embeddedInFrame ===
-              frameNode.id)
-        )
+      // 收集版式框内所有节点（asset + text），按 zIndex 排序
+      const embeddedNodes = nodesRef.current
+        .filter(node => {
+          if (node.type !== "asset" && node.type !== "text") return false;
+          const d = node.data as Record<string, unknown>;
+          // 明确标记了 embeddedInFrame 的节点
+          if (d.embeddedInFrame === frameNode.id) return true;
+          // 兜底：中心点落在版式框内的节点也纳入
+          const nSize = getCanvasNodeSize(node);
+          const nCx = node.position.x + nSize.width / 2;
+          const nCy = node.position.y + nSize.height / 2;
+          return (
+            nCx >= frameNode.position.x &&
+            nCx <= frameNode.position.x + width &&
+            nCy >= frameNode.position.y &&
+            nCy <= frameNode.position.y + height
+          );
+        })
         .sort(
           (a, b) => ((a.zIndex as number) || 0) - ((b.zIndex as number) || 0)
         );
-      for (const assetNode of embeddedAssets) {
-        const src = await getVisibleAssetImageSourceFromNode(assetNode);
-        if (!src) continue;
-        try {
-          const readable = await loadReadableImageForCanvas(src);
-          const size = getCanvasNodeSize(assetNode);
+      for (const contentNode of embeddedNodes) {
+        if (contentNode.type === "asset") {
+          const src = await getVisibleAssetImageSourceFromNode(contentNode);
+          if (!src) continue;
           try {
-            ctx.drawImage(
-              readable.image,
-              assetNode.position.x - frameNode.position.x,
-              assetNode.position.y - frameNode.position.y,
-              size.width,
-              size.height
-            );
-          } finally {
-            readable.revoke();
+            const readable = await loadReadableImageForCanvas(src);
+            const size = getCanvasNodeSize(contentNode);
+            try {
+              ctx.drawImage(
+                readable.image,
+                contentNode.position.x - frameNode.position.x,
+                contentNode.position.y - frameNode.position.y,
+                size.width,
+                size.height
+              );
+            } finally {
+              readable.revoke();
+            }
+          } catch {
+            // Skip images that cannot be loaded instead of failing the whole frame export.
           }
-        } catch {
-          // Skip images that cannot be loaded instead of failing the whole frame export.
+        } else if (contentNode.type === "text") {
+          // 文字节点：用 canvas fillText 渲染到合成画布
+          try {
+            const nd = contentNode.data as Record<string, unknown>;
+            const text = (nd.text as string) || "";
+            if (!text) continue;
+            const fontFamily = (nd.fontFamily as string) || "Inter";
+            const fontSize = (nd.fontSize as number) || 32;
+            const fontWeight = (nd.fontWeight as number) || 400;
+            const color = (nd.color as string) || "#ffffff";
+            const textAlign = (nd.textAlign as string) || "left";
+            const lineHeight = (nd.lineHeight as number) || 1.4;
+            const letterSpacing = (nd.letterSpacing as number) || 0;
+            const nodeWidth = (nd.width as number) || 320;
+            const padding = 12;
+            const lh = fontSize * lineHeight;
+            const lines = text.split("\n");
+            const dx = contentNode.position.x - frameNode.position.x;
+            const dy = contentNode.position.y - frameNode.position.y;
+            ctx.save();
+            ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}, sans-serif`;
+            ctx.fillStyle = color;
+            ctx.textBaseline = "top";
+            ctx.textAlign = textAlign as CanvasTextAlign;
+            lines.forEach((line, i) => {
+              let x = dx + padding;
+              if (textAlign === "center") x = dx + nodeWidth / 2;
+              else if (textAlign === "right") x = dx + nodeWidth - padding;
+              if (letterSpacing !== 0) {
+                let cx = x;
+                for (const ch of line) {
+                  ctx.fillText(ch, cx, dy + padding + i * lh);
+                  cx += ctx.measureText(ch).width + letterSpacing * fontSize;
+                }
+              } else {
+                ctx.fillText(line, x, dy + padding + i * lh);
+              }
+            });
+            ctx.restore();
+          } catch {
+            // Skip text nodes that fail rendering.
+          }
         }
       }
       const templateLayer = await rasterizeTemplatePieces(
@@ -37082,13 +37137,23 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         1,
         Math.round((frameData.height as number) || 600)
       );
-      const embeddedAssets = nodesRef.current
-        .filter(
-          node =>
-            node.type === "asset" &&
-            ((node.data as Record<string, unknown>).embeddedInFrame ===
-              frameNode.id)
-        )
+      // 收集版式框内所有节点（asset + text），按 zIndex 排序
+      const embeddedNodes = nodesRef.current
+        .filter(node => {
+          if (node.type !== "asset" && node.type !== "text") return false;
+          const d = node.data as Record<string, unknown>;
+          if (d.embeddedInFrame === frameNode.id) return true;
+          // 兜底：中心点落在版式框内的节点也纳入
+          const nSize = getCanvasNodeSize(node);
+          const nCx = node.position.x + nSize.width / 2;
+          const nCy = node.position.y + nSize.height / 2;
+          return (
+            nCx >= frameNode.position.x &&
+            nCx <= frameNode.position.x + width &&
+            nCy >= frameNode.position.y &&
+            nCy <= frameNode.position.y + height
+          );
+        })
         .sort(
           (a, b) => ((a.zIndex as number) || 0) - ((b.zIndex as number) || 0)
         );
@@ -37105,41 +37170,102 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         compositeCtx.fillRect(0, 0, width, height);
       }
       const layers: Layer[] = [];
-      for (let index = 0; index < embeddedAssets.length; index += 1) {
-        const assetNode = embeddedAssets[index];
-        const src = await getVisibleAssetImageSourceFromNode(assetNode);
-        if (!src) continue;
-        const size = getCanvasNodeSize(assetNode);
-        const layerWidth = Math.max(1, Math.round(size.width));
-        const layerHeight = Math.max(1, Math.round(size.height));
-        const left = Math.round(assetNode.position.x - frameNode.position.x);
-        const top = Math.round(assetNode.position.y - frameNode.position.y);
-        try {
-          const readable = await loadReadableImageForCanvas(src);
-          const layerCanvas = document.createElement("canvas");
-          layerCanvas.width = layerWidth;
-          layerCanvas.height = layerHeight;
-          const layerCtx = layerCanvas.getContext("2d");
+      for (let index = 0; index < embeddedNodes.length; index += 1) {
+        const contentNode = embeddedNodes[index];
+        if (contentNode.type === "asset") {
+          const assetNode = contentNode;
+          const src = await getVisibleAssetImageSourceFromNode(assetNode);
+          if (!src) continue;
+          const size = getCanvasNodeSize(assetNode);
+          const layerWidth = Math.max(1, Math.round(size.width));
+          const layerHeight = Math.max(1, Math.round(size.height));
+          const left = Math.round(assetNode.position.x - frameNode.position.x);
+          const top = Math.round(assetNode.position.y - frameNode.position.y);
           try {
+            const readable = await loadReadableImageForCanvas(src);
+            const layerCanvas = document.createElement("canvas");
+            layerCanvas.width = layerWidth;
+            layerCanvas.height = layerHeight;
+            const layerCtx = layerCanvas.getContext("2d");
+            try {
+              if (!layerCtx) continue;
+              layerCtx.clearRect(0, 0, layerWidth, layerHeight);
+              layerCtx.drawImage(readable.image, 0, 0, layerWidth, layerHeight);
+              compositeCtx?.drawImage(layerCanvas, left, top);
+              layers.unshift({
+                name:
+                  ((assetNode.data as Record<string, unknown>).title as string) ||
+                  `图片 ${index + 1}`,
+                left,
+                top,
+                right: left + layerWidth,
+                bottom: top + layerHeight,
+                canvas: layerCanvas,
+              });
+            } finally {
+              readable.revoke();
+            }
+          } catch {
+            // Skip images that cannot be loaded; the export remains valid with the readable layers.
+          }
+        } else if (contentNode.type === "text") {
+          // 文字节点：单独渲染为 PSD 图层
+          try {
+            const nd = contentNode.data as Record<string, unknown>;
+            const text = (nd.text as string) || "";
+            if (!text) continue;
+            const fontFamily = (nd.fontFamily as string) || "Inter";
+            const fontSize = (nd.fontSize as number) || 32;
+            const fontWeight = (nd.fontWeight as number) || 400;
+            const color = (nd.color as string) || "#ffffff";
+            const textAlign = (nd.textAlign as string) || "left";
+            const lineHeight = (nd.lineHeight as number) || 1.4;
+            const letterSpacing = (nd.letterSpacing as number) || 0;
+            const nodeWidth = (nd.width as number) || 320;
+            const nodeHeight = (nd.height as number) || 80;
+            const padding = 12;
+            const lh = fontSize * lineHeight;
+            const lines = text.split("\n");
+            const left = Math.round(contentNode.position.x - frameNode.position.x);
+            const top = Math.round(contentNode.position.y - frameNode.position.y);
+            const layerW = Math.max(1, Math.round(nodeWidth));
+            const layerH = Math.max(1, Math.round(nodeHeight));
+            const layerCanvas = document.createElement("canvas");
+            layerCanvas.width = layerW;
+            layerCanvas.height = layerH;
+            const layerCtx = layerCanvas.getContext("2d");
             if (!layerCtx) continue;
-            layerCtx.clearRect(0, 0, layerWidth, layerHeight);
-            layerCtx.drawImage(readable.image, 0, 0, layerWidth, layerHeight);
+            layerCtx.font = `${fontWeight} ${fontSize}px ${fontFamily}, sans-serif`;
+            layerCtx.fillStyle = color;
+            layerCtx.textBaseline = "top";
+            layerCtx.textAlign = textAlign as CanvasTextAlign;
+            lines.forEach((line, i) => {
+              let x = padding;
+              if (textAlign === "center") x = layerW / 2;
+              else if (textAlign === "right") x = layerW - padding;
+              if (letterSpacing !== 0) {
+                let cx = x;
+                for (const ch of line) {
+                  layerCtx.fillText(ch, cx, padding + i * lh);
+                  cx += layerCtx.measureText(ch).width + letterSpacing * fontSize;
+                }
+              } else {
+                layerCtx.fillText(line, x, padding + i * lh);
+              }
+            });
             compositeCtx?.drawImage(layerCanvas, left, top);
             layers.unshift({
               name:
-                ((assetNode.data as Record<string, unknown>).title as string) ||
-                `Layer ${index + 1}`,
+                ((nd.title as string) || (text.slice(0, 12)) || `文字 ${index + 1}`),
               left,
               top,
-              right: left + layerWidth,
-              bottom: top + layerHeight,
+              right: left + layerW,
+              bottom: top + layerH,
               canvas: layerCanvas,
             });
-          } finally {
-            readable.revoke();
+          } catch {
+            // Skip text nodes that fail rendering.
           }
-        } catch {
-          // Skip images that cannot be loaded; the export remains valid with the readable layers.
         }
       }
       const templateLayer = await rasterizeTemplatePieces(
@@ -40938,6 +41064,52 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                     }
                   : n
               )
+            );
+          }
+          // 🔒 版式区域纳入判定（2026-12）：
+          // 拖动结束后，检查被拖节点（asset / text）是否落入某个版式画板框（canvasFrame + templateLayoutId）的 bounding box 内。
+          // 若落入 → 自动设 embeddedInFrame；若不再落入任何版式框 → 清除 embeddedInFrame。
+          // ⚠️ 只处理 asset 和 text 节点；版式框本身和其他类型节点不参与判定。
+          const draggedIds = new Set(nodes.map(n => n.id));
+          const templateFrames = nodesRef.current.filter(
+            n =>
+              n.type === "canvasFrame" &&
+              !!(n.data as Record<string, unknown>).templateLayoutId
+          );
+          if (templateFrames.length > 0) {
+            setNodes(nds =>
+              nds.map(n => {
+                if (!draggedIds.has(n.id)) return n;
+                if (n.type !== "asset" && n.type !== "text") return n;
+                const nSize = getCanvasNodeSize(n);
+                const nCx = n.position.x + nSize.width / 2;
+                const nCy = n.position.y + nSize.height / 2;
+                // 以节点中心点判定是否在版式框内
+                let matchedFrameId: string | undefined;
+                for (const frame of templateFrames) {
+                  const fData = frame.data as Record<string, unknown>;
+                  const fW = (fData.width as number) || 800;
+                  const fH = (fData.height as number) || 600;
+                  if (
+                    nCx >= frame.position.x &&
+                    nCx <= frame.position.x + fW &&
+                    nCy >= frame.position.y &&
+                    nCy <= frame.position.y + fH
+                  ) {
+                    matchedFrameId = frame.id;
+                    break;
+                  }
+                }
+                const prevEmbedded = (n.data as Record<string, unknown>).embeddedInFrame as string | undefined;
+                if (matchedFrameId === prevEmbedded) return n;
+                return {
+                  ...n,
+                  data: {
+                    ...(n.data as Record<string, unknown>),
+                    embeddedInFrame: matchedFrameId ?? null,
+                  },
+                };
+              })
             );
           }
         }}
