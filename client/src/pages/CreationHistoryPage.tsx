@@ -129,7 +129,7 @@ export default function CreationHistoryPage() {
 
   /** 社区上传对话框 */
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
-  const [prefilledUploadData, setPrefilledUploadData] = useState<{ imageUrl: string; prompt: string } | null>(null);
+  const [prefilledUploadData, setPrefilledUploadData] = useState<{ imageUrls: string[]; prompts: string[] } | null>(null);
 
   const tagNamesRef = useRef(tagNames);
   tagNamesRef.current = tagNames;
@@ -384,12 +384,15 @@ export default function CreationHistoryPage() {
    */
   const uploadSelected = () => {
     if (!selectedIds.length) return;
-    // 取第一张选中的图片作为预填数据
-    const firstRecord = records.find(r => r.id === selectedIds[0]);
-    if (!firstRecord) return;
+    // 最多取前 6 张
+    const ids = selectedIds.slice(0, 6);
+    const selectedRecords = ids
+      .map(id => records.find(r => r.id === id))
+      .filter((r): r is NonNullable<typeof r> => !!r);
+    if (!selectedRecords.length) return;
     setPrefilledUploadData({
-      imageUrl: firstRecord.src,
-      prompt: firstRecord.prompt || firstRecord.style || "未命名作品",
+      imageUrls: selectedRecords.map(r => r.src),
+      prompts: selectedRecords.map(r => r.prompt || r.style || "未命名作品"),
     });
     setUploadDialogOpen(true);
   };

@@ -1,5 +1,6 @@
 /**
  * UploadDialog — 创意社区上传对话框
+ * 支持单张和批量（最多 6 张）上传
  * 包含 5 项必选声明 + 免责条款确认 + 标签选择
  */
 import { useState, useRef, useEffect } from "react";
@@ -8,10 +9,15 @@ import { useTheme } from "@/contexts/ThemeContext";
 import { X, Upload, AlertCircle, CheckCircle2 } from "lucide-react";
 import { DESIGN_TAGS, TAG_CATEGORIES } from "@/shared/design-tags";
 
+const MAX_IMAGES = 6;
+
 interface UploadDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   prefilledData?: {
+    imageUrls?: string[];
+    prompts?: string[];
+    // 兼容旧的单图字段
     imageUrl?: string;
     prompt?: string;
     title?: string;
@@ -27,13 +33,15 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   const border = isDark ? "#2a2a2a" : "#e5e5e5";
   const inputBg = isDark ? "#2a2a2a" : "#f5f5f5";
 
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string>(prefilledData?.imageUrl || "");
-  const [title, setTitle] = useState(prefilledData?.title || "");
+  // 多图模式：files[i] 对应 previewUrls[i]
+  const [files, setFiles] = useState<(File | null)[]>([null]);
+  const [previewUrls, setPreviewUrls] = useState<string[]>([""]);
+
+  const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
-  const [prompt, setPrompt] = useState(prefilledData?.prompt || "");
+  const [prompt, setPrompt] = useState("");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
-  
+
   // 5 项必选声明
   const [isAiGenerated, setIsAiGenerated] = useState(false);
   const [isOriginal, setIsOriginal] = useState(false);
@@ -42,130 +50,174 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   const [disclaimerAccepted, setDisclaimerAccepted] = useState(false);
 
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<string>("");
   const [error, setError] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const replaceIndexRef = useRef<number | null>(null);
 
-  // 从创作历史预填图片时，自动 fetch imageUrl 转成 File，
-  // 使 canSubmit 直接满足，用户无需再手动选文件
+  // 计算实际图片数量（有预览 URL 的槽位）
+  const imageCount = previewUrls.filter(u => u).length;
+  const isBatch = imageCount > 1;
+
+  // 从预填数据加载图片（支持多图和旧的单图字段）
   useEffect(() => {
-    if (!open || !prefilledData?.imageUrl) return;
-    const imageUrl: string = prefilledData.imageUrl;
-    let cancelled = false;
-    (async () => {
-      try {
-        // data URL / blob URL 直接可用；http(s) 远端地址需 fetch
-        const isRemote = /^https?:/i.test(imageUrl);
-        let blob: Blob;
-        if (isRemote) {
-          const res = await fetch(imageUrl);
-          if (!res.ok) throw new Error(`加载图片失败 (${res.status})`);
-          blob = await res.blob();
-        } else {
-          blob = await (await fetch(imageUrl)).blob();
-        }
-        if (!blob.type.startsWith("image/")) {
-          throw new Error("预填内容不是图片");
-        }
-        if (cancelled) return;
-        const ext = (blob.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
-        const file = new File([blob], `creation-${Date.now()}.${ext}`, { type: blob.type });
-        setSelectedFile(file);
-        setPreviewUrl(imageUrl);
-        setError("");
-      } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : "预填图片加载失败，请手动选择文件");
-        }
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [open, prefilledData?.imageUrl]);
+    if (!open) return;
 
-  const canSubmit = selectedFile && 
-    isAiGenerated !== null && 
-    isOriginal !== null && 
-    isOpenSource !== null && 
-    allowCommercialUse !== null && 
+    // 兼容新旧字段
+    const urls: string[] = prefilledData?.imageUrls?.length
+      ? prefilledData.imageUrls.slice(0, MAX_IMAGES)
+      : prefilledData?.imageUrl
+        ? [prefilledData.imageUrl]
+        : [];
+
+    const promptList = prefilledData?.prompts?.length
+      ? prefilledData.prompts
+      : prefilledData?.prompt
+        ? [prefilledData.prompt]
+        : [];
+
+    if (!urls.length) return;
+
+    // 预填 prompt（取第一张）
+    setPrompt(promptList[0] || "");
+    setTitle(prefilledData?.title || "");
+
+    // 初始化槽位
+    setPreviewUrls(urls.map(() => ""));
+    setFiles(urls.map(() => null));
+
+    let cancelled = false;
+
+    // 并行 fetch 所有图片转 File
+    urls.forEach((imageUrl, idx) => {
+      (async () => {
+        try {
+          const res = await fetch(imageUrl);
+          if (!res.ok) throw new Error(`图片 ${idx + 1} 加载失败 (${res.status})`);
+          const blob = await res.blob();
+          if (!blob.type.startsWith("image/")) throw new Error(`图片 ${idx + 1} 格式不支持`);
+          if (cancelled) return;
+          const ext = (blob.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
+          const file = new File([blob], `creation-${Date.now()}-${idx}.${ext}`, { type: blob.type });
+          setFiles(prev => { const next = [...prev]; next[idx] = file; return next; });
+          setPreviewUrls(prev => { const next = [...prev]; next[idx] = imageUrl; return next; });
+        } catch (err) {
+          if (!cancelled) setError(err instanceof Error ? err.message : `图片 ${idx + 1} 加载失败`);
+        }
+      })();
+    });
+
+    return () => { cancelled = true; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, prefilledData?.imageUrls?.join(","), prefilledData?.imageUrl]);
+
+  const allFilesReady = files.every((f, i) => !previewUrls[i] || f !== null);
+  const canSubmit = allFilesReady &&
+    files.some(f => f !== null) &&
+    isAiGenerated &&
+    isOriginal &&
+    isOpenSource &&
+    allowCommercialUse &&
     disclaimerAccepted &&
     selectedTags.length > 0;
 
   function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const selected = Array.from(e.target.files || []);
+    if (!selected.length) return;
 
-    if (!file.type.startsWith("image/")) {
-      setError("请选择图片文件");
-      return;
+    const idx = replaceIndexRef.current;
+
+    if (idx !== null) {
+      // 替换特定槽位
+      const file = selected[0];
+      if (!file.type.startsWith("image/")) { setError("请选择图片文件"); return; }
+      if (file.size > 10 * 1024 * 1024) { setError("图片大小不能超过 10MB"); return; }
+      setFiles(prev => { const next = [...prev]; next[idx] = file; return next; });
+      setPreviewUrls(prev => { const next = [...prev]; next[idx] = URL.createObjectURL(file); return next; });
+      replaceIndexRef.current = null;
+    } else {
+      // 手动选文件（无预填时），只取第一张
+      const file = selected[0];
+      if (!file.type.startsWith("image/")) { setError("请选择图片文件"); return; }
+      if (file.size > 10 * 1024 * 1024) { setError("图片大小不能超过 10MB"); return; }
+      setFiles([file]);
+      setPreviewUrls([URL.createObjectURL(file)]);
     }
-
-    if (file.size > 10 * 1024 * 1024) {
-      setError("图片大小不能超过 10MB");
-      return;
-    }
-
-    setSelectedFile(file);
-    setPreviewUrl(URL.createObjectURL(file));
     setError("");
+    if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
   function toggleTag(tagId: string) {
-    setSelectedTags(prev => 
-      prev.includes(tagId) 
-        ? prev.filter(t => t !== tagId)
-        : [...prev, tagId]
+    setSelectedTags(prev =>
+      prev.includes(tagId) ? prev.filter(t => t !== tagId) : [...prev, tagId]
     );
   }
 
   async function handleSubmit() {
     if (!canSubmit) return;
-
     setUploading(true);
     setError("");
 
+    const validFiles = files.filter((f): f is File => f !== null);
+    let successCount = 0;
+
     try {
-      const formData = new FormData();
-      formData.append("image", selectedFile!);
-      formData.append("title", title);
-      formData.append("description", description);
-      formData.append("prompt", prompt);
-      formData.append("tags", JSON.stringify(selectedTags));
-      formData.append("isAiGenerated", String(isAiGenerated));
-      formData.append("isOriginal", String(isOriginal));
-      formData.append("isOpenSource", String(isOpenSource));
-      formData.append("allowCommercialUse", String(allowCommercialUse));
-      formData.append("disclaimerAccepted", String(disclaimerAccepted));
+      for (let i = 0; i < validFiles.length; i++) {
+        setUploadProgress(validFiles.length > 1 ? `正在上传第 ${i + 1} / ${validFiles.length} 张...` : "");
+        const formData = new FormData();
+        formData.append("image", validFiles[i]);
+        formData.append("title", title || `作品 ${i + 1}`);
+        formData.append("description", description);
+        formData.append("prompt", prompt);
+        formData.append("tags", JSON.stringify(selectedTags));
+        formData.append("isAiGenerated", String(isAiGenerated));
+        formData.append("isOriginal", String(isOriginal));
+        formData.append("isOpenSource", String(isOpenSource));
+        formData.append("allowCommercialUse", String(allowCommercialUse));
+        formData.append("disclaimerAccepted", String(disclaimerAccepted));
 
-      const response = await fetch("/api/community/posts", {
-        method: "POST",
-        headers: communityAuthHeaders(),
-        body: formData,
-      });
+        const response = await fetch("/api/community/posts", {
+          method: "POST",
+          headers: communityAuthHeaders(),
+          body: formData,
+        });
 
-      if (!response.ok) {
-        const data = await response.json();
-        // 特殊处理艺术家权限错误
-        if (data.error?.includes("艺术家") || data.error?.includes("artist") || response.status === 403) {
-          throw new Error("您暂无上传权限，需要先获得艺术家认证。请联系管理员申请。");
+        if (!response.ok) {
+          const data = await response.json();
+          if (data.error?.includes("艺术家") || data.error?.includes("artist") || response.status === 403) {
+            throw new Error("您暂无上传权限，需要先获得艺术家认证。请联系管理员申请。");
+          }
+          throw new Error(data.error || `第 ${i + 1} 张上传失败`);
         }
-        throw new Error(data.error || "上传失败");
+        successCount++;
       }
-
       onOpenChange(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "上传失败,请重试");
+      setError(
+        (successCount > 0 ? `已成功上传 ${successCount} 张，` : "") +
+        (err instanceof Error ? err.message : "上传失败，请重试")
+      );
     } finally {
       setUploading(false);
+      setUploadProgress("");
     }
   }
 
   if (!open) return null;
+
+  // 计算网格列数
+  const gridCols = imageCount <= 1 ? 1 : imageCount <= 2 ? 2 : imageCount <= 4 ? 2 : 3;
+  const cellHeight = imageCount <= 1 ? 300 : imageCount <= 4 ? 160 : 120;
 
   return (
     <div style={{ position: "fixed", inset: 0, zIndex: 9999, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.6)" }}>
       <div style={{ background: bg, borderRadius: "var(--radius-lg)", width: "90%", maxWidth: "600px", maxHeight: "90vh", overflow: "hidden", display: "flex", flexDirection: "column", border: `1px solid ${border}` }}>
         {/* Header */}
         <div style={{ padding: "var(--space-lg)", borderBottom: `1px solid ${border}`, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h2 className="type-headline" style={{ color: text }}>发布到社区</h2>
+          <h2 className="type-headline" style={{ color: text }}>
+            发布到社区
+            {isBatch && <span className="type-caption" style={{ color: subText, marginLeft: 8, fontWeight: 400 }}>共 {imageCount} 张</span>}
+          </h2>
           <button onClick={() => onOpenChange(false)} style={{ background: "none", border: "none", cursor: "pointer", color: subText }}>
             <X size={20} />
           </button>
@@ -173,9 +225,11 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
 
         {/* Content */}
         <div style={{ flex: 1, overflowY: "auto", padding: "var(--space-lg)", display: "flex", flexDirection: "column", gap: "var(--space-lg)" }}>
-          {/* File Upload */}
+          {/* File Upload 区域 */}
           <div>
-            <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}>发布到社区</label>
+            <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}>
+              上传图片{isBatch ? `（${imageCount} 张）` : ""}
+            </label>
             <input
               ref={fileInputRef}
               type="file"
@@ -183,25 +237,56 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
               onChange={handleFileSelect}
               style={{ display: "none" }}
             />
-            {previewUrl ? (
-              <div style={{ position: "relative", borderRadius: "var(--radius-md)", overflow: "hidden", border: `1px solid ${border}` }}>
-                <img src={previewUrl} alt="预览" style={{ width: "100%", maxHeight: "300px", objectFit: "contain", background: "#000" }} />
-                <button
-                  onClick={() => fileInputRef.current?.click()}
-                  className="type-caption"
-                  style={{ position: "absolute", top: "var(--space-sm)", right: "var(--space-sm)", padding: "var(--space-xs) var(--space-sm)", background: "rgba(0,0,0,0.7)", color: "#fff", border: "none", borderRadius: "var(--radius-sm)", cursor: "pointer" }}
-                >
-                  更换图片
-                </button>
+
+            {imageCount > 0 ? (
+              <div style={{
+                display: "grid",
+                gridTemplateColumns: `repeat(${gridCols}, 1fr)`,
+                gap: "4px",
+                borderRadius: "var(--radius-md)",
+                overflow: "hidden",
+                border: `1px solid ${border}`,
+              }}>
+                {previewUrls.map((url, idx) => (
+                  url ? (
+                    <div key={idx} style={{ position: "relative", height: cellHeight, background: "#000" }}>
+                      <img
+                        src={url}
+                        alt={`图片 ${idx + 1}`}
+                        style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                      />
+                      {/* 加载中遮罩 */}
+                      {!files[idx] && (
+                        <div style={{ position: "absolute", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                          <span style={{ color: "#fff", fontSize: 11 }}>加载中...</span>
+                        </div>
+                      )}
+                      {/* 替换按钮 */}
+                      <button
+                        onClick={() => { replaceIndexRef.current = idx; fileInputRef.current?.click(); }}
+                        className="type-caption"
+                        style={{ position: "absolute", top: 4, right: 4, padding: "2px 6px", background: "rgba(0,0,0,0.65)", color: "#fff", border: "none", borderRadius: 4, cursor: "pointer", fontSize: 11 }}
+                      >
+                        更换
+                      </button>
+                      {/* 序号徽标 */}
+                      {isBatch && (
+                        <span style={{ position: "absolute", bottom: 4, left: 4, background: "rgba(0,0,0,0.6)", color: "#fff", fontSize: 10, padding: "1px 5px", borderRadius: 3 }}>
+                          {idx + 1}
+                        </span>
+                      )}
+                    </div>
+                  ) : null
+                ))}
               </div>
             ) : (
               <button
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => { replaceIndexRef.current = null; fileInputRef.current?.click(); }}
                 style={{ width: "100%", padding: "var(--space-lg)", border: `2px dashed ${border}`, borderRadius: "var(--radius-md)", background: "none", cursor: "pointer", display: "flex", flexDirection: "column", alignItems: "center", gap: "var(--space-sm)" }}
               >
                 <Upload size={32} style={{ color: subText }} />
-                <span className="type-body" style={{ color: subText }}>点击发布到社区</span>
-                <span className="type-caption" style={{ color: subText }}>支持 JPG、PNG、WEBP,最大 10MB</span>
+                <span className="type-body" style={{ color: subText }}>点击选择图片</span>
+                <span className="type-caption" style={{ color: subText }}>支持 JPG、PNG、WEBP，最大 10MB</span>
               </button>
             )}
           </div>
@@ -286,48 +371,20 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
             )}
           </div>
 
+          {/* 作品声明 */}
           <div style={{ padding: "var(--space-md)", background: isDark ? "#2a2a2a" : "#f9f9f9", borderRadius: "var(--radius-md)", display: "flex", flexDirection: "column", gap: "var(--space-sm)" }}>
             <p className="type-body-strong" style={{ color: text, marginBottom: "var(--space-xs)" }}>作品声明(必填)</p>
-            
-            <label style={{ display: "flex", alignItems: "center", gap: "var(--space-sm)", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={isAiGenerated}
-                onChange={e => setIsAiGenerated(e.target.checked)}
-                style={{ width: "16px", height: "16px" }}
-              />
-              <span className="type-body" style={{ color: text }}>此作品为 AI 生成</span>
-            </label>
-
-            <label style={{ display: "flex", alignItems: "center", gap: "var(--space-sm)", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={isOriginal}
-                onChange={e => setIsOriginal(e.target.checked)}
-                style={{ width: "16px", height: "16px" }}
-              />
-              <span className="type-body" style={{ color: text }}>此作品为原创</span>
-            </label>
-
-            <label style={{ display: "flex", alignItems: "center", gap: "var(--space-sm)", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={isOpenSource}
-                onChange={e => setIsOpenSource(e.target.checked)}
-                style={{ width: "16px", height: "16px" }}
-              />
-              <span className="type-body" style={{ color: text }}>愿意开源/分享此作品</span>
-            </label>
-
-            <label style={{ display: "flex", alignItems: "center", gap: "var(--space-sm)", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={allowCommercialUse}
-                onChange={e => setAllowCommercialUse(e.target.checked)}
-                style={{ width: "16px", height: "16px" }}
-              />
-              <span className="type-body" style={{ color: text }}>允许他人商用此作品</span>
-            </label>
+            {[
+              { label: "此作品为 AI 生成", value: isAiGenerated, setter: setIsAiGenerated },
+              { label: "此作品为原创", value: isOriginal, setter: setIsOriginal },
+              { label: "愿意开源/分享此作品", value: isOpenSource, setter: setIsOpenSource },
+              { label: "允许他人商用此作品", value: allowCommercialUse, setter: setAllowCommercialUse },
+            ].map(({ label, value, setter }) => (
+              <label key={label} style={{ display: "flex", alignItems: "center", gap: "var(--space-sm)", cursor: "pointer" }}>
+                <input type="checkbox" checked={value} onChange={e => setter(e.target.checked)} style={{ width: "16px", height: "16px" }} />
+                <span className="type-body" style={{ color: text }}>{label}</span>
+              </label>
+            ))}
           </div>
 
           {/* 免责声明 */}
@@ -342,12 +399,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
               </div>
             </div>
             <label style={{ display: "flex", alignItems: "center", gap: "var(--space-sm)", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={disclaimerAccepted}
-                onChange={e => setDisclaimerAccepted(e.target.checked)}
-                style={{ width: "16px", height: "16px" }}
-              />
+              <input type="checkbox" checked={disclaimerAccepted} onChange={e => setDisclaimerAccepted(e.target.checked)} style={{ width: "16px", height: "16px" }} />
               <span className="type-body-strong" style={{ color: text }}>我已阅读并同意以上免责声明</span>
             </label>
           </div>
@@ -362,7 +414,10 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
         </div>
 
         {/* Footer */}
-        <div style={{ padding: "var(--space-lg)", borderTop: `1px solid ${border}`, display: "flex", gap: "var(--space-sm)", justifyContent: "flex-end" }}>
+        <div style={{ padding: "var(--space-lg)", borderTop: `1px solid ${border}`, display: "flex", gap: "var(--space-sm)", justifyContent: "flex-end", alignItems: "center" }}>
+          {uploading && uploadProgress && (
+            <span className="type-caption" style={{ color: subText, flex: 1 }}>{uploadProgress}</span>
+          )}
           <button
             onClick={() => onOpenChange(false)}
             className="type-body"
@@ -381,7 +436,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
             ) : (
               <>
                 <Upload size={16} />
-                发布到社区
+                {isBatch ? `发布 ${imageCount} 张到社区` : "发布到社区"}
               </>
             )}
           </button>
