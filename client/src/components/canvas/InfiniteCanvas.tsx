@@ -12497,6 +12497,16 @@ function CanvasFrameNode({
         id="bottom"
         style={{ opacity: 0 }}
       />
+
+      {/* 文本备注（2026-12-25：为画板添加备注功能） */}
+      <AssetInlineNote
+        nodeId={id}
+        note={(data.note as string) || ""}
+        noteOpen={!!(data.noteOpen as boolean)}
+        noteEditing={!!(data.noteEditing as boolean)}
+        parentWidth={w}
+        isDark={isDark}
+      />
     </div>
   );
 }
@@ -33406,7 +33416,22 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             ...updated.filter(n => actionIdSet.has(n.id)),
           ];
         });
-        toast("已打开文本备注", { description: "备注框已显示在图片节点下方" });
+        // 🔒 2026-12-25: 支持为画板添加文本备注
+        const hasCanvasFrame = actionIds.some(aid => {
+          const n = nds.find(node => node.id === aid);
+          return n?.type === "canvasFrame";
+        });
+        const hasAsset = actionIds.some(aid => {
+          const n = nds.find(node => node.id === aid);
+          return n?.type === "asset";
+        });
+        if (hasCanvasFrame && hasAsset) {
+          toast("已打开文本备注", { description: "备注框已显示在节点下方" });
+        } else if (hasCanvasFrame) {
+          toast("已打开文本备注", { description: "备注框已显示在画板下方" });
+        } else {
+          toast("已打开文本备注", { description: "备注框已显示在图片节点下方" });
+        }
       } else if (action === "edit-asset") {
         const node =
           getLatestAssetNode(nodeId) || nodes.find(n => n.id === nodeId);
@@ -41278,27 +41303,26 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               )
             );
           }
-          // 🔒 版式区域纳入判定（2026-12）：
-          // 拖动结束后，检查被拖节点（asset / text）是否落入某个版式画板框（canvasFrame + templateLayoutId）的 bounding box 内。
-          // 若落入 → 自动设 embeddedInFrame；若不再落入任何版式框 → 清除 embeddedInFrame。
-          // ⚠️ 只处理 asset 和 text 节点；版式框本身和其他类型节点不参与判定。
+          // 🔒 画板区域纳入判定(2026-12,更新于2026-12-25):
+          // 拖动结束后,检查被拖节点(asset / text / shape)是否落入某个画板框(canvasFrame)的 bounding box 内。
+          // 若落入 → 自动设 embeddedInFrame；若不再落入任何画板框 → 清除 embeddedInFrame。
+          // ⚠️ 只处理 asset、text 和 shape 节点；画板框本身和其他类型节点不参与判定。
           const draggedIds = new Set(nodes.map(n => n.id));
-          const templateFrames = nodesRef.current.filter(
-            n =>
-              n.type === "canvasFrame" &&
-              !!(n.data as Record<string, unknown>).templateLayoutId
+          const allFrames = nodesRef.current.filter(
+            n => n.type === "canvasFrame"
           );
-          if (templateFrames.length > 0) {
+          if (allFrames.length > 0) {
             setNodes(nds =>
               nds.map(n => {
                 if (!draggedIds.has(n.id)) return n;
-                if (n.type !== "asset" && n.type !== "text") return n;
+                // 扩展到支持 shape 节点
+                if (n.type !== "asset" && n.type !== "text" && n.type !== "shape") return n;
                 const nSize = getCanvasNodeSize(n);
                 const nCx = n.position.x + nSize.width / 2;
                 const nCy = n.position.y + nSize.height / 2;
-                // 以节点中心点判定是否在版式框内
+                // 以节点中心点判定是否在画板框内
                 let matchedFrameId: string | undefined;
-                for (const frame of templateFrames) {
+                for (const frame of allFrames) {
                   const fData = frame.data as Record<string, unknown>;
                   const fW = (fData.width as number) || 800;
                   const fH = (fData.height as number) || 600;
