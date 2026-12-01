@@ -468,7 +468,46 @@ describe("艺术家上传真实 multipart HTTP 边界", () => {
     expect(await store.listPosts({})).toEqual([]);
   });
 
-  it.each((["title", "description", "prompt"] as const).flatMap(field =>
+  it.each([
+    { label: "缺省", prompt: undefined, expected: "" },
+    { label: "空串", prompt: "", expected: "" },
+    { label: "空白", prompt: " \t\n ", expected: "" },
+    { label: "有效字符串", prompt: "测试提示词", expected: "测试提示词" },
+    { label: "带首尾空白", prompt: " \t 测试提示词 \n ", expected: "测试提示词" },
+  ])("提示词为$label 时可发布，规范化后持久化并可通过 HTTP 读取", async ({ prompt, expected }) => {
+    await grantArtistViaHttp();
+    const fields: Record<string, string> = uploadFields();
+    if (prompt === undefined) delete fields.prompt;
+    else fields.prompt = prompt;
+    const filesBefore = await uploadedFiles();
+    const uploaded = await uploadPost("artist", fields);
+    expect(uploaded.status).toBe(200);
+    expect(uploaded.body.prompt).toBe(expected);
+    expect(persistence.documents.get("community-posts").posts).toEqual([uploaded.body]);
+    expect(await store.getPost(uploaded.body.id)).toEqual(uploaded.body);
+    const fetched = await request("GET", `/posts/${uploaded.body.id}`, "artist");
+    expect(fetched.status).toBe(200);
+    expect(fetched.body.prompt).toBe(expected);
+    const filePath = path.join(uploadsRoot, "community", path.basename(uploaded.body.imageUrl));
+    expect(await uploadedFiles()).toEqual([...filesBefore, filePath].sort());
+    expect(await readFile(filePath)).toEqual(imageBytes);
+  });
+
+  it.each(["数组", "对象"] as const)("提示词为%s 时返回明确 400，且不新增帖子或上传文件", async invalid => {
+    await grantArtistViaHttp();
+    const fields: Record<string, string> = uploadFields();
+    delete fields.prompt;
+    if (invalid === "数组") fields["prompt[]"] = "不能接受的数组";
+    else fields["prompt[value]"] = "不能接受的对象";
+    const filesBefore = await uploadedFiles();
+    expect(await uploadPost("artist", fields)).toEqual({
+      status: 400, body: { error: "提示词必须为字符串" },
+    });
+    expect(await uploadedFiles()).toEqual(filesBefore);
+    expect(await store.listPosts({})).toEqual([]);
+  });
+
+  it.each((["title", "description"] as const).flatMap(field =>
     (["缺失", "空串", "空白", "数组", "对象"] as const).map(invalid => ({ field, invalid }))))(
     "$field 为$invalid 时返回明确 400，且不新增帖子或上传文件", async ({ field, invalid }) => {
       await grantArtistViaHttp();
@@ -480,7 +519,7 @@ describe("艺术家上传真实 multipart HTTP 边界", () => {
       if (invalid === "数组") fields[`${field}[]`] = "不能接受的数组";
       if (invalid === "对象") fields[`${field}[value]`] = "不能接受的对象";
       const filesBefore = await uploadedFiles();
-      const label = { title: "作品标题", description: "作品描述", prompt: "提示词" }[field];
+      const label = { title: "作品标题", description: "作品描述" }[field];
       expect(await uploadPost("artist", fields)).toEqual({
         status: 400, body: { error: `请填写${label}（不能为空）` },
       });

@@ -28,8 +28,15 @@ function mount(prefilledData?: Record<string, unknown>, fetcher = vi.fn(async (.
   const effects: Array<() => void> = [];
   const resizeCallbacks = new Set<() => void>();
   const portals: Array<{ child: Element; target: any }> = [];
+  const fieldNodes: Record<string, { control: { focus: ReturnType<typeof vi.fn> }; querySelector: ReturnType<typeof vi.fn>; getBoundingClientRect: () => { top: number } }> = Object.fromEntries(["images", "title", "description", "tags", "disclaimer"].map((field, index) => {
+    const control = { focus: vi.fn() };
+    return [field, { control, querySelector: vi.fn(() => control), getBoundingClientRect: () => ({ top: 100 + index * 180 - scrollContent.scrollTop }) }];
+  }));
   const scrollContent = {
     scrollTop: 0, scrollHeight: 1200, clientHeight: 400, children: [],
+    getBoundingClientRect: () => ({ top: 100 }),
+    querySelector: vi.fn((selector: string) => fieldNodes[selector.match(/data-upload-field="([^"]+)"/)?.[1] ?? ""]),
+    scrollTo: vi.fn(({ top }: { top: number }) => { scrollContent.scrollTop = top; }),
     scrollBy: vi.fn(({ top }: { top: number }) => {
       scrollContent.scrollTop = Math.max(0, Math.min(scrollContent.scrollHeight - scrollContent.clientHeight, scrollContent.scrollTop + top));
     }),
@@ -137,7 +144,7 @@ function mount(prefilledData?: Record<string, unknown>, fetcher = vi.fn(async (.
     render();
   };
   render();
-  return { props, render, elements, text, send, checkboxes, fields, select, completeRequiredFields, submit, settle, fetcher, onOpenChange, scrollContent, scroll, resize, portals };
+  return { props, render, elements, text, send, checkboxes, fields, select, completeRequiredFields, submit, settle, fetcher, onOpenChange, scrollContent, scroll, resize, portals, fieldNodes };
 }
 
 describe("社区上传表单", () => {
@@ -151,8 +158,8 @@ describe("社区上传表单", () => {
   });
 
   it.each([
-    [0, "标题", ""], [1, "描述", ""], [2, "提示词", ""],
-    [0, "标题", " \t\n "], [1, "描述", " \t\n "], [2, "提示词", " \t\n "],
+    [0, "标题", ""], [1, "描述", ""],
+    [0, "标题", " \t\n "], [1, "描述", " \t\n "],
   ])("第 %i 个文本必填项%s为空或纯空白时零 POST", async (index, label, value) => {
     const view = mount();
     view.select(image());
@@ -166,18 +173,76 @@ describe("社区上传表单", () => {
     expect(view.text(alert)).toBe(`必填项未完成，请填写/勾选：填写${label}`);
   });
 
-  it("六项必填前显示红星，作品声明自愿选择且不自动勾选", () => {
+  it("五项必填前显示红星，提示词选填且作品声明不自动勾选", () => {
     const view = mount();
     const headings = view.elements().filter(node => ["label", "p"].includes(node.type) && node.props.className === "type-body-strong");
-    expect(headings.map(node => view.text(node))).toEqual(["*上传图片", "*标题", "*描述", "*提示词", "*设计标签", "作品声明（自愿选择）", "*免责声明"]);
-    headings.filter(node => !view.text(node).startsWith("作品声明")).forEach(node => {
+    expect(headings.map(node => view.text(node))).toEqual(["*上传图片", "*标题", "*描述", "提示词（选填）", "*设计标签", "作品声明（自愿选择）", "*免责声明"]);
+    headings.filter(node => view.text(node).startsWith("*")).forEach(node => {
       const star = node.props.children[0];
       expect(view.text(star)).toBe("*");
       expect(star.props.style.color).toBe("#ef4444");
     });
-    expect(view.fields().every(node => node.props.required && node.props["aria-required"] === "true")).toBe(true);
+    expect(view.fields().slice(0, 2).every(node => node.props.required && node.props["aria-required"] === "true")).toBe(true);
+    expect(view.fields()[2].props.required).toBeUndefined();
+    expect(view.fields()[2].props["aria-required"]).toBeUndefined();
     expect(view.checkboxes().every(node => node.props.checked === false)).toBe(true);
     expect(view.text()).toContain("未勾选不代表同意开源或授权他人商用");
+  });
+
+  it.each(["", " \t\n "])("提示词为 %j 时仍能提交且保存为空字符串", async value => {
+    const view = mount();
+    view.select(image());
+    view.completeRequiredFields();
+    view.fields()[2].props.onChange({ target: { value } });
+    view.render();
+    expect(view.elements().some(node => node.props.id === "community-upload-requirements")).toBe(false);
+    await view.submit();
+    expect(view.fetcher).toHaveBeenCalledTimes(1);
+    expect((view.fetcher.mock.calls[0][1].body as FormData).get("prompt")).toBe("");
+  });
+
+  it("提交按表单顺序定位首个缺项，补齐后定位下一项并清除已填项高亮", async () => {
+    const view = mount();
+    view.scroll(800);
+    await view.submit();
+    expect(view.scrollContent.scrollTop).toBe(0);
+    expect(view.fieldNodes.images.control.focus).toHaveBeenCalledWith({ preventScroll: true });
+    view.select(image());
+    await view.submit();
+    expect(view.scrollContent.scrollTop).toBe(168);
+    expect(view.fieldNodes.title.control.focus).toHaveBeenCalledWith({ preventScroll: true });
+    view.fields()[0].props.onChange({ target: { value: "标题" } });
+    view.render();
+    expect(view.elements().find(node => node.props["data-upload-field"] === "title")!.props["data-upload-invalid"]).toBe(false);
+    await view.submit();
+    expect(view.fieldNodes.description.control.focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(view.scrollContent.scrollTop).toBe(348);
+    view.fields()[1].props.onChange({ target: { value: "描述" } });
+    view.render();
+    await view.submit();
+    expect(view.fieldNodes.tags.control.focus).toHaveBeenCalledWith({ preventScroll: true });
+    view.checkboxes()[0].props.onChange({ target: { checked: true } });
+    view.render();
+    await view.submit();
+    expect(view.fieldNodes.disclaimer.control.focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(view.fetcher).not.toHaveBeenCalled();
+    expect(view.scrollContent.scrollTo).toHaveBeenLastCalledWith({ top: 708, behavior: "instant" });
+  });
+
+  it("缺项列表可点选定位，重复提交同一缺项仍重新定位，关闭重开清除校验态", async () => {
+    const view = mount();
+    view.elements().find(node => node.type === "button" && view.text(node) === "至少选择一个标签")!.props.onClick();
+    view.render();
+    expect(view.fieldNodes.tags.control.focus).toHaveBeenCalledTimes(1);
+    await view.submit();
+    view.scroll(800);
+    await view.submit();
+    expect(view.fieldNodes.images.control.focus).toHaveBeenCalledTimes(2);
+    expect(view.scrollContent.scrollTop).toBe(0);
+    view.props.open = false; view.render();
+    view.props.open = true; view.render();
+    expect(view.elements().some(node => node.props["data-upload-invalid"] === true)).toBe(false);
+    expect(view.elements().some(node => node.props.role === "alert")).toBe(false);
   });
 
   it("独立滚动内容、常驻轨道、固定头尾和有高度上限的提示区保留可用空间", async () => {
@@ -258,7 +323,7 @@ describe("社区上传表单", () => {
     expect(view.text()).not.toContain("已到底");
   });
 
-  it("三个文本必填项修剪后传入 POST，清除缺项提示", async () => {
+  it("两个必填文本及选填提示词修剪后传入 POST，清除缺项提示", async () => {
     const view = mount();
     view.select(image());
     view.completeRequiredFields();

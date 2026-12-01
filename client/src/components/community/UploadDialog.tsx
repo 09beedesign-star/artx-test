@@ -10,6 +10,8 @@ import { useTheme } from "@/contexts/ThemeContext";
 import { X, Upload, AlertCircle } from "lucide-react";
 import { DESIGN_TAGS, TAG_CATEGORIES } from "@/shared/design-tags";
 
+type RequiredField = "images" | "title" | "description" | "tags" | "disclaimer";
+
 const MAX_IMAGES = 6;
 const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
@@ -61,6 +63,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<string>("");
   const [error, setError] = useState("");
+  const [validationTarget, setValidationTarget] = useState<{ field: RequiredField; attempt: number } | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [scrollMetrics, setScrollMetrics] = useState({ top: 0, height: 0, viewport: 0 });
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -93,6 +96,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
     setPreviewUrls([""]);
     setImageErrors([]);
     setError("");
+    setValidationTarget(null);
     setTitle("");
     setPrompt("");
     setDescription("");
@@ -172,20 +176,52 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
     updateScrollMetrics();
   }
 
-  const missingItems: string[] = [];
-  if (!files.some(Boolean) && imageCount === 0) missingItems.push("选择图片");
+  const missingFields: { field: RequiredField; message: string }[] = [];
+  if (!files.some(Boolean) && imageCount === 0) missingFields.push({ field: "images", message: "选择图片" });
   else files.forEach((file, idx) => {
-    if (!file) missingItems.push(imageErrors[idx] ? `更换第 ${idx + 1} 张图片（加载失败）` : `等待第 ${idx + 1} 张图片加载完成或更换`);
+    if (!file) missingFields.push({ field: "images", message: imageErrors[idx] ? `更换第 ${idx + 1} 张图片（加载失败）` : `等待第 ${idx + 1} 张图片加载完成或更换` });
     else {
       const validationError = validateImage(file);
-      if (validationError) missingItems.push(`第 ${idx + 1} 张：${validationError}`);
+      if (validationError) missingFields.push({ field: "images", message: `第 ${idx + 1} 张：${validationError}` });
     }
   });
-  if (!title.trim()) missingItems.push("填写标题");
-  if (!description.trim()) missingItems.push("填写描述");
-  if (!prompt.trim()) missingItems.push("填写提示词");
-  if (!selectedTags.length) missingItems.push("至少选择一个标签");
-  if (!disclaimerAccepted) missingItems.push("勾选「我已阅读并同意以上免责声明」");
+  if (!title.trim()) missingFields.push({ field: "title", message: "填写标题" });
+  if (!description.trim()) missingFields.push({ field: "description", message: "填写描述" });
+  if (!selectedTags.length) missingFields.push({ field: "tags", message: "至少选择一个标签" });
+  if (!disclaimerAccepted) missingFields.push({ field: "disclaimer", message: "勾选「我已阅读并同意以上免责声明」" });
+  const missingItems = missingFields.map(item => item.message);
+  const feedbackError = error || (validationTarget && missingItems.length
+    ? `必填项未完成，请填写/勾选：${missingItems.join("；")}`
+    : "");
+
+  function locateMissingField(field: RequiredField) {
+    setValidationTarget(previous => ({ field, attempt: (previous?.attempt ?? 0) + 1 }));
+  }
+
+  // 校验反馈先完成布局，再只滚动弹窗内容，不移动背景页面或固定操作栏。
+  useEffect(() => {
+    if (!open || !validationTarget) return;
+    const content = contentRef.current;
+    const section = content?.querySelector<HTMLElement>(`[data-upload-field="${validationTarget.field}"]`);
+    if (!content || !section) return;
+    const control = section.querySelector<HTMLElement>('input:not([type="file"]), textarea, button') ?? section;
+    control.focus({ preventScroll: true });
+    content.scrollTo({
+      top: Math.max(0, content.scrollTop + section.getBoundingClientRect().top - content.getBoundingClientRect().top - 12),
+      behavior: "instant",
+    });
+    updateScrollMetrics();
+  }, [open, validationTarget]);
+
+  function fieldAttributes(field: RequiredField) {
+    const invalid = !!validationTarget && missingFields.some(item => item.field === field);
+    return { "data-upload-field": field, "data-upload-invalid": invalid, tabIndex: -1, "aria-describedby": invalid ? `upload-${field}-error` : undefined };
+  }
+
+  function fieldFeedback(field: RequiredField) {
+    const issue = validationTarget && missingFields.find(item => item.field === field);
+    return issue ? <p id={`upload-${field}-error`} className="type-caption" style={{ color: "#ef4444", marginTop: 6 }}>{issue.message}</p> : null;
+  }
 
   function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
     const selected = Array.from(e.target.files || []);
@@ -223,13 +259,15 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   async function handleSubmit() {
     if (!open || uploadingRef.current === sessionRef.current) return;
     if (missingItems.length) {
-      setError(`必填项未完成，请填写/勾选：${missingItems.join("；")}`);
+      setError("");
+      locateMissingField(missingFields[0].field);
       return;
     }
     const session = sessionRef.current;
     uploadingRef.current = session;
     setUploading(true);
     setError("");
+    setValidationTarget(null);
 
     const validFiles = files as File[];
     const versions = [...slotVersionsRef.current];
@@ -295,6 +333,8 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
       <div style={{ background: bg, borderRadius: "var(--radius-lg)", width: "90%", maxWidth: "600px", maxHeight: "90vh", overflow: "hidden", display: "flex", flexDirection: "column", border: `1px solid ${border}` }}>
         <style>{`
           .community-upload-content > * { flex-shrink: 0; }
+          .community-upload-content [data-upload-invalid="true"] { outline: 2px solid #ef4444; outline-offset: 4px; border-radius: 6px; }
+          .community-upload-content [data-upload-field]:focus { outline-offset: 4px; }
           .community-upload-content { scrollbar-width: thin; scrollbar-color: ${isDark ? "#888 #333" : "#999 #eee"}; scrollbar-gutter: stable; }
           .community-upload-content::-webkit-scrollbar { width: 12px; }
           .community-upload-content::-webkit-scrollbar-track { background: ${isDark ? "#333" : "#eee"}; border-radius: 8px; }
@@ -315,7 +355,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
         <div style={{ flex: 1, minHeight: 0, position: "relative", display: "flex", overflow: "hidden" }}>
         <div id="community-upload-content" className="community-upload-content" ref={contentRef} onScroll={updateScrollMetrics} tabIndex={0} aria-label="发布作品必填内容" style={{ flex: 1, minHeight: 0, overflowY: "scroll", padding: "var(--space-lg)", paddingRight: "calc(var(--space-lg) + 16px)", display: "flex", flexDirection: "column", gap: "var(--space-lg)" }}>
           {/* File Upload 区域 */}
-          <div>
+          <div {...fieldAttributes("images")}>
             <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}>
               <span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>上传图片{isBatch ? `（${imageCount} 张）` : ""}
             </label>
@@ -383,10 +423,11 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
                 <span className="type-caption" style={{ color: subText }}>支持 JPG、PNG、WEBP，最大 10MB</span>
               </button>
             )}
+            {fieldFeedback("images")}
           </div>
 
           {/* Title */}
-          <div>
+          <div {...fieldAttributes("title")}>
             <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}><span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>标题</label>
             <input
               type="text"
@@ -394,32 +435,36 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
               aria-required="true"
               value={title}
               onChange={e => setTitle(e.target.value)}
+              aria-invalid={!!validationTarget && !title.trim()}
+              aria-describedby={validationTarget && !title.trim() ? "upload-title-error" : undefined}
               placeholder="为你的作品起个标题"
               className="type-body"
               style={{ width: "100%", padding: "var(--space-sm)", background: inputBg, border: `1px solid ${border}`, borderRadius: "var(--radius-md)", color: text }}
             />
+            {fieldFeedback("title")}
           </div>
 
           {/* Description */}
-          <div>
+          <div {...fieldAttributes("description")}>
             <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}><span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>描述</label>
             <textarea
               required
               aria-required="true"
               value={description}
               onChange={e => setDescription(e.target.value)}
+              aria-invalid={!!validationTarget && !description.trim()}
+              aria-describedby={validationTarget && !description.trim() ? "upload-description-error" : undefined}
               placeholder="介绍一下你的创作思路"
               className="type-body"
               style={{ width: "100%", padding: "var(--space-sm)", background: inputBg, border: `1px solid ${border}`, borderRadius: "var(--radius-md)", color: text, minHeight: "80px", resize: "vertical" }}
             />
+            {fieldFeedback("description")}
           </div>
 
           {/* Prompt */}
           <div>
-            <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}><span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>提示词</label>
+            <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}>提示词（选填）</label>
             <textarea
-              required
-              aria-required="true"
               value={prompt}
               onChange={e => setPrompt(e.target.value)}
               placeholder="分享你的提示词,帮助他人学习"
@@ -429,7 +474,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
           </div>
 
           {/* Tags Selection */}
-          <div>
+          <div {...fieldAttributes("tags")}>
             <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-sm)" }}>
               <span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>设计标签
             </label>
@@ -468,6 +513,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
                 })}
               </div>
             )}
+            {fieldFeedback("tags")}
           </div>
 
           {/* 作品声明 */}
@@ -488,7 +534,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
           </div>
 
           {/* 免责声明 */}
-          <div style={{ padding: "var(--space-md)", background: isDark ? "#2a2a2a" : "#f9f9f9", borderRadius: "var(--space-md)", border: `1px solid ${border}` }}>
+          <div {...fieldAttributes("disclaimer")} style={{ padding: "var(--space-md)", background: isDark ? "#2a2a2a" : "#f9f9f9", borderRadius: "var(--space-md)", border: `1px solid ${border}` }}>
             <div style={{ display: "flex", gap: "var(--space-sm)", marginBottom: "var(--space-sm)" }}>
               <AlertCircle size={20} style={{ color: subText, flexShrink: 0, marginTop: "2px" }} />
               <div>
@@ -502,6 +548,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
               <input type="checkbox" checked={disclaimerAccepted} onChange={e => setDisclaimerAccepted(e.target.checked)} style={{ width: "16px", height: "16px" }} />
               <span className="type-body-strong" style={{ color: text }}>我已阅读并同意以上免责声明</span>
             </label>
+            {fieldFeedback("disclaimer")}
           </div>
         </div>
 
@@ -517,14 +564,16 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
             {canScrollDown ? <button type="button" aria-controls="community-upload-content" onClick={() => scrollContent(1)} className="type-caption" style={{ color: text, background: inputBg, border: `1px solid ${border}`, borderRadius: 4, padding: "4px 8px", cursor: "pointer", marginLeft: "auto" }}>↓ 向下滚动，继续填写</button> : hasOverflow && <span role="status" className="type-caption" style={{ color: subText, marginLeft: "auto" }}>已到底，请确认必填项后发布</span>}
           </div>
           <div data-upload-feedback style={{ maxHeight: "min(100px, 14vh)", overflowY: "auto", overflowWrap: "anywhere" }}>
-          {error && (
+          {feedbackError && (
             <div role="alert" style={{ padding: "var(--space-sm)", background: "rgba(239, 68, 68, 0.1)", borderRadius: "var(--radius-md)", color: "#ef4444" }}>
-              <span className="type-caption">{error}</span>
+              <span className="type-caption">{feedbackError}</span>
             </div>
           )}
           {missingItems.length > 0 && (
             <p id="community-upload-requirements" role="status" className="type-caption" style={{ color: subText, margin: 0 }}>
-              必填项尚需完成：{missingItems.join("；")}
+              必填项尚需完成：{missingFields.map((item, index) => <span key={`${item.field}-${index}`}>
+                {index > 0 && "；"}<button type="button" onClick={() => locateMissingField(item.field)} style={{ color: "inherit", textDecoration: "underline", background: "none", border: 0, padding: "2px 0", cursor: "pointer", font: "inherit" }}>{item.message}</button>
+              </span>)}
             </p>
           )}
           </div>

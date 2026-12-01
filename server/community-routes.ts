@@ -186,8 +186,8 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
     if (typeof description !== "string" || !description.trim()) {
       return await rejectUpload(400, "请填写作品描述（不能为空）");
     }
-    if (typeof prompt !== "string" || !prompt.trim()) {
-      return await rejectUpload(400, "请填写提示词（不能为空）");
+    if (prompt !== undefined && typeof prompt !== "string") {
+      return await rejectUpload(400, "提示词必须为字符串");
     }
 
     // 四项作品声明自愿勾选，免责声明仍必须明确同意。
@@ -220,7 +220,7 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
       username: user.username,
       imageUrl,
       title: title.trim(),
-      prompt: prompt.trim(),
+      prompt: prompt === undefined ? "" : prompt.trim(),
       description: description.trim(),
       tags,
       isAiGenerated: isAiGenerated === true || isAiGenerated === "true",
