@@ -6577,6 +6577,7 @@ function AssetInlineNote({
   editing,
   isDark,
   parentWidth,
+  viewport,
   onUpdate,
 }: {
   text: string;
@@ -6584,6 +6585,7 @@ function AssetInlineNote({
   editing: boolean;
   isDark: boolean;
   parentWidth?: number;
+  viewport?: { zoom: number };
   onUpdate: (patch: Record<string, unknown>) => void;
 }) {
   const [draft, setDraft] = useState(text);
@@ -6600,6 +6602,19 @@ function AssetInlineNote({
   const subColor = isDark ? "rgba(255,255,255,0.64)" : "rgba(24,24,36,0.48)";
   const iconBtnHover = isDark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.06)";
   const accentColor = "#161616";
+
+  /**
+   * 🔒 2026-12-02：标题字体大小根据画布缩放动态调整
+   * - 基准字体大小 12px（在 zoom=1.0 时显示）
+   * - 随着缩放变小（zoom < 1），字体反向放大以保持可读性
+   * - 随着缩放变大（zoom > 1），字体也相应缩小
+   * - 公式：fontSize = baseFontSize / zoom
+   * - 限制范围：最小 10px，最大 16px，确保始终舒适可读
+   */
+  const baseTitleFontSize = 12;
+  const titleFontSize = viewport
+    ? Math.max(10, Math.min(16, baseTitleFontSize / viewport.zoom))
+    : baseTitleFontSize;
 
   const removeNote = () =>
     onUpdate({ note: "", noteOpen: false, noteEditing: false });
@@ -6675,7 +6690,11 @@ function AssetInlineNote({
           }}
         >
           <span
-            style={{ fontSize: 10, color: subColor, letterSpacing: "0.03em" }}
+            style={{ 
+              fontSize: titleFontSize, 
+              color: subColor, 
+              letterSpacing: "0.03em" 
+            }}
           >
             文本备注
           </span>
@@ -11356,6 +11375,7 @@ function AssetNodeComponent({
           editing={noteEditing}
           isDark={isDark}
           parentWidth={getNode(nodeId)?.style?.width as number | undefined}
+          viewport={viewport}
           onUpdate={updateInlineNote}
         />
         {/* 四角缩放锚点：固定 6px 圆环 */}
@@ -12518,6 +12538,7 @@ function CanvasFrameNode({
         open={!!(data.noteOpen as boolean)}
         editing={!!(data.noteEditing as boolean)}
         parentWidth={w}
+        viewport={viewport}
         isDark={isDark}
         onUpdate={(patch) => {
           setNodes((nds) =>
