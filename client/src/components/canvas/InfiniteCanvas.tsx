@@ -657,6 +657,7 @@ import {
   type SocialMediaExportPayload,
   type SocialMediaSizePreset,
 } from "@/lib/social-media-presets";
+import { CANVAS_SIZE_TEMPLATES, type CanvasSizeTpl } from "@/data/canvas-size-templates";
 import { useTheme } from "@/contexts/ThemeContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { defaultApiBaseUrlForCurrentHost, normalizeApiBaseUrl } from "@/lib/api-base-url";
@@ -30306,6 +30307,10 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
   const [canvasBgColor, setCanvasBgColor] = useState("#2a2a30"); // 默认深灰色
   const [presetOpen, setPresetOpen] = useState(false); // 预设尺寸下拉展开状态
   const [socialPresetOpen, setSocialPresetOpen] = useState(false);
+  const [paperPresetOpen, setPaperPresetOpen] = useState(false);
+  const [devicePresetOpen, setDevicePresetOpen] = useState(false);
+  const [canvasPaperPresetId, setCanvasPaperPresetId] = useState("");
+  const [canvasDevicePresetId, setCanvasDevicePresetId] = useState("");
   // 色彩选择器的 DOM ref（必须在组件顶层声明，不能在 IIFE 内）
   const colorSbRef = useRef<HTMLDivElement>(null);
   const colorHueRef = useRef<HTMLDivElement>(null);
@@ -35678,10 +35683,20 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     const selectedSocialPreset = SOCIAL_MEDIA_SIZE_PRESETS.find(
       preset => preset.id === canvasSocialPresetId
     );
+    const selectedPaperPreset = CANVAS_SIZE_TEMPLATES.find(
+      tpl => tpl.id === parseInt(canvasPaperPresetId)
+    );
+    const selectedDevicePreset = CANVAS_SIZE_TEMPLATES.find(
+      tpl => tpl.id === parseInt(canvasDevicePresetId)
+    );
     const title =
       canvasNameInput.trim() ||
       (selectedSocialPreset
         ? `${selectedSocialPreset.platform} ${selectedSocialPreset.title}`
+        : selectedPaperPreset
+        ? selectedPaperPreset.name
+        : selectedDevicePreset
+        ? selectedDevicePreset.name
         : "画板");
     const minX = Math.min(pendingRect.startX, pendingRect.endX);
     const minY = Math.min(pendingRect.startY, pendingRect.endY);
@@ -35720,6 +35735,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     setCanvasInputH("");
     setCanvasNameInput("");
     setCanvasSocialPresetId("");
+    setCanvasPaperPresetId("");
+    setCanvasDevicePresetId("");
     // 保持当前工具为「创建画板」，用户可继续拖拽创建新画板
     toast("画板已创建，可继续拖拽创建", {
       description: `${title} · ${w} × ${h} px`,
@@ -35730,6 +35747,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     canvasInputW,
     canvasNameInput,
     canvasSocialPresetId,
+    canvasPaperPresetId,
+    canvasDevicePresetId,
     pendingRect,
     pushHistory,
     screenToFlowPosition,
@@ -43250,6 +43269,382 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                                 })}
                               </div>
                             ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* 国际通用纸张 */}
+                  {(() => {
+                    const paperTemplates = CANVAS_SIZE_TEMPLATES.filter(
+                      tpl => tpl.categoryId === "paper"
+                    );
+                    const selectedPaperPreset = paperTemplates.find(
+                      tpl => String(tpl.id) === canvasPaperPresetId
+                    );
+                    return (
+                      <div
+                        style={{
+                          marginBottom: 10,
+                          borderRadius: 7,
+                          border: `1px solid ${isDark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)"}`,
+                          overflow: "hidden",
+                        }}
+                      >
+                        <button
+                          onClick={() => setPaperPresetOpen(v => !v)}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            width: "100%",
+                            padding: "7px 10px",
+                            background: isDark
+                              ? "rgba(255,255,255,0.04)"
+                              : "rgba(0,0,0,0.03)",
+                            border: "none",
+                            cursor: "pointer",
+                            color: text,
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 500,
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                              minWidth: 0,
+                            }}
+                          >
+                            <Frame size={13} />
+                            <span>国际通用纸张</span>
+                            {selectedPaperPreset && (
+                              <span
+                                style={{
+                                  color: "#161616",
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {selectedPaperPreset.name}
+                              </span>
+                            )}
+                          </span>
+                          <svg
+                            width="12"
+                            height="12"
+                            viewBox="0 0 12 12"
+                            fill="none"
+                            style={{
+                              transform: paperPresetOpen
+                                ? "rotate(180deg)"
+                                : "rotate(0deg)",
+                              transition: "transform 0.18s",
+                              flexShrink: 0,
+                            }}
+                          >
+                            <path
+                              d="M2 4l4 4 4-4"
+                              stroke="currentColor"
+                              strokeWidth="1.4"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        </button>
+                        {paperPresetOpen && (
+                          <div
+                            style={{
+                              maxHeight: 236,
+                              overflowY: "auto",
+                              borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+                              scrollbarWidth: "thin",
+                            }}
+                          >
+                            {paperTemplates.map(tpl => {
+                              const active = String(tpl.id) === canvasPaperPresetId;
+                              return (
+                                <button
+                                  key={tpl.id}
+                                  onClick={() => {
+                                    setCanvasPaperPresetId(String(tpl.id));
+                                    setCanvasInputW(String(tpl.width));
+                                    setCanvasInputH(String(tpl.height));
+                                    setCanvasDevicePresetId("");
+                                    setCanvasSocialPresetId("");
+                                    if (!canvasNameInput.trim())
+                                      setCanvasNameInput(tpl.name);
+                                  }}
+                                  style={{
+                                    display: "grid",
+                                    gridTemplateColumns: "1fr auto",
+                                    gap: 8,
+                                    alignItems: "center",
+                                    width: "100%",
+                                    padding: "7px 10px",
+                                    background: active
+                                      ? isDark
+                                        ? "rgba(147,108,255,0.16)"
+                                        : "rgba(147,108,255,0.10)"
+                                      : "transparent",
+                                    border: "none",
+                                    borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.045)" : "rgba(0,0,0,0.045)"}`,
+                                    color: text,
+                                    cursor: "pointer",
+                                    textAlign: "left",
+                                  }}
+                                  onMouseEnter={e => {
+                                    if (!active)
+                                      (
+                                        e.currentTarget as HTMLElement
+                                      ).style.background = isDark
+                                        ? "rgba(255,255,255,0.055)"
+                                        : "rgba(0,0,0,0.035)";
+                                  }}
+                                  onMouseLeave={e => {
+                                    (
+                                      e.currentTarget as HTMLElement
+                                    ).style.background = active
+                                      ? isDark
+                                        ? "rgba(147,108,255,0.16)"
+                                        : "rgba(147,108,255,0.10)"
+                                      : "transparent";
+                                  }}
+                                >
+                                  <span style={{ minWidth: 0 }}>
+                                    <span
+                                      style={{
+                                        display: "block",
+                                        fontSize: 12,
+                                        fontWeight: 600,
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      {tpl.name}
+                                    </span>
+                                    {tpl.note && (
+                                      <span
+                                        style={{
+                                          display: "block",
+                                          marginTop: 1,
+                                          color: sub,
+                                          fontSize: 10,
+                                        }}
+                                      >
+                                        {tpl.note}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span
+                                    style={{
+                                      color: active
+                                        ? "#f5f6f8"
+                                        : sub,
+                                      fontSize: 11,
+                                      fontWeight: 650,
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {tpl.width} × {tpl.height}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* 移动终端设备 */}
+                  {(() => {
+                    const deviceTemplates = CANVAS_SIZE_TEMPLATES.filter(
+                      tpl => tpl.categoryId === "device"
+                    );
+                    const selectedDevicePreset = deviceTemplates.find(
+                      tpl => String(tpl.id) === canvasDevicePresetId
+                    );
+                    return (
+                      <div
+                        style={{
+                          marginBottom: 10,
+                          borderRadius: 7,
+                          border: `1px solid ${isDark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)"}`,
+                          overflow: "hidden",
+                        }}
+                      >
+                        <button
+                          onClick={() => setDevicePresetOpen(v => !v)}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            width: "100%",
+                            padding: "7px 10px",
+                            background: isDark
+                              ? "rgba(255,255,255,0.04)"
+                              : "rgba(0,0,0,0.03)",
+                            border: "none",
+                            cursor: "pointer",
+                            color: text,
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 500,
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                              minWidth: 0,
+                            }}
+                          >
+                            <Shirt size={13} />
+                            <span>移动终端设备</span>
+                            {selectedDevicePreset && (
+                              <span
+                                style={{
+                                  color: "#161616",
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {selectedDevicePreset.name}
+                              </span>
+                            )}
+                          </span>
+                          <svg
+                            width="12"
+                            height="12"
+                            viewBox="0 0 12 12"
+                            fill="none"
+                            style={{
+                              transform: devicePresetOpen
+                                ? "rotate(180deg)"
+                                : "rotate(0deg)",
+                              transition: "transform 0.18s",
+                              flexShrink: 0,
+                            }}
+                          >
+                            <path
+                              d="M2 4l4 4 4-4"
+                              stroke="currentColor"
+                              strokeWidth="1.4"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        </button>
+                        {devicePresetOpen && (
+                          <div
+                            style={{
+                              maxHeight: 236,
+                              overflowY: "auto",
+                              borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+                              scrollbarWidth: "thin",
+                            }}
+                          >
+                            {deviceTemplates.map(tpl => {
+                              const active = String(tpl.id) === canvasDevicePresetId;
+                              return (
+                                <button
+                                  key={tpl.id}
+                                  onClick={() => {
+                                    setCanvasDevicePresetId(String(tpl.id));
+                                    setCanvasInputW(String(tpl.width));
+                                    setCanvasInputH(String(tpl.height));
+                                    setCanvasPaperPresetId("");
+                                    setCanvasSocialPresetId("");
+                                    if (!canvasNameInput.trim())
+                                      setCanvasNameInput(tpl.name);
+                                  }}
+                                  style={{
+                                    display: "grid",
+                                    gridTemplateColumns: "1fr auto",
+                                    gap: 8,
+                                    alignItems: "center",
+                                    width: "100%",
+                                    padding: "7px 10px",
+                                    background: active
+                                      ? isDark
+                                        ? "rgba(147,108,255,0.16)"
+                                        : "rgba(147,108,255,0.10)"
+                                      : "transparent",
+                                    border: "none",
+                                    borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.045)" : "rgba(0,0,0,0.045)"}`,
+                                    color: text,
+                                    cursor: "pointer",
+                                    textAlign: "left",
+                                  }}
+                                  onMouseEnter={e => {
+                                    if (!active)
+                                      (
+                                        e.currentTarget as HTMLElement
+                                      ).style.background = isDark
+                                        ? "rgba(255,255,255,0.055)"
+                                        : "rgba(0,0,0,0.035)";
+                                  }}
+                                  onMouseLeave={e => {
+                                    (
+                                      e.currentTarget as HTMLElement
+                                    ).style.background = active
+                                      ? isDark
+                                        ? "rgba(147,108,255,0.16)"
+                                        : "rgba(147,108,255,0.10)"
+                                      : "transparent";
+                                  }}
+                                >
+                                  <span style={{ minWidth: 0 }}>
+                                    <span
+                                      style={{
+                                        display: "block",
+                                        fontSize: 12,
+                                        fontWeight: 600,
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      {tpl.name}
+                                    </span>
+                                    {tpl.note && (
+                                      <span
+                                        style={{
+                                          display: "block",
+                                          marginTop: 1,
+                                          color: sub,
+                                          fontSize: 10,
+                                        }}
+                                      >
+                                        {tpl.note}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span
+                                    style={{
+                                      color: active
+                                        ? "#f5f6f8"
+                                        : sub,
+                                      fontSize: 11,
+                                      fontWeight: 650,
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {tpl.width} × {tpl.height}
+                                  </span>
+                                </button>
+                              );
+                            })}
                           </div>
                         )}
                       </div>

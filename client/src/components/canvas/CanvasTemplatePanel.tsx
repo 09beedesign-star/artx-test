@@ -29,7 +29,6 @@ import {
 } from "@/lib/canvas-templates-release";
 import { FIGMA_LAYOUT_CATEGORIES, type FigmaLayout } from "@/lib/canvas-figma-layouts";
 import type { TemplateLayoutData } from "@/lib/canvas-template-types";
-import { CANVAS_SIZE_TEMPLATES, type CanvasSizeTpl } from "@/data/canvas-size-templates";
 
 export const TEMPLATE_PANEL_TOGGLE_EVENT = "canvas-template-panel-toggle";
 export const TEMPLATE_PANEL_CLOSE_EVENT = "canvas-template-panel-close";
@@ -78,8 +77,6 @@ interface CardRow {
 }
 
 const LOCAL_TAB = "local";
-const PAPER_TAB = "paper";
-const DEVICE_TAB = "device";
 const THUMB_LONG = 320;
 /** 卡片缩略图框的宽高比（√2 横框）：横版铺满宽度,竖版按比例收窄、完整显示不裁切 */
 const CARD_ASPECT = 1.414;
@@ -113,30 +110,6 @@ function localThumb(layout: TemplateLayoutData): { src: string; containers: numb
   return { src: svgToDataUrl(renderTemplateSvg(pieces, w, h, templateBackground(layout))), containers: pieces.length };
 }
 
-/**
- * 尺寸模板缩略图生成器（纸张 / 设备分辨率）
- * 显示白色背景矩形 + 中央尺寸标注
- */
-function sizeThumb(tpl: CanvasSizeTpl): { src: string; containers: number } {
-  const aspect = tpl.width / tpl.height;
-  const h = THUMB_LONG;
-  const w = Math.round(h * aspect);
-  
-  // 生成 SVG: 白色背景 + 中央尺寸标注
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}">
-    <rect width="${w}" height="${h}" fill="#ffffff"/>
-    <rect x="1" y="1" width="${w - 2}" height="${h - 2}" fill="none" stroke="#e0e0e0" stroke-width="1"/>
-    <text x="${w / 2}" y="${h / 2 - 10}" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="16" font-weight="600" fill="#333333">
-      ${tpl.width} × ${tpl.height}
-    </text>
-    <text x="${w / 2}" y="${h / 2 + 15}" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#666666">
-      ${tpl.note || tpl.name}
-    </text>
-  </svg>`;
-  
-  return { src: svgToDataUrl(svg), containers: 0 };
-}
-
 const FIGMA_ROWS: Record<string, CardRow[]> = Object.fromEntries(
   FIGMA_LAYOUT_CATEGORIES.map(category => [
     category.id,
@@ -162,36 +135,8 @@ const LOCAL_ROWS: CardRow[] = TEMPLATE_CATALOG.layouts.map(layout => ({
   thumb: () => localThumb(layout),
 }));
 
-/** 纸张尺寸模板 */
-const PAPER_SIZE_ROWS: CardRow[] = CANVAS_SIZE_TEMPLATES
-  .filter(tpl => tpl.categoryId === "paper")
-  .map(tpl => ({
-    i: `size-${tpl.id}`,
-    n: tpl.name,
-    c: "国际通用纸张",
-    aspect: tpl.width / tpl.height,
-    paperId: "custom",
-    orientation: tpl.width > tpl.height ? "landscape" : "portrait",
-    thumb: () => sizeThumb(tpl),
-  }));
-
-/** 设备分辨率模板 */
-const DEVICE_SIZE_ROWS: CardRow[] = CANVAS_SIZE_TEMPLATES
-  .filter(tpl => tpl.categoryId === "device")
-  .map(tpl => ({
-    i: `size-${tpl.id}`,
-    n: tpl.name,
-    c: "数字终端设备",
-    aspect: tpl.width / tpl.height,
-    paperId: "custom",
-    orientation: tpl.width > tpl.height ? "landscape" : "portrait",
-    thumb: () => sizeThumb(tpl),
-  }));
-
 const ALL_ROWS: CardRow[] = [
   ...Object.values(FIGMA_ROWS).flat(),
-  ...PAPER_SIZE_ROWS,
-  ...DEVICE_SIZE_ROWS,
   ...LOCAL_ROWS,
 ];
 
@@ -205,8 +150,6 @@ function thumbOf(row: CardRow) {
 
 const TABS: { id: string; label: string; count: number }[] = [
   ...FIGMA_LAYOUT_CATEGORIES.map(c => ({ id: c.id, label: c.name, count: c.layouts.length })),
-  { id: PAPER_TAB, label: "国际通用纸张", count: PAPER_SIZE_ROWS.length },
-  { id: DEVICE_TAB, label: "数字终端设备", count: DEVICE_SIZE_ROWS.length },
   { id: LOCAL_TAB, label: "本地模板", count: LOCAL_ROWS.length },
 ];
 
