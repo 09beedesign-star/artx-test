@@ -150,6 +150,17 @@ router.get("/settings", async (req, res) => {
 
 // 上传帖子
 router.post("/posts", requireArtist, upload.single("image"), async (req, res) => {
+  const rejectUpload = async (status: number, error: string) => {
+    if (req.file) {
+      try {
+        await fs.unlink(req.file.path);
+      } catch (cleanupError) {
+        console.error("清理失败上传图片时出错:", cleanupError);
+      }
+    }
+    return res.status(status).json({ error });
+  };
+
   try {
     const user = (req as any).user as StoredUser;
     
@@ -169,15 +180,19 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
       tags: tagsStr,
     } = req.body;
     
-    // 验证5项必选声明
-    if (
-      isAiGenerated === undefined ||
-      isOriginal === undefined ||
-      isOpenSource === undefined ||
-      allowCommercialUse === undefined ||
-      !disclaimerAccepted
-    ) {
-      return res.status(400).json({ error: "请完成所有必选声明" });
+    if (typeof title !== "string" || !title.trim()) {
+      return await rejectUpload(400, "请填写作品标题（不能为空）");
+    }
+    if (typeof description !== "string" || !description.trim()) {
+      return await rejectUpload(400, "请填写作品描述（不能为空）");
+    }
+    if (typeof prompt !== "string" || !prompt.trim()) {
+      return await rejectUpload(400, "请填写提示词（不能为空）");
+    }
+
+    // 四项作品声明自愿勾选，免责声明仍必须明确同意。
+    if (disclaimerAccepted !== true && disclaimerAccepted !== "true") {
+      return await rejectUpload(400, "请阅读并同意免责声明");
     }
     
     // 解析标签
@@ -195,7 +210,7 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
     
     // 验证至少选一个标签
     if (tags.length === 0) {
-      return res.status(400).json({ error: "请至少选择一个设计标签" });
+      return await rejectUpload(400, "请至少选择一个设计标签");
     }
     
     const imageUrl = `/uploads/community/${req.file.filename}`;
@@ -204,15 +219,15 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
       userId: user.id,
       username: user.username,
       imageUrl,
-      title,
-      prompt,
-      description,
+      title: title.trim(),
+      prompt: prompt.trim(),
+      description: description.trim(),
       tags,
-      isAiGenerated: isAiGenerated === "true" || isAiGenerated === true,
-      isOriginal: isOriginal === "true" || isOriginal === true,
-      isOpenSource: isOpenSource === "true" || isOpenSource === true,
-      allowCommercialUse: allowCommercialUse === "true" || allowCommercialUse === true,
-      disclaimerAccepted: true,
+      isAiGenerated: isAiGenerated === true || isAiGenerated === "true",
+      isOriginal: isOriginal === true || isOriginal === "true",
+      isOpenSource: isOpenSource === true || isOpenSource === "true",
+      allowCommercialUse: allowCommercialUse === true || allowCommercialUse === "true",
+      disclaimerAccepted: disclaimerAccepted === "true" || disclaimerAccepted === true,
       disclaimerAcceptedAt: new Date().toISOString(),
       status: "active",
     });
@@ -220,7 +235,7 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
     res.json(post);
   } catch (err) {
     console.error("创建帖子失败:", err);
-    res.status(500).json({ error: "服务器错误" });
+    return await rejectUpload(500, "服务器错误");
   }
 });
 

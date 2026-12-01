@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import type { Server } from "node:http";
@@ -23,6 +23,14 @@ vi.mock("./postgres-json-store", () => ({
   PostgresJsonDocumentStore: class {
     constructor(_url: string, private key: string) {}
     async load() { return structuredClone(persistence.documents.get(this.key) ?? null); }
+    async save(data: unknown) {
+      persistence.events.push(`save:${this.key}`);
+      if (persistence.failSave === this.key) {
+        persistence.failSave = "";
+        throw new Error("模拟数据库写入失败");
+      }
+      persistence.documents.set(this.key, structuredClone(data));
+    }
     async transaction(fn: (tx: any) => Promise<unknown>) {
       persistence.active++;
       persistence.peak = Math.max(persistence.peak, persistence.active);
@@ -72,6 +80,8 @@ let auth: typeof import("./auth-store");
 let store: typeof import("./community-store");
 let server: Server;
 let origin: string;
+let uploadsRoot: string;
+const imageBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2uoAAAAASUVORK5CYII=", "base64");
 const user = (id: string, extra: Partial<StoredUser> = {}): StoredUser => ({
   id, username: `${id}@example.test`, loginKey: `${id}@example.test`,
   passwordHash: "不可登录", salt: "测试盐", createdAt: "2026-01-01T00:00:00.000Z",
@@ -94,8 +104,45 @@ async function request(method: string, route: string, token?: string, body?: unk
   return { status: response.status, body: await response.json() };
 }
 const confirm = (id: string) => request("POST", `/admin/artist-invitations/${id}/confirm`, "admin");
+const uploadFields = () => ({
+  title: "艺术家上传测试", prompt: "测试提示词", description: "测试作品",
+  isAiGenerated: "true", isOriginal: "true", isOpenSource: "true", allowCommercialUse: "true",
+  disclaimerAccepted: "true", tags: JSON.stringify(["平面设计"]),
+});
+async function uploadPost(token = "artist", fields: Record<string, string | boolean> = uploadFields(), includeImage = true) {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.set(key, String(value));
+  if (includeImage) form.set("image", new Blob([imageBytes], { type: "image/png" }), "artwork.png");
+  const response = await fetch(`${origin}/api/community/posts`, {
+    method: "POST", headers: { authorization: `Bearer ${token}` }, body: form,
+  });
+  return { status: response.status, body: await response.json() };
+}
+async function uploadedFiles() {
+  // 目录从空的 mkdtemp 开始，递归快照也能发现落在 community 之外的意外文件。
+  return (await readdir(uploadsRoot, { recursive: true, withFileTypes: true }))
+    .filter(entry => entry.isFile()).map(entry => path.join(entry.parentPath, entry.name)).sort();
+}
+async function grantArtistViaHttp(userId = "artist") {
+  const account = users().find(u => u.id === userId)!.username;
+  const sent = await request("POST", "/admin/invite-artist", "admin", { account });
+  expect(sent.status).toBe(200);
+  expect(sent.body.invitation.status).toBe("pending");
+  const id = sent.body.invitation.id;
+  const accepted = await request("POST", `/artist-invitations/${id}/accept`, userId);
+  expect(accepted.status).toBe(200);
+  expect(accepted.body.invitation.status).toBe("accepted");
+  const granted = await confirm(id);
+  expect(granted.status).toBe(200);
+  expect(granted.body.invitation.status).toBe("granted");
+  return id;
+}
 
 beforeAll(async () => {
+  uploadsRoot = await mkdtemp(path.join(os.tmpdir(), "artx-community-upload-test-"));
+  vi.stubEnv("ARTX_UPLOADS_DIR", uploadsRoot);
+  const { getUploadsRoot } = await import("./local-image-storage");
+  expect(getUploadsRoot()).toBe(uploadsRoot);
   vi.stubEnv("ARTX_AUTH_DATA_BACKEND", "postgres");
   vi.stubEnv("DATABASE_URL", "postgres://community-test");
   vi.stubEnv("ARTX_BOOTSTRAP_ADMIN_USERNAME", "");
@@ -107,6 +154,7 @@ beforeAll(async () => {
   const { default: router } = await import("./community-routes");
   const app = express();
   app.use(express.json());
+  app.use("/uploads", express.static(getUploadsRoot(), { fallthrough: false }));
   // 与生产挂载一致：先校验会话，再加载原始 StoredUser，绝不信任请求体角色。
   app.use("/api/community", async (req, _res, next) => {
     const result = await auth.getSessionUserFromAuthorization(req.headers.authorization);
@@ -137,8 +185,15 @@ beforeEach(() => {
   });
 });
 afterAll(async () => {
-  if (server) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-  vi.unstubAllEnvs();
+  try {
+    if (server) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  } finally {
+    try {
+      if (uploadsRoot) await rm(uploadsRoot, { recursive: true, force: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }
 });
 
 describe("艺术家异步授权 HTTP 边界", () => {
@@ -268,6 +323,226 @@ describe("艺术家异步授权 HTTP 边界", () => {
     expect((await confirm(invitation.id)).status).toBe(400);
     expect(target().communityRole).toBeUndefined();
     expect((await request("POST", "/admin/invite-artist", "admin", { account: target().username })).status).toBe(200);
+  });
+});
+
+describe("艺术家上传真实 multipart HTTP 边界", () => {
+  it.each(["artist", "other"])("%s 从 pending→accepted→granted 后，原 viewer 会话可上传并读取实际文件", async userId => {
+    const sessionsBefore = structuredClone(persistence.documents.get("auth-users").sessions);
+    await grantArtistViaHttp(userId);
+    const artist = users().find(u => u.id === userId)!;
+    expect(artist).toMatchObject({ role: "viewer", communityRole: "artist", communityStatus: "active" });
+    expect(persistence.documents.get("auth-users").sessions).toEqual(sessionsBefore);
+    const settings = await request("GET", "/settings", userId);
+    expect(settings.status).toBe(200);
+    expect(settings.body).toMatchObject({ isArtist: true, isSuperAdmin: false, emergencySwitch: false });
+
+    const filesBefore = await uploadedFiles();
+    const uploaded = await uploadPost(userId, { ...uploadFields(), userId: "admin", username: "伪造账号", role: "super_admin" });
+    expect(uploaded.status).toBe(200);
+    expect(uploaded.body).toMatchObject({
+      id: expect.any(String), userId, username: artist.username, title: "艺术家上传测试",
+      prompt: "测试提示词", description: "测试作品", tags: ["平面设计"], status: "active",
+      isAiGenerated: true, isOriginal: true, isOpenSource: true, allowCommercialUse: true,
+      disclaimerAccepted: true, disclaimerAcceptedAt: expect.any(String),
+    });
+    expect(uploaded.body.imageUrl).toMatch(/^\/uploads\/community\/[^/]+\.png$/);
+    expect(persistence.documents.get("community-posts").posts).toEqual([uploaded.body]);
+    expect(await store.getPost(uploaded.body.id)).toEqual(uploaded.body);
+    const filePath = path.join(uploadsRoot, "community", path.basename(uploaded.body.imageUrl));
+    expect(await uploadedFiles()).toEqual([...filesBefore, filePath].sort());
+    expect(await readFile(filePath)).toEqual(imageBytes);
+    const image = await fetch(`${origin}${uploaded.body.imageUrl}`);
+    expect(image.status).toBe(200);
+    expect(image.headers.get("content-type")).toContain("image/png");
+    expect(Buffer.from(await image.arrayBuffer())).toEqual(imageBytes);
+  });
+
+  it.each(["普通用户", "pending", "accepted"])("%s 即使用真实会话与完整图片表单也返回 403，且不落地文件", async state => {
+    if (state !== "普通用户") {
+      const sent = await request("POST", "/admin/invite-artist", "admin", { account: target().username });
+      expect(sent.status).toBe(200);
+      expect(sent.body.invitation.status).toBe("pending");
+      if (state === "accepted") {
+        const accepted = await request("POST", `/artist-invitations/${sent.body.invitation.id}/accept`, "artist");
+        expect(accepted.status).toBe(200);
+        expect(accepted.body.invitation.status).toBe("accepted");
+      }
+    }
+    expect((await request("GET", "/settings", "artist")).body.isArtist).toBe(false);
+    const filesBefore = await uploadedFiles();
+    const denied = await uploadPost("artist", { ...uploadFields(), role: "super_admin", communityRole: "artist" });
+    expect(denied).toEqual({ status: 403, body: { error: "需要艺术家权限才能发布内容" } });
+    expect(await uploadedFiles()).toEqual(filesBefore);
+    expect(await store.listPosts({})).toEqual([]);
+  });
+
+  it.each(["冻结", "停用", "撤权"])("granted 后%s，原会话立即失去上传权限且不落地文件", async state => {
+    await grantArtistViaHttp();
+    expect((await request("GET", "/settings", "artist")).body.isArtist).toBe(true);
+    if (state === "冻结") {
+      expect((await request("POST", "/admin/freeze-account", "admin", { userId: "artist" })).status).toBe(200);
+    } else if (state === "停用") {
+      await auth.updateUser("artist", { status: "disabled" });
+    } else {
+      expect((await request("POST", "/admin/revoke-artist", "admin", { userId: "artist" })).status).toBe(200);
+    }
+    const settings = await request("GET", "/settings", "artist");
+    expect(settings.status).toBe(200);
+    expect(settings.body.isArtist).toBe(false);
+    const filesBefore = await uploadedFiles();
+    const denied = await uploadPost();
+    expect(denied.status).toBe(403);
+    expect(denied.body.error).toBe(state === "撤权" ? "需要艺术家权限才能发布内容" : "您的账号已被冻结或停用,无法发布内容");
+    expect(await uploadedFiles()).toEqual(filesBefore);
+    expect(await store.listPosts({})).toEqual([]);
+  });
+
+  it("应急开关启用时拒绝已 granted 艺术家上传，且不落地文件", async () => {
+    await grantArtistViaHttp();
+    expect((await request("POST", "/admin/emergency-switch", "admin", { enabled: true, reason: "测试应急拒绝" })).status).toBe(200);
+    expect((await request("GET", "/settings", "artist")).body.emergencySwitch).toBe(true);
+    const filesBefore = await uploadedFiles();
+    expect(await uploadPost()).toEqual({ status: 503, body: { error: "社区功能暂时关闭,请稍后再试", emergencyMode: true } });
+    expect(await uploadedFiles()).toEqual(filesBefore);
+    expect(await store.listPosts({})).toEqual([]);
+  });
+
+  it("已授权艺术家缺图片返回 400，不创建文件或帖子", async () => {
+    await grantArtistViaHttp();
+    const filesBefore = await uploadedFiles();
+    expect(await uploadPost("artist", uploadFields(), false)).toEqual({ status: 400, body: { error: "请上传图片" } });
+    expect(await uploadedFiles()).toEqual(filesBefore);
+    expect(await store.listPosts({})).toEqual([]);
+  });
+
+  it.each([false, "false"])("四项作品声明全部为 %s 也可发布，持久化均为 false", async value => {
+    await grantArtistViaHttp();
+    const uploaded = await uploadPost("artist", {
+      ...uploadFields(), isAiGenerated: value, isOriginal: value, isOpenSource: value, allowCommercialUse: value,
+    });
+    expect(uploaded.status).toBe(200);
+    expect(uploaded.body).toMatchObject({
+      isAiGenerated: false, isOriginal: false, isOpenSource: false, allowCommercialUse: false,
+      disclaimerAccepted: true,
+    });
+    expect(persistence.documents.get("community-posts").posts).toEqual([uploaded.body]);
+    expect(await store.getPost(uploaded.body.id)).toEqual(uploaded.body);
+  });
+
+  it.each([
+    { isAiGenerated: true, isOriginal: false, isOpenSource: "false", allowCommercialUse: "true" },
+    { isAiGenerated: "false", isOriginal: "true", isOpenSource: true, allowCommercialUse: false },
+  ])("作品声明混合勾选时按原选择持久化：%j", async declarations => {
+    await grantArtistViaHttp();
+    const uploaded = await uploadPost("artist", { ...uploadFields(), ...declarations });
+    expect(uploaded.status).toBe(200);
+    for (const [field, value] of Object.entries(declarations)) {
+      expect(uploaded.body[field]).toBe(value === true || value === "true");
+    }
+    expect(persistence.documents.get("community-posts").posts).toEqual([uploaded.body]);
+    expect(await store.getPost(uploaded.body.id)).toEqual(uploaded.body);
+  });
+
+  it("四项作品声明全部缺失时可发布并默认保存 false", async () => {
+    await grantArtistViaHttp();
+    const { title, prompt, description, disclaimerAccepted, tags } = uploadFields();
+    const uploaded = await uploadPost("artist", { title, prompt, description, disclaimerAccepted, tags });
+    expect(uploaded.status).toBe(200);
+    expect(uploaded.body).toMatchObject({
+      isAiGenerated: false, isOriginal: false, isOpenSource: false, allowCommercialUse: false,
+      disclaimerAccepted: true,
+    });
+    expect(persistence.documents.get("community-posts").posts).toEqual([uploaded.body]);
+    expect(await store.getPost(uploaded.body.id)).toEqual(uploaded.body);
+  });
+
+  it.each([undefined, "[]", "无效 JSON", "{}"])("已授权艺术家标签为 %s 返回 400，不创建帖子", async tags => {
+    await grantArtistViaHttp();
+    const fields: Record<string, string> = uploadFields();
+    if (tags === undefined) delete fields.tags;
+    else fields.tags = tags;
+    const filesBefore = await uploadedFiles();
+    expect(await uploadPost("artist", fields)).toEqual({ status: 400, body: { error: "请至少选择一个设计标签" } });
+    expect(await uploadedFiles()).toEqual(filesBefore);
+    expect(await store.listPosts({})).toEqual([]);
+  });
+
+  it.each((["title", "description", "prompt"] as const).flatMap(field =>
+    (["缺失", "空串", "空白", "数组", "对象"] as const).map(invalid => ({ field, invalid }))))(
+    "$field 为$invalid 时返回明确 400，且不新增帖子或上传文件", async ({ field, invalid }) => {
+      await grantArtistViaHttp();
+      const fields: Record<string, string> = uploadFields();
+      delete fields[field];
+      if (invalid === "空串") fields[field] = "";
+      if (invalid === "空白") fields[field] = " \t\n ";
+      // multipart 的普通值均为字符串，使用 multer 的结构化字段解析构造非 string。
+      if (invalid === "数组") fields[`${field}[]`] = "不能接受的数组";
+      if (invalid === "对象") fields[`${field}[value]`] = "不能接受的对象";
+      const filesBefore = await uploadedFiles();
+      const label = { title: "作品标题", description: "作品描述", prompt: "提示词" }[field];
+      expect(await uploadPost("artist", fields)).toEqual({
+        status: 400, body: { error: `请填写${label}（不能为空）` },
+      });
+      expect(await uploadedFiles()).toEqual(filesBefore);
+      expect(await store.listPosts({})).toEqual([]);
+    });
+
+  it.each((["isAiGenerated", "isOriginal", "isOpenSource", "allowCommercialUse"] as const)
+    .flatMap(field => [undefined, false, "false", "", "1", "TRUE"].map(value => ({ field, value, type: typeof value }))))(
+    "可选声明 $field 为 $value（$type）时可发布且仅保存 false", async ({ field, value }) => {
+      await grantArtistViaHttp();
+      const fields: Record<string, string | boolean> = uploadFields();
+      if (value === undefined) delete fields[field];
+      else fields[field] = value;
+      const uploaded = await uploadPost("artist", fields);
+      expect(uploaded.status).toBe(200);
+      expect(uploaded.body).toMatchObject({
+        isAiGenerated: true, isOriginal: true, isOpenSource: true, allowCommercialUse: true,
+        [field]: false, disclaimerAccepted: true,
+      });
+      expect(persistence.documents.get("community-posts").posts).toEqual([uploaded.body]);
+      expect(await store.getPost(uploaded.body.id)).toEqual(uploaded.body);
+    });
+
+  it.each([undefined, false, "false", "", "1", "TRUE"].map(value => ({ value, type: typeof value })))(
+    "免责声明为 $value（$type）时拒绝发布，且清理本次上传文件", async ({ value }) => {
+      await grantArtistViaHttp();
+      const fields: Record<string, string | boolean> = uploadFields();
+      if (value === undefined) delete fields.disclaimerAccepted;
+      else fields.disclaimerAccepted = value;
+      const filesBefore = await uploadedFiles();
+      expect(await uploadPost("artist", fields)).toEqual({
+        status: 400, body: { error: "请阅读并同意免责声明" },
+      });
+      expect(await uploadedFiles()).toEqual(filesBefore);
+      expect(await store.listPosts({})).toEqual([]);
+    });
+
+  it("合法文本 trim 后持久化，校验失败不删除先前成功上传的图片", async () => {
+    await grantArtistViaHttp();
+    const uploaded = await uploadPost("artist", {
+      ...uploadFields(), title: "  作品标题 \n", description: "\t 作品描述  ", prompt: "\n 提示词 \t",
+    });
+    expect(uploaded.status).toBe(200);
+    expect(uploaded.body).toMatchObject({ title: "作品标题", description: "作品描述", prompt: "提示词" });
+    expect(persistence.documents.get("community-posts").posts).toEqual([uploaded.body]);
+    const filesBefore = await uploadedFiles();
+    const filePath = path.join(uploadsRoot, "community", path.basename(uploaded.body.imageUrl));
+    expect(filesBefore).toContain(filePath);
+    expect((await uploadPost("artist", { ...uploadFields(), title: " " })).status).toBe(400);
+    expect(await uploadedFiles()).toEqual(filesBefore);
+    expect(await readFile(filePath)).toEqual(imageBytes);
+    expect(await store.listPosts({})).toEqual([uploaded.body]);
+  });
+
+  it("帖子持久化失败返回 500，仅清理本次图片且不创建帖子", async () => {
+    await grantArtistViaHttp();
+    const filesBefore = await uploadedFiles();
+    persistence.failSave = "community-posts";
+    expect(await uploadPost()).toEqual({ status: 500, body: { error: "服务器错误" } });
+    expect(await uploadedFiles()).toEqual(filesBefore);
+    expect(await store.listPosts({})).toEqual([]);
   });
 });
 

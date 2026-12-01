@@ -1,15 +1,24 @@
 /**
  * UploadDialog — 创意社区上传对话框
  * 支持单张和批量（最多 6 张）上传
- * 包含 5 项必选声明 + 免责条款确认 + 标签选择
+ * 包含 4 项自愿作品声明 + 必选免责条款确认 + 标签选择
  */
 import { useState, useRef, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { communityAuthHeaders } from "@/lib/community-client";
 import { useTheme } from "@/contexts/ThemeContext";
-import { X, Upload, AlertCircle, CheckCircle2 } from "lucide-react";
+import { X, Upload, AlertCircle } from "lucide-react";
 import { DESIGN_TAGS, TAG_CATEGORIES } from "@/shared/design-tags";
 
 const MAX_IMAGES = 6;
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+
+function validateImage(file: Blob): string {
+  if (!IMAGE_TYPES.includes(file.type)) return "仅支持 JPG、PNG、WEBP 格式的图片";
+  if (file.size === 0) return "图片不能为空，请重新选择";
+  if (file.size > 10 * 1024 * 1024) return "图片大小不能超过 10MB";
+  return "";
+}
 
 interface UploadDialogProps {
   open: boolean;
@@ -42,7 +51,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   const [prompt, setPrompt] = useState("");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
 
-  // 5 项必选声明
+  // 作品声明由用户自愿选择，免责声明仍须确认。
   const [isAiGenerated, setIsAiGenerated] = useState(false);
   const [isOriginal, setIsOriginal] = useState(false);
   const [isOpenSource, setIsOpenSource] = useState(false);
@@ -52,99 +61,157 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<string>("");
   const [error, setError] = useState("");
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [scrollMetrics, setScrollMetrics] = useState({ top: 0, height: 0, viewport: 0 });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const replaceIndexRef = useRef<number | null>(null);
+  const uploadingRef = useRef<number | null>(null);
+  const sessionRef = useRef(0);
+  const slotVersionsRef = useRef<number[]>([]);
+  const [uploadedSlots, setUploadedSlots] = useState<boolean[]>([]);
+  const [imageErrors, setImageErrors] = useState<string[]>([]);
+  const prefilledRef = useRef(prefilledData);
+  prefilledRef.current = prefilledData;
+  const prefilledImagesKey = JSON.stringify(prefilledData?.imageUrls?.length
+    ? prefilledData.imageUrls.slice(0, MAX_IMAGES)
+    : prefilledData?.imageUrl ? [prefilledData.imageUrl] : []);
 
   // 计算实际图片数量（有预览 URL 的槽位）
   const imageCount = previewUrls.filter(u => u).length;
   const isBatch = imageCount > 1;
 
-  // 从预填数据加载图片（支持多图和旧的单图字段）
+  // 仅在开关或图片来源变化时初始化，父组件的新对象不应覆盖用户输入。
   useEffect(() => {
+    const session = ++sessionRef.current;
+    uploadingRef.current = null;
+    replaceIndexRef.current = null;
+    slotVersionsRef.current = [];
+    setUploading(false);
+    setUploadProgress("");
+    setUploadedSlots([]);
+    setFiles([null]);
+    setPreviewUrls([""]);
+    setImageErrors([]);
+    setError("");
+    setTitle("");
+    setPrompt("");
+    setDescription("");
+    setSelectedTags([]);
+    setIsAiGenerated(false);
+    setIsOriginal(false);
+    setIsOpenSource(false);
+    setAllowCommercialUse(false);
+    setDisclaimerAccepted(false);
     if (!open) return;
 
-    // 兼容新旧字段
-    const urls: string[] = prefilledData?.imageUrls?.length
-      ? prefilledData.imageUrls.slice(0, MAX_IMAGES)
-      : prefilledData?.imageUrl
-        ? [prefilledData.imageUrl]
-        : [];
-
-    const promptList = prefilledData?.prompts?.length
-      ? prefilledData.prompts
-      : prefilledData?.prompt
-        ? [prefilledData.prompt]
-        : [];
-
-    if (!urls.length) return;
-
-    // 预填 prompt（取第一张）
-    setPrompt(promptList[0] || "");
-    setTitle(prefilledData?.title || "");
-
-    // 初始化槽位
-    setPreviewUrls(urls.map(() => ""));
-    setFiles(urls.map(() => null));
-
+    const urls: string[] = JSON.parse(prefilledImagesKey);
+    const data = prefilledRef.current;
+    setPrompt(data?.prompts?.[0] || data?.prompt || "");
+    setTitle(data?.title || "");
+    if (urls.length) {
+      setPreviewUrls(urls);
+      setFiles(urls.map(() => null));
+    }
+    slotVersionsRef.current = urls.map(() => 0);
     let cancelled = false;
 
-    // 并行 fetch 所有图片转 File
     urls.forEach((imageUrl, idx) => {
+      const version = slotVersionsRef.current[idx];
+      const isCurrent = () => !cancelled && sessionRef.current === session && slotVersionsRef.current[idx] === version;
       (async () => {
         try {
           const res = await fetch(imageUrl);
           if (!res.ok) throw new Error(`图片 ${idx + 1} 加载失败 (${res.status})`);
           const blob = await res.blob();
-          if (!blob.type.startsWith("image/")) throw new Error(`图片 ${idx + 1} 格式不支持`);
-          if (cancelled) return;
-          const ext = (blob.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
+          const validationError = validateImage(blob);
+          if (validationError) throw new Error(`图片 ${idx + 1}：${validationError}`);
+          if (!isCurrent()) return;
+          const ext = blob.type === "image/jpeg" ? "jpg" : blob.type.split("/")[1];
           const file = new File([blob], `creation-${Date.now()}-${idx}.${ext}`, { type: blob.type });
           setFiles(prev => { const next = [...prev]; next[idx] = file; return next; });
-          setPreviewUrls(prev => { const next = [...prev]; next[idx] = imageUrl; return next; });
         } catch (err) {
-          if (!cancelled) setError(err instanceof Error ? err.message : `图片 ${idx + 1} 加载失败`);
+          if (!isCurrent()) return;
+          const message = err instanceof Error ? err.message : `图片 ${idx + 1} 加载失败`;
+          setImageErrors(prev => { const next = [...prev]; next[idx] = message; return next; });
+          setError(message);
         }
       })();
     });
 
-    return () => { cancelled = true; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, prefilledData?.imageUrls?.join(","), prefilledData?.imageUrl]);
+    return () => { cancelled = true; sessionRef.current++; };
+  }, [open, prefilledImagesKey]);
 
-  const allFilesReady = files.every((f, i) => !previewUrls[i] || f !== null);
-  const canSubmit = allFilesReady &&
-    files.some(f => f !== null) &&
-    isAiGenerated &&
-    isOriginal &&
-    isOpenSource &&
-    allowCommercialUse &&
-    disclaimerAccepted &&
-    selectedTags.length > 0;
+  function updateScrollMetrics() {
+    const content = contentRef.current;
+    if (!content) return;
+    setScrollMetrics({ top: content.scrollTop, height: content.scrollHeight, viewport: content.clientHeight });
+  }
+
+  useEffect(() => {
+    const content = contentRef.current;
+    if (!open || !content) return;
+    content.scrollTop = 0;
+    updateScrollMetrics();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateScrollMetrics);
+    observer.observe(content);
+    Array.from(content.children).forEach(child => observer.observe(child));
+    return () => observer.disconnect();
+  }, [open, prefilledImagesKey]);
+
+  const canScrollUp = scrollMetrics.top > 2;
+  const canScrollDown = scrollMetrics.height - scrollMetrics.viewport - scrollMetrics.top > 2;
+  const hasOverflow = scrollMetrics.height > scrollMetrics.viewport + 2;
+  const thumbHeight = scrollMetrics.height ? Math.min(100, Math.max(8, scrollMetrics.viewport / scrollMetrics.height * 100)) : 100;
+  const thumbTop = hasOverflow ? Math.min(100 - thumbHeight, Math.max(0, scrollMetrics.top / (scrollMetrics.height - scrollMetrics.viewport) * (100 - thumbHeight))) : 0;
+
+  function scrollContent(direction: number) {
+    const content = contentRef.current;
+    if (!content) return;
+    content.scrollBy({ top: direction * content.clientHeight * 0.75, behavior: "auto" });
+    updateScrollMetrics();
+  }
+
+  const missingItems: string[] = [];
+  if (!files.some(Boolean) && imageCount === 0) missingItems.push("选择图片");
+  else files.forEach((file, idx) => {
+    if (!file) missingItems.push(imageErrors[idx] ? `更换第 ${idx + 1} 张图片（加载失败）` : `等待第 ${idx + 1} 张图片加载完成或更换`);
+    else {
+      const validationError = validateImage(file);
+      if (validationError) missingItems.push(`第 ${idx + 1} 张：${validationError}`);
+    }
+  });
+  if (!title.trim()) missingItems.push("填写标题");
+  if (!description.trim()) missingItems.push("填写描述");
+  if (!prompt.trim()) missingItems.push("填写提示词");
+  if (!selectedTags.length) missingItems.push("至少选择一个标签");
+  if (!disclaimerAccepted) missingItems.push("勾选「我已阅读并同意以上免责声明」");
 
   function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
     const selected = Array.from(e.target.files || []);
     if (!selected.length) return;
 
     const idx = replaceIndexRef.current;
+    const file = selected[0];
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    const validationError = validateImage(file);
+    if (validationError) { setError(validationError); return; }
 
+    const slot = idx ?? 0;
+    slotVersionsRef.current[slot] = (slotVersionsRef.current[slot] || 0) + 1;
     if (idx !== null) {
-      // 替换特定槽位
-      const file = selected[0];
-      if (!file.type.startsWith("image/")) { setError("请选择图片文件"); return; }
-      if (file.size > 10 * 1024 * 1024) { setError("图片大小不能超过 10MB"); return; }
+      // 替换后，尚未结束的预填请求不能覆盖此槽位。
       setFiles(prev => { const next = [...prev]; next[idx] = file; return next; });
       setPreviewUrls(prev => { const next = [...prev]; next[idx] = URL.createObjectURL(file); return next; });
-      replaceIndexRef.current = null;
+      setUploadedSlots(prev => { const next = [...prev]; next[idx] = false; return next; });
     } else {
-      // 手动选文件（无预填时），只取第一张
-      const file = selected[0];
-      if (!file.type.startsWith("image/")) { setError("请选择图片文件"); return; }
-      if (file.size > 10 * 1024 * 1024) { setError("图片大小不能超过 10MB"); return; }
       setFiles([file]);
       setPreviewUrls([URL.createObjectURL(file)]);
+      setUploadedSlots([]);
     }
+    setImageErrors(prev => { const next = [...prev]; next[slot] = ""; return next; });
+    replaceIndexRef.current = null;
     setError("");
-    if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
   function toggleTag(tagId: string) {
@@ -154,21 +221,30 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   }
 
   async function handleSubmit() {
-    if (!canSubmit) return;
+    if (!open || uploadingRef.current === sessionRef.current) return;
+    if (missingItems.length) {
+      setError(`必填项未完成，请填写/勾选：${missingItems.join("；")}`);
+      return;
+    }
+    const session = sessionRef.current;
+    uploadingRef.current = session;
     setUploading(true);
     setError("");
 
-    const validFiles = files.filter((f): f is File => f !== null);
-    let successCount = 0;
+    const validFiles = files as File[];
+    const versions = [...slotVersionsRef.current];
+    let successCount = uploadedSlots.filter(Boolean).length;
 
     try {
       for (let i = 0; i < validFiles.length; i++) {
+        if (sessionRef.current !== session || slotVersionsRef.current[i] !== versions[i]) return;
+        if (uploadedSlots[i]) continue;
         setUploadProgress(validFiles.length > 1 ? `正在上传第 ${i + 1} / ${validFiles.length} 张...` : "");
         const formData = new FormData();
         formData.append("image", validFiles[i]);
-        formData.append("title", title || `作品 ${i + 1}`);
-        formData.append("description", description);
-        formData.append("prompt", prompt);
+        formData.append("title", title.trim());
+        formData.append("description", description.trim());
+        formData.append("prompt", prompt.trim());
         formData.append("tags", JSON.stringify(selectedTags));
         formData.append("isAiGenerated", String(isAiGenerated));
         formData.append("isOriginal", String(isOriginal));
@@ -183,23 +259,27 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
         });
 
         if (!response.ok) {
-          const data = await response.json();
-          if (data.error?.includes("艺术家") || data.error?.includes("artist") || response.status === 403) {
-            throw new Error("您暂无上传权限，需要先获得艺术家认证。请联系管理员申请。");
-          }
-          throw new Error(data.error || `第 ${i + 1} 张上传失败`);
+          const data = await response.json().catch(() => null);
+          const message = typeof data?.error === "string" ? data.error : "";
+          throw new Error(message || `第 ${i + 1} 张上传失败（HTTP ${response.status}），请稍后重试`);
         }
+        if (sessionRef.current !== session || slotVersionsRef.current[i] !== versions[i]) return;
+        setUploadedSlots(prev => { const next = [...prev]; next[i] = true; return next; });
         successCount++;
       }
-      onOpenChange(false);
+      if (sessionRef.current === session && versions.every((version, idx) => slotVersionsRef.current[idx] === version)) onOpenChange(false);
     } catch (err) {
+      if (sessionRef.current !== session) return;
       setError(
         (successCount > 0 ? `已成功上传 ${successCount} 张，` : "") +
         (err instanceof Error ? err.message : "上传失败，请重试")
       );
     } finally {
-      setUploading(false);
-      setUploadProgress("");
+      if (sessionRef.current === session && uploadingRef.current === session) {
+        uploadingRef.current = null;
+        setUploading(false);
+        setUploadProgress("");
+      }
     }
   }
 
@@ -209,11 +289,19 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   const gridCols = imageCount <= 1 ? 1 : imageCount <= 2 ? 2 : imageCount <= 4 ? 2 : 3;
   const cellHeight = imageCount <= 1 ? 300 : imageCount <= 4 ? 160 : 120;
 
-  return (
+  // 挂在 body，避免页面过渡 transform 将 fixed 弹窗限制在侧栏右侧。
+  return createPortal(
     <div style={{ position: "fixed", inset: 0, zIndex: 9999, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.6)" }}>
       <div style={{ background: bg, borderRadius: "var(--radius-lg)", width: "90%", maxWidth: "600px", maxHeight: "90vh", overflow: "hidden", display: "flex", flexDirection: "column", border: `1px solid ${border}` }}>
+        <style>{`
+          .community-upload-content > * { flex-shrink: 0; }
+          .community-upload-content { scrollbar-width: thin; scrollbar-color: ${isDark ? "#888 #333" : "#999 #eee"}; scrollbar-gutter: stable; }
+          .community-upload-content::-webkit-scrollbar { width: 12px; }
+          .community-upload-content::-webkit-scrollbar-track { background: ${isDark ? "#333" : "#eee"}; border-radius: 8px; }
+          .community-upload-content::-webkit-scrollbar-thumb { background: ${isDark ? "#888" : "#999"}; border-radius: 8px; border: 2px solid ${isDark ? "#333" : "#eee"}; }
+        `}</style>
         {/* Header */}
-        <div style={{ padding: "var(--space-lg)", borderBottom: `1px solid ${border}`, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <div style={{ padding: "var(--space-lg)", borderBottom: `1px solid ${border}`, display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0 }}>
           <h2 className="type-headline" style={{ color: text }}>
             发布到社区
             {isBatch && <span className="type-caption" style={{ color: subText, marginLeft: 8, fontWeight: 400 }}>共 {imageCount} 张</span>}
@@ -223,17 +311,18 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
           </button>
         </div>
 
-        {/* Content */}
-        <div style={{ flex: 1, overflowY: "auto", padding: "var(--space-lg)", display: "flex", flexDirection: "column", gap: "var(--space-lg)" }}>
+        {/* 内容独立滚动；额外轨道不依赖 macOS 自动隐藏的系统滚动条。 */}
+        <div style={{ flex: 1, minHeight: 0, position: "relative", display: "flex", overflow: "hidden" }}>
+        <div id="community-upload-content" className="community-upload-content" ref={contentRef} onScroll={updateScrollMetrics} tabIndex={0} aria-label="发布作品必填内容" style={{ flex: 1, minHeight: 0, overflowY: "scroll", padding: "var(--space-lg)", paddingRight: "calc(var(--space-lg) + 16px)", display: "flex", flexDirection: "column", gap: "var(--space-lg)" }}>
           {/* File Upload 区域 */}
           <div>
             <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}>
-              上传图片{isBatch ? `（${imageCount} 张）` : ""}
+              <span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>上传图片{isBatch ? `（${imageCount} 张）` : ""}
             </label>
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
+              accept="image/jpeg,image/png,image/webp"
               onChange={handleFileSelect}
               style={{ display: "none" }}
             />
@@ -258,8 +347,13 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
                       {/* 加载中遮罩 */}
                       {!files[idx] && (
                         <div style={{ position: "absolute", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                          <span style={{ color: "#fff", fontSize: 11 }}>加载中...</span>
+                          <span role="status" style={{ color: "#fff", fontSize: 11, padding: 8 }}>{imageErrors[idx] ? "加载失败，请点击更换" : "加载中..."}</span>
                         </div>
+                      )}
+                      {uploadedSlots[idx] && (
+                        <span role="status" style={{ position: "absolute", top: 4, left: 4, padding: "2px 6px", background: "rgba(0,0,0,0.65)", color: "#fff", borderRadius: 4, fontSize: 11 }}>
+                          已上传，重试时跳过
+                        </span>
                       )}
                       {/* 替换按钮 */}
                       <button
@@ -293,9 +387,11 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
 
           {/* Title */}
           <div>
-            <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}>标题(可选)</label>
+            <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}><span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>标题</label>
             <input
               type="text"
+              required
+              aria-required="true"
               value={title}
               onChange={e => setTitle(e.target.value)}
               placeholder="为你的作品起个标题"
@@ -306,8 +402,10 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
 
           {/* Description */}
           <div>
-            <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}>描述(可选)</label>
+            <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}><span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>描述</label>
             <textarea
+              required
+              aria-required="true"
               value={description}
               onChange={e => setDescription(e.target.value)}
               placeholder="介绍一下你的创作思路"
@@ -318,8 +416,10 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
 
           {/* Prompt */}
           <div>
-            <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}>提示词(可选)</label>
+            <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}><span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>提示词</label>
             <textarea
+              required
+              aria-required="true"
               value={prompt}
               onChange={e => setPrompt(e.target.value)}
               placeholder="分享你的提示词,帮助他人学习"
@@ -331,8 +431,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
           {/* Tags Selection */}
           <div>
             <label className="type-body-strong" style={{ color: text, display: "block", marginBottom: "var(--space-sm)" }}>
-              设计标签
-              <span className="ml-1 text-rose-400">*</span>
+              <span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>设计标签
             </label>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(100px, 1fr))", gap: "var(--space-sm)" }}>
               {Object.entries(TAG_CATEGORIES).map(([catKey, catLabel]) => (
@@ -373,7 +472,8 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
 
           {/* 作品声明 */}
           <div style={{ padding: "var(--space-md)", background: isDark ? "#2a2a2a" : "#f9f9f9", borderRadius: "var(--radius-md)", display: "flex", flexDirection: "column", gap: "var(--space-sm)" }}>
-            <p className="type-body-strong" style={{ color: text, marginBottom: "var(--space-xs)" }}>作品声明(必填)</p>
+            <p className="type-body-strong" style={{ color: text, marginBottom: "var(--space-xs)" }}>作品声明（自愿选择）</p>
+            <p className="type-caption" style={{ color: subText }}>以下选项均可不勾选，不影响发布；未勾选不代表同意开源或授权他人商用。</p>
             {[
               { label: "此作品为 AI 生成", value: isAiGenerated, setter: setIsAiGenerated },
               { label: "此作品为原创", value: isOriginal, setter: setIsOriginal },
@@ -392,7 +492,7 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
             <div style={{ display: "flex", gap: "var(--space-sm)", marginBottom: "var(--space-sm)" }}>
               <AlertCircle size={20} style={{ color: subText, flexShrink: 0, marginTop: "2px" }} />
               <div>
-                <p className="type-body-strong" style={{ color: text, marginBottom: "var(--space-xs)" }}>免责声明</p>
+                <p className="type-body-strong" style={{ color: text, marginBottom: "var(--space-xs)" }}><span aria-hidden="true" style={{ color: "#ef4444", marginRight: 4 }}>*</span>免责声明</p>
                 <p className="type-caption" style={{ color: subText, lineHeight: 1.6 }}>
                   我明确知晓并同意:图片分享和素材上传为用户个人行为,与平台无关。平台只承担素材展示和呈现的义务,一旦产生版权纠纷和责任,平台概不负责。上传即表示我拥有完整的知识产权或已获得必要的授权,并对内容的合法性承担全部责任。
                 </p>
@@ -403,45 +503,62 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
               <span className="type-body-strong" style={{ color: text }}>我已阅读并同意以上免责声明</span>
             </label>
           </div>
+        </div>
 
-          {/* Error Message */}
-          {error && (
-            <div style={{ padding: "var(--space-sm)", background: "rgba(239, 68, 68, 0.1)", borderRadius: "var(--radius-md)", display: "flex", alignItems: "center", gap: "var(--space-xs)" }}>
-              <AlertCircle size={16} style={{ color: "#ef4444" }} />
-              <span className="type-caption" style={{ color: "#ef4444" }}>{error}</span>
-            </div>
-          )}
+          <div data-upload-scroll-track aria-hidden="true" style={{ position: "absolute", top: 8, bottom: 8, right: 5, width: 8, borderRadius: 8, background: isDark ? "#383838" : "#e5e5e5", pointerEvents: "none" }}>
+            <div data-upload-scroll-thumb style={{ position: "absolute", top: `${thumbTop}%`, height: `${thumbHeight}%`, width: "100%", borderRadius: 8, background: isDark ? "#a3a3a3" : "#737373" }} />
+          </div>
         </div>
 
         {/* Footer */}
-        <div style={{ padding: "var(--space-lg)", borderTop: `1px solid ${border}`, display: "flex", gap: "var(--space-sm)", justifyContent: "flex-end", alignItems: "center" }}>
-          {uploading && uploadProgress && (
-            <span className="type-caption" style={{ color: subText, flex: 1 }}>{uploadProgress}</span>
+        <div style={{ padding: "var(--space-lg)", borderTop: `1px solid ${border}`, flexShrink: 0, display: "flex", flexDirection: "column", gap: "var(--space-sm)" }}>
+          <div data-upload-scroll-hints style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, minHeight: 24 }}>
+            {canScrollUp && <button type="button" aria-controls="community-upload-content" onClick={() => scrollContent(-1)} className="type-caption" style={{ color: text, background: inputBg, border: `1px solid ${border}`, borderRadius: 4, padding: "4px 8px", cursor: "pointer" }}>↑ 向上滚动，查看已填内容</button>}
+            {canScrollDown ? <button type="button" aria-controls="community-upload-content" onClick={() => scrollContent(1)} className="type-caption" style={{ color: text, background: inputBg, border: `1px solid ${border}`, borderRadius: 4, padding: "4px 8px", cursor: "pointer", marginLeft: "auto" }}>↓ 向下滚动，继续填写</button> : hasOverflow && <span role="status" className="type-caption" style={{ color: subText, marginLeft: "auto" }}>已到底，请确认必填项后发布</span>}
+          </div>
+          <div data-upload-feedback style={{ maxHeight: "min(100px, 14vh)", overflowY: "auto", overflowWrap: "anywhere" }}>
+          {error && (
+            <div role="alert" style={{ padding: "var(--space-sm)", background: "rgba(239, 68, 68, 0.1)", borderRadius: "var(--radius-md)", color: "#ef4444" }}>
+              <span className="type-caption">{error}</span>
+            </div>
           )}
-          <button
-            onClick={() => onOpenChange(false)}
-            className="type-body"
-            style={{ padding: "var(--space-sm) var(--space-lg)", background: "none", border: `1px solid ${border}`, borderRadius: "var(--radius-md)", color: text, cursor: "pointer" }}
-          >
-            取消
-          </button>
-          <button
-            onClick={handleSubmit}
-            disabled={!canSubmit || uploading}
-            className="type-body-strong"
-            style={{ padding: "var(--space-sm) var(--space-lg)", background: canSubmit && !uploading ? "#161616" : "#555", color: "#fff", border: "none", borderRadius: "var(--radius-md)", cursor: canSubmit && !uploading ? "pointer" : "not-allowed", display: "flex", alignItems: "center", gap: "var(--space-xs)" }}
-          >
-            {uploading ? (
-              <>正在上传...</>
-            ) : (
-              <>
-                <Upload size={16} />
-                {isBatch ? `发布 ${imageCount} 张到社区` : "发布到社区"}
-              </>
+          {missingItems.length > 0 && (
+            <p id="community-upload-requirements" role="status" className="type-caption" style={{ color: subText, margin: 0 }}>
+              必填项尚需完成：{missingItems.join("；")}
+            </p>
+          )}
+          </div>
+          <div style={{ display: "flex", gap: "var(--space-sm)", justifyContent: "flex-end", alignItems: "center" }}>
+            {uploading && uploadProgress && (
+              <span className="type-caption" style={{ color: subText, flex: 1 }}>{uploadProgress}</span>
             )}
-          </button>
+            <button
+              onClick={() => onOpenChange(false)}
+              className="type-body"
+              style={{ padding: "var(--space-sm) var(--space-lg)", background: "none", border: `1px solid ${border}`, borderRadius: "var(--radius-md)", color: text, cursor: "pointer" }}
+            >
+              取消
+            </button>
+            <button
+              onClick={handleSubmit}
+              disabled={uploading}
+              aria-describedby={missingItems.length ? "community-upload-requirements" : undefined}
+              className="type-body-strong"
+              style={{ padding: "var(--space-sm) var(--space-lg)", background: !uploading ? "#161616" : "#555", color: "#fff", border: "none", borderRadius: "var(--radius-md)", cursor: !uploading ? "pointer" : "not-allowed", display: "flex", alignItems: "center", gap: "var(--space-xs)" }}
+            >
+              {uploading ? (
+                <>正在上传...</>
+              ) : (
+                <>
+                  <Upload size={16} />
+                  {isBatch ? `发布 ${imageCount} 张到社区` : "发布到社区"}
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

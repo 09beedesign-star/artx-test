@@ -1,0 +1,318 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
+import { describe, expect, it } from "vitest";
+
+type Element = { type: string; props: Record<string, any> };
+type User = { id: string; role?: string } | null;
+
+function deferred() {
+  let resolve!: (value: any) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<any>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+const response = (data: unknown, status = 200) => ({
+  ok: status >= 200 && status < 300, status, json: async () => data,
+});
+const artist = { isArtist: true, isSuperAdmin: false, emergencySwitch: false };
+
+function mount(initialUser: User = { id: "artist-a" }, search = "") {
+  const slots: any[] = [];
+  let cursor = 0;
+  let user = initialUser;
+  let tree: Element;
+  let writes = 0;
+  let postRequests = 0;
+  const pendingEffects: Array<() => void> = [];
+  const intervals = new Map<number, () => void>();
+  const listeners = new Map<string, () => void>();
+  const requests: Array<ReturnType<typeof deferred> & { userId?: string; options: any }> = [];
+  const location = { pathname: "/community", search, hash: "#works" };
+  const replaced: string[] = [];
+  const equalDeps = (a: unknown[] | undefined, b: unknown[]) => a?.length === b.length && a.every((item, i) => Object.is(item, b[i]));
+  const jsx = (type: string, props: Record<string, any>) => ({ type, props });
+  const exported: Record<string, any> = {};
+  const source = readFileSync(resolve(__dirname, "CommunityPage.tsx"), "utf8");
+  const output = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  runInNewContext(output, {
+    exports: exported, URLSearchParams, console,
+    window: {
+      location,
+      history: { replaceState: (_state: unknown, _title: string, path: string) => {
+        replaced.push(path);
+        location.search = path.includes("?") ? `?${path.split("?")[1].split("#")[0]}` : "";
+      } },
+      setInterval: (callback: () => void) => { const id = intervals.size + 1; intervals.set(id, callback); return id; },
+      clearInterval: (id: number) => intervals.delete(id),
+      addEventListener: (name: string, callback: () => void) => listeners.set(name, callback),
+      removeEventListener: (name: string) => listeners.delete(name),
+    },
+    fetch: (url: string, options: any) => {
+      if (url === "/api/community/posts") { postRequests++; return Promise.resolve(response([])); }
+      if (url !== "/api/community/settings") throw new Error(`未模拟的请求：${url}`);
+      const request = { ...deferred(), userId: user?.id, options };
+      requests.push(request);
+      return request.promise;
+    },
+    require: (id: string) => {
+      if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
+      if (id === "react") return {
+        useState: (initial: unknown) => {
+          const index = cursor++;
+          if (!(index in slots)) slots[index] = typeof initial === "function" ? initial() : initial;
+          return [slots[index], (next: any) => { writes++; slots[index] = typeof next === "function" ? next(slots[index]) : next; }];
+        },
+        useRef: (initial: unknown) => slots[cursor++] ??= { current: initial },
+        useMemo: (factory: () => unknown, deps: unknown[]) => {
+          const index = cursor++;
+          if (!equalDeps(slots[index]?.deps, deps)) slots[index] = { value: factory(), deps };
+          return slots[index].value;
+        },
+        useEffect: (effect: () => void | (() => void), deps: unknown[]) => {
+          const index = cursor++;
+          const old = slots[index];
+          if (equalDeps(old?.deps, deps)) return;
+          pendingEffects.push(() => { old?.cleanup?.(); slots[index] = { deps, cleanup: effect() }; });
+        },
+      };
+      if (id === "@/contexts/AuthContext") return { useAuth: () => ({ user }) };
+      if (id === "@/contexts/ThemeContext") return { useTheme: () => ({ resolvedTheme: "light" }) };
+      if (id === "@/lib/community-client") return { communityAuthHeaders: () => ({ Authorization: `Bearer ${user?.id ?? "guest"}` }) };
+      if (id === "lucide-react") return Object.fromEntries(["Users", "Upload", "Heart", "MessageCircle", "Star", "AlertCircle"].map(name => [name, name]));
+      if (id === "@/lib/workspace-data") return { BG_GLOW: "" };
+      if (id === "wouter") return { useLocation: () => ["/community", () => {}] };
+      if (id === "@/components/community/UploadDialog") return { default: "UploadDialog" };
+      if (id === "@/components/community/PostDetailModal") return { default: "PostDetailModal" };
+      if (id === "@/lib/inspiration-same-style") return { applyInspirationSameStyle: async () => {} };
+      throw new Error(`未模拟的依赖：${id}`);
+    },
+  });
+  const render = () => {
+    cursor = 0;
+    tree = exported.default();
+    pendingEffects.splice(0).forEach(effect => effect());
+  };
+  const elements = (root: any = tree): Element[] => {
+    if (!root || typeof root !== "object") return [];
+    if (Array.isArray(root)) return root.flatMap(elements);
+    return [root, ...elements(root.props?.children ?? null)];
+  };
+  const button = () => elements().find(node => node.type === "button" && elements(node).some(child => child.type === "Upload"));
+  const dialog = () => elements().find(node => node.type === "UploadDialog")!;
+  const flush = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    render();
+  };
+  render();
+  return {
+    requests, replaced, location, render, flush, button, dialog,
+    click: () => button()!.props.onClick(),
+    text: () => elements().flatMap(node => typeof node.props.children === "string" ? [node.props.children] : []).join(" "),
+    switchUser: (next: User) => { user = next; render(); },
+    refresh: () => intervals.forEach(callback => callback()),
+    focus: () => listeners.get("focus")?.(),
+    close: () => { dialog().props.onOpenChange(false); render(); },
+    unmount: () => slots.forEach(slot => slot?.cleanup?.()),
+    writes: () => writes,
+    postRequests: () => postRequests,
+  };
+}
+
+describe("社区上传入口实时权限检查", () => {
+  it("初次 settings 延迟期间点击仍重新读取，以本次结果放行且旧轮询不能覆盖", async () => {
+    const view = mount();
+    await view.flush();
+    const click = view.click();
+    view.render();
+    expect(view.requests).toHaveLength(2);
+    expect(view.button()!.props.disabled).toBe(true);
+    expect(view.text()).not.toContain("未获邀");
+    view.requests[1].resolve(response(artist));
+    await click;
+    view.render();
+    expect(view.dialog().props.open).toBe(true);
+    view.requests[0].resolve(response({ ...artist, emergencySwitch: true }));
+    await view.flush();
+    expect(view.text()).not.toContain("维护中");
+    expect(view.dialog().props.open).toBe(true);
+    expect(view.requests[1].options.cache).toBe("no-store");
+  });
+
+  it("500 与网络失败仅报权限读取失败，可重新点击并成功，不使用缓存角色放行", async () => {
+    const view = mount({ id: "admin-a", role: "super_admin" });
+    view.requests[0].resolve(response(artist, 500));
+    await view.flush();
+    const first = view.click();
+    view.requests[1].resolve(response({}, 500));
+    await first;
+    view.render();
+    expect(view.dialog().props.open).toBe(false);
+    expect(view.text()).toContain("上传权限读取失败，请重试");
+    expect(view.text()).not.toContain("未获邀");
+    const second = view.click();
+    view.requests[2].reject(new Error("网络断开"));
+    await second;
+    view.render();
+    expect(view.text()).toContain("上传权限读取失败，请重试");
+    const retry = view.click();
+    view.requests[3].resolve(response(artist));
+    await retry;
+    view.render();
+    expect(view.dialog().props.open).toBe(true);
+    expect(view.text()).not.toContain("读取失败");
+  });
+
+  it.each([
+    ["普通账号", { ...artist, isArtist: false }, "未获邀"],
+    ["被冻结的超管", { ...artist, isArtist: false, isSuperAdmin: true }, "被冻结/停用"],
+    ["应急关闭", { ...artist, emergencySwitch: true }, "维护中"],
+  ])("%s 不打开上传弹窗", async (_name, settings, message) => {
+    const view = mount();
+    await view.flush();
+    const click = view.click();
+    view.requests[1].resolve(response(settings));
+    await click;
+    view.render();
+    expect(view.dialog().props.open).toBe(false);
+    expect(view.text()).toContain(message);
+  });
+
+  it("服务端 401 单独显示请先登录", async () => {
+    const view = mount();
+    await view.flush();
+    const click = view.click();
+    view.requests[1].resolve(response({}, 401));
+    await click;
+    view.render();
+    expect(view.text()).toContain("请先登录");
+    expect(view.text()).not.toContain("未获邀");
+    expect(view.dialog().props.open).toBe(false);
+  });
+
+  it("重复点击、轮询和 focus 不打断本次检查，已打开时不重复请求，关闭后可重开并刷新列表", async () => {
+    const view = mount();
+    await view.flush();
+    const first = view.click();
+    await view.click();
+    view.refresh();
+    view.focus();
+    expect(view.requests).toHaveLength(2);
+    view.requests[1].resolve(response(artist));
+    await first;
+    view.render();
+    await view.click();
+    expect(view.requests).toHaveLength(2);
+    const before = view.postRequests();
+    view.close();
+    expect(view.postRequests()).toBe(before + 1);
+    const retry = view.click();
+    expect(view.requests).toHaveLength(3);
+    view.requests[2].resolve(response(artist));
+    await retry;
+    view.render();
+    expect(view.dialog().props.open).toBe(true);
+  });
+
+  it("换号后旧成功/失败响应均不能开窗、改权限或解除新账号的检查锁", async () => {
+    const view = mount();
+    await view.flush();
+    const oldClick = view.click();
+    view.switchUser({ id: "viewer-b" });
+    await view.flush();
+    const newClick = view.click();
+    expect(view.requests[3].userId).toBe("viewer-b");
+    expect(view.requests[3].options.headers.Authorization).toBe("Bearer viewer-b");
+    view.requests[1].resolve(response(artist));
+    view.requests[0].resolve(response({ ...artist, emergencySwitch: true }));
+    await oldClick;
+    await view.flush();
+    expect(view.dialog().props.open).toBe(false);
+    expect(view.button()!.props.disabled).toBe(true);
+    await view.click();
+    expect(view.requests).toHaveLength(4);
+    view.requests[3].resolve(response({ ...artist, isArtist: false }));
+    await newClick;
+    view.requests[2].reject(new Error("旧后台请求失败"));
+    await view.flush();
+    expect(view.text()).toContain("未获邀");
+    expect(view.text()).not.toContain("读取失败");
+    expect(view.dialog().props.open).toBe(false);
+  });
+
+  it("账号 A→B→A 后最早的 A 响应仍失效，旧错误不覆盖当前状态", async () => {
+    const view = mount();
+    await view.flush();
+    const oldClick = view.click();
+    view.switchUser({ id: "viewer-b" });
+    await view.flush();
+    view.switchUser({ id: "artist-a" });
+    await view.flush();
+    view.requests[1].resolve(response(artist));
+    await oldClick;
+    view.render();
+    expect(view.dialog().props.open).toBe(false);
+    const click = view.click();
+    view.requests[4].resolve(response(artist));
+    await click;
+    view.requests[0].reject(new Error("旧账号请求失败"));
+    await view.flush();
+    expect(view.dialog().props.open).toBe(true);
+    expect(view.text()).not.toContain("读取失败");
+  });
+
+  it("损坏的成功响应不当作非艺术家或授权，仍允许重试", async () => {
+    const view = mount();
+    await view.flush();
+    const click = view.click();
+    view.requests[1].resolve(response({ isSuperAdmin: true, emergencySwitch: false }));
+    await click;
+    view.render();
+    expect(view.dialog().props.open).toBe(false);
+    expect(view.text()).toContain("上传权限读取失败，请重试");
+    expect(view.text()).not.toContain("未获邀");
+    expect(view.button()!.props.disabled).toBe(false);
+  });
+
+  it("卸载后在途请求不再写入状态", async () => {
+    const view = mount();
+    await view.flush();
+    const click = view.click();
+    view.unmount();
+    const writes = view.writes();
+    view.requests[0].resolve(response({ ...artist, emergencySwitch: true }));
+    view.requests[1].reject(new Error("网络失败"));
+    await click;
+    expect(view.writes()).toBe(writes);
+  });
+
+  it("URL upload=true 等待 user 恢复后走同一权限检查，并保留其他查询及 hash", async () => {
+    const view = mount(null, "?upload=true&tag=design");
+    await view.flush();
+    expect(view.replaced).toEqual([]);
+    expect(view.dialog().props.open).toBe(false);
+    expect(view.text()).toContain("请先登录");
+    view.switchUser({ id: "artist-a" });
+    await view.flush();
+    expect(view.replaced).toEqual(["/community?tag=design#works"]);
+    expect(view.requests).toHaveLength(3);
+    expect(view.dialog().props.open).toBe(false);
+    view.requests[2].resolve(response(artist));
+    await view.flush();
+    expect(view.dialog().props.open).toBe(true);
+  });
+
+  it("URL 入口同样拒绝非艺术家，不会被初始默认值直接打开", async () => {
+    const view = mount({ id: "viewer-a" }, "?upload=true");
+    await view.flush();
+    expect(view.dialog().props.open).toBe(false);
+    view.requests[1].resolve(response({ ...artist, isArtist: false }));
+    await view.flush();
+    expect(view.text()).toContain("未获邀");
+    expect(view.dialog().props.open).toBe(false);
+  });
+});

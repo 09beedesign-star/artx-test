@@ -1,7 +1,7 @@
 /**
  * CommunityPage — 创意社区
  */
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { communityAuthHeaders } from "@/lib/community-client";
 import { useTheme } from "@/contexts/ThemeContext";
 import { useAuth } from "@/contexts/AuthContext";
@@ -50,35 +50,55 @@ export default function CommunityPage() {
   const [loading, setLoading] = useState(true);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [emergencyMode, setEmergencyMode] = useState(false);
-  const [isArtist, setIsArtist] = useState(false);
-  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [checkingUpload, setCheckingUpload] = useState(false);
+  const account = useMemo(() => ({ userId: user?.id, active: true }), [user?.id]);
+  const currentAccount = useRef(account);
+  currentAccount.current = account;
+  const settingsRequest = useRef(0);
+  const uploadAttempt = useRef<typeof account | null>(null);
   const [permissionError, setPermissionError] = useState("");
   const [selectedPost, setSelectedPost] = useState<CommunityPost | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
   const [applyingSameStyle, setApplyingSameStyle] = useState(false);
 
-  // 检查 URL 查询参数以确定是否自动打开上传对话框
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("upload") === "true") {
-      setUploadOpen(true);
-      // 清理 URL，移除 upload 参数
-      const newUrl = window.location.pathname;
-      window.history.replaceState({}, "", newUrl);
-    }
-  }, []);
+  const uploadDialogAccount = useRef<typeof account | null>(null);
 
   useEffect(() => {
+    account.active = true;
+    setUploadOpen(false);
+    setCheckingUpload(false);
+    setPermissionError("");
+    setEmergencyMode(false);
     void loadPosts();
-    void checkArtistStatus();
-    const refresh = () => { void checkArtistStatus(); };
+    const refresh = () => {
+      if (uploadAttempt.current === account) return;
+      void checkArtistStatus(account).catch(() => {
+        // 后台刷新失败不代表用户没有上传权限，点击时会重新读取。
+      });
+    };
+    refresh();
     const timer = window.setInterval(refresh, 15000);
     window.addEventListener("focus", refresh);
     return () => {
+      account.active = false;
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [user?.id]);
+  }, [account]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    // 未恢复登录时保留请求，等 user 到位再走与按钮相同的权限检查。
+    if (params.get("upload") !== "true") return;
+    if (!user) {
+      setPermissionError("请先登录");
+      return;
+    }
+    void handleUploadClick();
+    params.delete("upload");
+    const query = params.toString();
+    window.history.replaceState({}, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
+  }, [account]);
 
   async function loadPosts() {
     try {
@@ -87,29 +107,36 @@ export default function CommunityPage() {
       });
       if (response.ok) {
         const data = await response.json();
+        if (!isCurrentAccount(account)) return;
         setPosts((Array.isArray(data) ? data : data.posts || []).map((post: CommunityPost & { isLiked?: boolean; isFavorited?: boolean }) => ({ ...post, hasLiked: post.isLiked ?? post.hasLiked, hasFavorited: post.isFavorited ?? post.hasFavorited })));
       }
     } catch (error) {
       console.error("Failed to load posts:", error);
     } finally {
-      setLoading(false);
+      if (isCurrentAccount(account)) setLoading(false);
     }
   }
 
-  async function checkArtistStatus() {
-    try {
-      const response = await fetch("/api/community/settings", {
-        headers: communityAuthHeaders(),
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setEmergencyMode(data.emergencySwitch || false);
-        setIsArtist(data.isArtist || false);
-        setIsSuperAdmin(data.isSuperAdmin || false);
-      }
-    } catch (error) {
-      console.error("Failed to check artist status:", error);
+  function isCurrentAccount(requestAccount: typeof account) {
+    return requestAccount.active && currentAccount.current === requestAccount;
+  }
+
+  async function checkArtistStatus(requestAccount: typeof account) {
+    const request = ++settingsRequest.current;
+    const response = await fetch("/api/community/settings", {
+      headers: communityAuthHeaders(),
+      cache: "no-store",
+    });
+    if (!response.ok) {
+      throw new Error(response.status === 401 ? "请先登录" : "上传权限读取失败，请重试");
     }
+    const data = await response.json();
+    if (!isCurrentAccount(requestAccount) || request !== settingsRequest.current) return null;
+    if (typeof data?.isArtist !== "boolean" || typeof data?.emergencySwitch !== "boolean") {
+      throw new Error("上传权限读取失败，请重试");
+    }
+    setEmergencyMode(data.emergencySwitch);
+    return data as { isArtist: boolean; emergencySwitch: boolean };
   }
 
   async function toggleLike(postId: string) {
@@ -142,19 +169,35 @@ export default function CommunityPage() {
     }
   }
 
-  function handleUploadClick() {
+  async function handleUploadClick() {
     if (!user) {
       setPermissionError("请先登录");
       return;
     }
-
-    if (!isArtist && !isSuperAdmin) {
-      setPermissionError("当前并非邀请艺术家，如果要申请上传图片，请发送邀请权限给管理员");
-      return;
-    }
-
+    if (!isCurrentAccount(account) || uploadAttempt.current === account || uploadDialogAccount.current === account) return;
+    uploadAttempt.current = account;
+    setCheckingUpload(true);
     setPermissionError("");
-    setUploadOpen(true);
+    try {
+      const settings = await checkArtistStatus(account);
+      if (!settings || !isCurrentAccount(account)) return;
+      if (settings.emergencySwitch) {
+        setPermissionError("社区功能暂时关闭，维护中，请稍后重试");
+      } else if (!settings.isArtist) {
+        // isArtist 是服务端计算的可上传能力，已包含超管及冻结/停用检查。
+        setPermissionError("当前账号未获邀为艺术家或已被冻结/停用，无法上传作品，请联系管理员");
+      } else {
+        uploadDialogAccount.current = account;
+        setUploadOpen(true);
+      }
+    } catch (error) {
+      if (isCurrentAccount(account)) {
+        setPermissionError(error instanceof Error && error.message === "请先登录" ? "请先登录" : "上传权限读取失败，请重试");
+      }
+    } finally {
+      if (uploadAttempt.current === account) uploadAttempt.current = null;
+      if (isCurrentAccount(account)) setCheckingUpload(false);
+    }
   }
 
   function handlePostClick(post: CommunityPost) {
@@ -212,11 +255,12 @@ export default function CommunityPage() {
           {user && !emergencyMode && (
             <button
               onClick={handleUploadClick}
+              disabled={checkingUpload}
               className="flex items-center gap-2 px-4 py-2 rounded-lg type-body-strong"
               style={{ background: "#161616", color: "#ffffff", border: "none", cursor: "pointer" }}
             >
               <Upload size={16} />
-              上传作品
+              {checkingUpload ? "检查权限中..." : "上传作品"}
             </button>
           )}
         </div>
@@ -365,8 +409,10 @@ export default function CommunityPage() {
 
       {/* Upload Dialog */}
       <UploadDialog
-        open={uploadOpen}
+        open={uploadOpen && uploadDialogAccount.current === account}
         onOpenChange={(open) => {
+          if (!isCurrentAccount(account)) return;
+          uploadDialogAccount.current = open ? account : null;
           setUploadOpen(open);
           // 当对话框关闭时，刷新帖子列表
           if (!open) {
