@@ -12321,6 +12321,19 @@ function CanvasFrameNode({
   const handleCanvasFrameClick = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
+      
+      // 触发画板内点击事件，让主组件处理工具模式（文字/图形创建）
+      window.dispatchEvent(
+        new CustomEvent("canvas-frame-interior-click", {
+          detail: {
+            frameId: id,
+            clientX: e.clientX,
+            clientY: e.clientY,
+          },
+        })
+      );
+      
+      // 原有的选择逻辑保持不变
       window.dispatchEvent(
         new CustomEvent("asset-click-selection", {
           detail: { selectedIds: [id] },
@@ -35695,12 +35708,46 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         setNodes(nds => {
           pushHistory(nds, edgesRef.current);
           const topZ = nextCanvasTopZ(nds);
+          
+          // 检查新图形是否应该创建在画板内
+          const allFrames = nds.filter(n => n.type === "canvasFrame");
+          let parentFrameId: string | undefined;
+          let finalPosition = flowPos;
+          
+          if (allFrames.length > 0) {
+            // 计算新图形的中心点
+            const shapeCenterX = flowPos.x + fw / 2;
+            const shapeCenterY = flowPos.y + fh / 2;
+            
+            // 检查是否在某个画板内
+            for (const frame of allFrames) {
+              const fData = frame.data as Record<string, unknown>;
+              const fW = (fData.width as number) || 800;
+              const fH = (fData.height as number) || 600;
+              if (
+                shapeCenterX >= frame.position.x &&
+                shapeCenterX <= frame.position.x + fW &&
+                shapeCenterY >= frame.position.y &&
+                shapeCenterY <= frame.position.y + fH
+              ) {
+                parentFrameId = frame.id;
+                // 转换为相对坐标
+                finalPosition = {
+                  x: flowPos.x - frame.position.x,
+                  y: flowPos.y - frame.position.y,
+                };
+                break;
+              }
+            }
+          }
+          
           return [
             ...nds.map(n => ({ ...n, selected: false })),
             {
               id: nodeId,
               type: "shape",
-              position: flowPos,
+              position: finalPosition,
+              parentId: parentFrameId,
               style: { width: fw, height: fh },
               selected: true,
               zIndex: topZ,
@@ -35715,6 +35762,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 opacity: (parseInt(shapeOpacity) || 100) / 100,
                 cornerRadius: parseInt(shapeCornerRadius) || 0,
                 anchors: getInitAnchors(shapeType, fw, fh),
+                embeddedInFrame: parentFrameId || null,
               },
             },
           ];
@@ -35841,11 +35889,13 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     );
     const strokeWidth = parseInt(shapeStrokeW) || 0;
     const cornerRadius = parseInt(shapeCornerRadius) || 0;
+    
     // 将屏幕中心坐标转换为画布坐标
     const rect = containerRef.current?.getBoundingClientRect();
     const cx = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
     const cy = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
     const flowPos = screenToFlowPosition({ x: cx - w / 2, y: cy - h / 2 });
+    
     const id = `shape-${Date.now()}`;
     setNodes(nds => {
       pushHistory(nds, edgesRef.current);
@@ -38260,6 +38310,76 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     window.addEventListener("asset-click-selection", handler);
     return () => window.removeEventListener("asset-click-selection", handler);
   }, [clearInactiveAssetCommands]);
+
+  // 监听画板内部点击，支持在画板内创建文字和图形节点
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent).detail as {
+        frameId: string;
+        clientX: number;
+        clientY: number;
+      };
+      
+      // 文字工具：在画板内点击创建文字节点
+      if (activeToolMode === "text") {
+        const flowPos = screenToFlowPosition({ x: detail.clientX, y: detail.clientY });
+        const id = `text-${Date.now()}`;
+        
+        // 获取画板信息
+        const frame = nodesRef.current.find(n => n.id === detail.frameId);
+        if (!frame) return;
+        
+        // 转换为画板相对坐标
+        const relativePos = {
+          x: flowPos.x - frame.position.x - 160,
+          y: flowPos.y - frame.position.y - 30,
+        };
+        
+        const newNode = {
+          id,
+          type: "text" as const,
+          position: relativePos,
+          parentId: detail.frameId,
+          data: {
+            id,
+            text: "",
+            fontFamily: "Inter",
+            fontSize: 16,
+            fontWeight: 400,
+            color: isDark ? "#ffffff" : "#1a1a2e",
+            textAlign: "left",
+            lineHeight: 1.4,
+            letterSpacing: 0,
+            textDecoration: "none",
+            textTransform: "none",
+            strokeColor: "",
+            strokeWidth: 0,
+            width: 320,
+            height: 80,
+            sizeCustomized: false,
+            isEditing: true,
+            embeddedInFrame: detail.frameId,
+          },
+        };
+        pushHistory();
+        setNodes(nds => {
+          const topZ = nextCanvasTopZ(nds);
+          return [
+            ...nds.map(n => ({ ...n, selected: false })),
+            { ...newNode, selected: true, zIndex: topZ },
+          ];
+        });
+        setSelectedNodeIds([id]);
+        window.dispatchEvent(
+          new CustomEvent("tool-mode-change", { detail: { mode: "move" } })
+        );
+        return;
+      }
+    };
+    
+    window.addEventListener("canvas-frame-interior-click", handler);
+    return () => window.removeEventListener("canvas-frame-interior-click", handler);
+  }, [activeToolMode, isDark, pushHistory, screenToFlowPosition, nextCanvasTopZ]);
 
   useEffect(() => {
     const handler = (event: Event) => {
