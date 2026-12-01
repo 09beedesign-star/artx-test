@@ -12162,6 +12162,7 @@ function CanvasFrameNode({
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === "dark";
   const viewport = useViewport();
+  const { setNodes } = useReactFlow();
 
   // 内部尺寸状态（拖拽过程中实时更新）
   const [localW, setLocalW] = useState<number>((data.width as number) || 800);
@@ -12500,12 +12501,18 @@ function CanvasFrameNode({
 
       {/* 文本备注（2026-12-25：为画板添加备注功能） */}
       <AssetInlineNote
-        nodeId={id}
-        note={(data.note as string) || ""}
-        noteOpen={!!(data.noteOpen as boolean)}
-        noteEditing={!!(data.noteEditing as boolean)}
+        text={(data.note as string) || ""}
+        open={!!(data.noteOpen as boolean)}
+        editing={!!(data.noteEditing as boolean)}
         parentWidth={w}
         isDark={isDark}
+        onUpdate={(patch) => {
+          setNodes((nds) =>
+            nds.map((n) =>
+              n.id === id ? { ...n, data: { ...n.data, ...patch } } : n
+            )
+          );
+        }}
       />
     </div>
   );
@@ -33418,11 +33425,11 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         });
         // 🔒 2026-12-25: 支持为画板添加文本备注
         const hasCanvasFrame = actionIds.some(aid => {
-          const n = nds.find(node => node.id === aid);
+          const n = nodesRef.current.find(node => node.id === aid);
           return n?.type === "canvasFrame";
         });
         const hasAsset = actionIds.some(aid => {
-          const n = nds.find(node => node.id === aid);
+          const n = nodesRef.current.find(node => node.id === aid);
           return n?.type === "asset";
         });
         if (hasCanvasFrame && hasAsset) {
