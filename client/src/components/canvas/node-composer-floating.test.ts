@@ -3,7 +3,7 @@ import ts from "typescript";
 import { getExplicitReferenceSearchDecision } from "@/lib/ai-intent";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { stripSourceComments } from "../../../../shared/strip-source-comments";
+import { assertStripKeptSource, stripSourceComments } from "../../../../shared/strip-source-comments";
 
 /**
  * 「图片节点下方悬浮提示词输入框」2026-09-20 新增功能的回归锁。
@@ -454,6 +454,32 @@ describe("索图专用生命周期：真实闭包旧请求隔离", () => {
   });
 });
 
+function nodeComposerMount() {
+  const matches: ts.JsxSelfClosingElement[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(canvasAst) === "AssetEditPromptBar" &&
+      node.attributes.properties.some(attribute => ts.isJsxAttribute(attribute) &&
+        attribute.name.getText(canvasAst) === "onSubmit" &&
+        attribute.initializer?.getText(canvasAst).includes("handleNodeComposerSubmit("))) matches.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(canvasAst);
+  expect(matches, "图片节点悬浮框必须唯一，不能被画板或 3D 输入框顶替").toHaveLength(1);
+  const node = matches[0];
+  let owner: ts.Node = node.parent;
+  while (owner && !ts.isJsxExpression(owner)) owner = owner.parent;
+  if (!owner) throw new Error("图片节点悬浮框缺少条件表达式");
+  const raw = source.slice(owner.getStart(canvasAst), node.getStart(canvasAst));
+  const condition = stripSourceComments(raw);
+  const opening = stripSourceComments(node.getText(canvasAst));
+  assertStripKeptSource(node.getText(canvasAst), opening);
+  expect(condition.length, "图片挂载条件切片为空或越界").toBeGreaterThan(100);
+  expect(condition.length).toBeLessThan(600);
+  expect(opening.length).toBeGreaterThan(300);
+  expect(opening.length).toBeLessThan(1800);
+  return { condition, opening };
+}
+
 describe("悬浮输入框：锚点前置保障", () => {
   it.each([
     "const nodeComposerGap =",
@@ -464,9 +490,10 @@ describe("悬浮输入框：锚点前置保障", () => {
     "const target = targetOverride || editAsset;",
     "anchor={attachedNodeComposerAnchor}",
   ])("锚点 %s 在源码中必须唯一出现", marker => {
+    const pool = marker === "anchor={attachedNodeComposerAnchor}" ? nodeComposerMount().opening : source;
     expect(
-      countOf(marker),
-      `锚点不唯一或已消失，后续切片断言会切错位置（恒绿风险）`
+      pool.split(marker).length - 1,
+      `锚点在目标区块中不唯一或已消失，后续切片断言会切错位置`
     ).toBe(1);
   });
 });
@@ -541,10 +568,7 @@ describe("需求 1 / 5：定位在节点正下方 8px、左右居中、宽度 +8
 });
 
 describe("需求 1 / 3：显示与消失条件", () => {
-  const mount = sliceBetween(
-    "attachedNodeComposerAnchor &&",
-    "onClose={() => setSelectedNodeIds([])}"
-  );
+  const { opening: mount, condition } = nodeComposerMount();
 
   it("切片非空", () => {
     expect(mount.length, "挂载片段为空，锚点失效").toBeGreaterThan(200);
@@ -557,18 +581,7 @@ describe("需求 1 / 3：显示与消失条件", () => {
   });
 
   it("只对单选的 asset 图片节点显示（画板框 / 多选都不给）", () => {
-    /*
-     * ⚠️ `{selectedVisualNodeIds.length === 1 &&` 在本文件里出现两次
-     *    （另一处是上方命令条），必须从**唯一锚** anchor={...} 往回切，
-     *    否则会切到命令条那段，断言全部变成在守别人的代码。
-     */
-    const mountEnd = source.indexOf("anchor={attachedNodeComposerAnchor}");
-    expect(mountEnd, "唯一锚 anchor={...} 不见了").toBeGreaterThan(-1);
-    const condStart = source.lastIndexOf(
-      "{selectedVisualNodeIds.length === 1 &&",
-      mountEnd
-    );
-    const condition = source.slice(condStart, mountEnd);
+    // 按组件与提交消费者定位，再只检查该组件所属的条件，不读取画板兄弟节点。
     expect(condition, "缺少单选闸门").toContain(
       "selectedVisualNodeIds.length === 1"
     );

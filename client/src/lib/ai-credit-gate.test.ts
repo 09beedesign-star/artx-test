@@ -58,6 +58,17 @@ function readSource(relativePath: string, maxLossRatio = 0.3) {
   return { raw, stripped };
 }
 
+function sourceBlock(source: string, startMarker: string, endMarker: string, minLength: number, maxLength: number) {
+  expect(source.split(startMarker).length - 1, `起始锚点必须唯一：${startMarker}`).toBe(1);
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker, start + startMarker.length);
+  expect(end, `终止锚点失效：${endMarker}`).toBeGreaterThan(start);
+  const block = source.slice(start, end);
+  expect(block.length, "源码区块过短").toBeGreaterThan(minLength);
+  expect(block.length, "源码区块越过目标边界").toBeLessThan(maxLength);
+  return block;
+}
+
 describe("计费拦截文案：前后端必须同源", () => {
   it("isAiCreditBlockedMessage 认得出两条服务端文案", () => {
     expect(isAiCreditBlockedMessage(AI_BILLING_BLOCKED_MESSAGES.NO_SUBSCRIPTION)).toBe(true);
@@ -138,9 +149,21 @@ describe("画布接线：计费拦截时撤占位框而不是标失败", () => {
     );
     // 两条右侧出图路径（技能 / 助手）都要登记 pending 任务。
     expect(stripped.match(/pendingImageTask = payload;/g) || []).toHaveLength(2);
-    expect(stripped).toMatch(
-      /if \(isAiCreditBlockedMessage\(message\)\) \{\s*billingBlocked = true;\s*dispatchImageGenerationTask\(/
+    const background = sourceBlock(stripped,
+      "const ensureBackgroundImageGeneration = useCallback(",
+      "const requireAiAccess = useCallback(", 2000, 8000);
+    const startTask = sourceBlock(background,
+      "const startTask = async () => {", "const pollTask = async () => {", 1000, 4000);
+    const startFailure = sourceBlock(startTask,
+      "} catch (error) {", "\n      };", 300, 1600);
+    expect(startFailure).toMatch(
+      /if \(isAiCreditBlockedMessage\(message\) \|\| \(task\.frameTarget && isDefinitiveImageTaskStartError\(error\)\)\) \{\s*billingBlocked = true;\s*dispatchImageGenerationTask\(\s*\{[\s\S]*?status: "failed",\s*error: message,/
     );
+    // 网络暂态不能提前判死；仅计费拦截和画板确定性启动失败停止轮询。
+    expect(startFailure.match(/billingBlocked = true;/g)).toHaveLength(1);
+    expect(startFailure.match(/dispatchImageGenerationTask\(/g)).toHaveLength(1);
+    const poll = background.slice(background.indexOf("const pollTask = async () => {"));
+    expect(poll).toMatch(/if \(billingBlocked\) return;\s*try \{\s*const result = await getBackgroundImageGenerationTask\(generationId\);/);
   });
 
   it("占位框在创建处打标记，且全文件只此一处", () => {
@@ -314,8 +337,19 @@ describe("计费拦截撤框后，视角要退回生成前的位置", () => {
      * pruned 命中才置位，标记再驱动回弹。少了任何一环都会退化成
      * 「不管什么失败都把视角甩回去」（打断用户正在看的别处）。
      */
-    expect(stripped).toMatch(
-      /shouldRestoreViewport = true;[\s\S]{0,900}?\n\s*\}\);[\s\S]{0,200}?if \(shouldRestoreViewport\) \{[\s\S]{0,200}?restoreViewportBeforeGeneration\(generationId\)/
+    const failure = sourceBlock(stripped,
+      "const blockedByCredits = isAiCreditBlockedMessage(detail.error);",
+      "const images = getValidGeneratedImages(detail.images, requestedCount);", 1000, 4000);
+    expect(failure).toMatch(/let shouldRestoreViewport = false;\s*setNodes\(nds => \{/);
+    const updater = sourceBlock(failure, "setNodes(nds => {", "\n        });", 500, 2500);
+    expect(updater).toMatch(
+      /if \(blockedByCredits\) \{\s*const pruned = removeGenerationPlaceholders\(nds, generationId\);\s*if \(pruned\) \{\s*shouldRestoreViewport = true;\s*return pruned;\s*\}/
+    );
+    expect(updater.match(/shouldRestoreViewport = true;/g)).toHaveLength(1);
+    expect(updater).not.toContain("restoreViewportBeforeGeneration(");
+    const afterUpdater = failure.slice(failure.indexOf("\n        });") + "\n        });".length);
+    expect(afterUpdater).toMatch(
+      /^\s*if \(shouldRestoreViewport\) \{\s*restoreViewportBeforeGeneration\(generationId\);\s*\} else \{\s*forgetViewportBeforeGeneration\(generationId\);\s*\}/
     );
   });
 

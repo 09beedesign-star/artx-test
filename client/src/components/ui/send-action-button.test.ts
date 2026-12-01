@@ -71,7 +71,7 @@ describe("全站发送 / 生成按钮收口", () => {
       readFileSync(file, "utf8").includes("<SendActionButton")
     );
     /*
-     * 现状是 4 个文件 / 8 个出口：
+     * 现状是 5 个文件 / 至少 9 个出口（含新增画板提示框）：
      *   首页提示词面板 1、画布 InfiniteCanvas 4（主输入框 / 悬浮框 / 图片节点 / 提示词卡）、
      *   对话节点 1（CanvasNodes）、电商画布 1（带「生成」文字的胶囊形态）。
      * 少了任何一个都说明有人把入口删掉或退回了自制实现。
@@ -81,6 +81,7 @@ describe("全站发送 / 生成按钮收口", () => {
       "使用统一组件的文件清单变了 —— 有入口漏掉或退回了自制实现"
     ).toEqual([
       "components/canvas/CanvasNodes.tsx",
+      "components/canvas/FrameGenerationPromptBar.tsx",
       "components/canvas/InfiniteCanvas.tsx",
       "components/ecommerce/EcommerceWorkspace.tsx",
       "components/home/CenteredPromptPanel.tsx",
@@ -90,7 +91,7 @@ describe("全站发送 / 生成按钮收口", () => {
       (sum, file) => sum + (readFileSync(file, "utf8").match(/<SendActionButton/g)?.length ?? 0),
       0
     );
-    expect(usageCount, "统一按钮的出口数量变少了").toBeGreaterThanOrEqual(8);
+    expect(usageCount, "统一按钮的出口数量变少了").toBeGreaterThanOrEqual(9);
   });
 });
 

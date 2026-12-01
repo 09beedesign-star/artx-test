@@ -203,7 +203,7 @@ describe("框选热键卡死兜底：接线必须真的挂上", () => {
     expect(
       source,
       "ReactFlow 没有显式传 selectionKeyCode，框选热键失去唯一事实源"
-    ).toContain("selectionKeyCode={CANVAS_SELECTION_KEY}");
+    ).toContain("selectionKeyCode={isPlacementTool ? null : CANVAS_SELECTION_KEY}");
   });
 
   it("② 复位必须挂在 window 捕获阶段，且 pointerdown 这道闸不能少", () => {

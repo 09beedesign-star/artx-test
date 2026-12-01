@@ -9,7 +9,7 @@ import {
 } from "./canvas-placement";
 // ⚠️ 用相对路径，不用 @shared 别名：vitest 不解析该别名，写别名会让整个套件
 // 加载失败并显示「0 test」——不是失败，是压根没跑，极易被误判成通过。
-import { stripSourceComments } from "../../../shared/strip-source-comments";
+import { assertStripKeptSource, stripSourceComments } from "../../../shared/strip-source-comments";
 
 /**
  * 【2026-09-13】用户三条画布规则：
@@ -275,8 +275,24 @@ describe("三条规则在画布里真的被接上了（接线断言）", () => {
     expect(source).toContain(
       "let pendingFocusCenter: { x: number; y: number } | null = null"
     );
-    expect(source).toMatch(
-      /if \(pendingFocusCenter\) \{[\s\S]{0,300}?\n\s*focusGeneratedImageCenter\(pendingFocusCenter\);/
+    assertStripKeptSource(readCanvasSource(), source);
+    const startMarker = "let pendingFocusCenter: { x: number; y: number } | null = null;";
+    expect(source.split(startMarker).length - 1, "pending 中心点声明必须唯一").toBe(1);
+    const start = source.indexOf(startMarker);
+    const end = source.indexOf('if (detail.status === "failed") {', start);
+    expect(end, "pending 分支结束锚点失效").toBeGreaterThan(start);
+    const pending = source.slice(start, end);
+    expect(pending.length).toBeGreaterThan(1000);
+    expect(pending.length).toBeLessThan(9000);
+    const updaterEnd = pending.indexOf("\n        });");
+    expect(updaterEnd, "pending updater 结束锚点失效").toBeGreaterThan(1000);
+    const updater = pending.slice(0, updaterEnd);
+    expect(updater).toContain("setNodes(nds => {");
+    expect(updater).not.toContain("focusGeneratedImageCenter(");
+    expect(updater).not.toContain("rememberViewportBeforeGeneration(");
+    const afterUpdater = pending.slice(updaterEnd + "\n        });".length);
+    expect(afterUpdater).toMatch(
+      /^\s*if \(pendingFocusCenter && !detail\.frameTarget\) \{\s*rememberViewportBeforeGeneration\(generationId\);\s*focusGeneratedImageCenter\(pendingFocusCenter\);\s*\}/
     );
   });
 });

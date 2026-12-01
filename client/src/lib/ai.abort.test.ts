@@ -84,9 +84,12 @@ describe("A. 每条会轮询的出口都必须接上 signal", () => {
     // 但 AI 助手面板调的是 generateAiImages（即 generateImages），
     // 它内部**另有一次** waitForImageGenerationTask 调用。
     // 只接一条，停止照样弹错，而且零报错、无从察觉。
-    const start = aiSource.indexOf("async function generateImages");
+    const start = aiSource.indexOf("export async function generateImages");
+    const end = aiSource.indexOf("export async function startImageGenerationTask", start);
     expect(start).toBeGreaterThan(-1);
-    const body = aiSource.slice(start, start + 2200);
+    expect(end).toBeGreaterThan(start);
+    const body = aiSource.slice(start, end);
+    expect(body).not.toContain("let lastError: unknown = null;");
 
     expect(body, "generateImages 没有接收 signal").toContain(
       "signal?: AbortSignal"

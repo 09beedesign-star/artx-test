@@ -173,6 +173,24 @@ describe("版式工作台接线", () => {
     expect(TEMPLATE_CREDIT_COST).toBe(0);
   });
 
+  it("版式工作台移除纸张和设备尺寸模板，但创建画板仍保留预设", () => {
+    const tabs = between(panel, "const TABS:", "export function CanvasTemplatePanel");
+    expect(tabs).toContain("FIGMA_LAYOUT_CATEGORIES.map");
+    expect(tabs).toContain("id: LOCAL_TAB");
+    const catalog = between(panel, "const ALL_ROWS:", "const THUMB_CACHE");
+    expect(catalog).toContain("...Object.values(FIGMA_ROWS).flat()");
+    expect(catalog).toContain("...LOCAL_ROWS");
+    for (const banned of ["PAPER_TAB", "DEVICE_TAB", "PAPER_SIZE_ROWS", "DEVICE_SIZE_ROWS", "CANVAS_SIZE_TEMPLATES", "国际通用纸张", "数字终端设备"]) {
+      expect(panel, `工作台不应残留 ${banned}`).not.toContain(banned);
+    }
+    const search = between(panel, "const rows = useMemo", "const picked = useMemo");
+    expect(search).toContain("if (kw) return ALL_ROWS.filter");
+    expect(canvas).toContain('tpl.categoryId === "paper"');
+    expect(canvas).toContain('tpl.categoryId === "device"');
+    expect(canvas).toContain("国际通用纸张");
+    expect(canvas).toContain("移动终端设备");
+  });
+
   it("模板卡片只有缩略图与名称，不能插回副标题或额外信息", () => {
     const card = readCard(panel);
     const content = card.slice(card.indexOf(">", card.indexOf("style={{")) + 1, card.lastIndexOf("</button>"));

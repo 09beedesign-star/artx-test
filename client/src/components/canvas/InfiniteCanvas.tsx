@@ -24,6 +24,7 @@ import {
   MiniMap,
   addEdge,
   useNodesState,
+  useNodesInitialized,
   useEdgesState,
   type Connection,
   type Edge,
@@ -629,7 +630,9 @@ import {
   uploadModel3DFile,
   validateModel3DFile,
 } from "@/lib/model3d-client";
-import { resolveEditAspectLock } from "@shared/edit-aspect-lock";
+import { resolveEditAspectLock, toNearestSupportedRatio } from "@shared/edit-aspect-lock";
+import { normalizeFrameGenerationTarget, type FrameGenerationTarget } from "@shared/canvas-frame-generation";
+import { FrameGenerationPromptBar } from "./FrameGenerationPromptBar";
 
 /**
  * 🔒 2026-11-18：「AI 生成 3D 模型」下架，不上正式环境（本地 dev 照常可用）。
@@ -704,6 +707,7 @@ import {
   waitForImageGenerationTask,
   searchReferenceImages,
   startBackgroundImageGeneration,
+  isDefinitiveImageTaskStartError,
   startThreeDGenerationTask,
   waitForThreeDGenerationTask,
   type ImageGenerationTaskInput,
@@ -718,7 +722,7 @@ import {
   notifyAiFailure,
 } from "@/lib/ai-credit-gate";
 import { computeAiProcessingOverlayMetrics } from "@/lib/ai-processing-overlay";
-import { removeGenerationPlaceholders } from "@/lib/canvas-generation-nodes";
+import { getCanvasNodeAbsolutePosition, getFrameGenerationLayout, removeCanvasNodesWithFrameDetach, removeGenerationPlaceholders } from "@/lib/canvas-generation-nodes";
 import {
   ImageDeliverableActions,
   IMAGE_DELIVERABLE_REQUEST_EVENT,
@@ -6603,18 +6607,11 @@ function AssetInlineNote({
   const iconBtnHover = isDark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.06)";
   const accentColor = "#161616";
 
-  /**
-   * 🔒 2026-12-02：标题字体大小根据画布缩放动态调整
-   * - 基准字体大小 12px（在 zoom=1.0 时显示）
-   * - 随着缩放变小（zoom < 1），字体反向放大以保持可读性
-   * - 随着缩放变大（zoom > 1），字体也相应缩小
-   * - 公式：fontSize = baseFontSize / zoom
-   * - 限制范围：最小 10px，最大 16px，确保始终舒适可读
-   */
-  const baseTitleFontSize = 12;
-  const titleFontSize = viewport
-    ? Math.max(10, Math.min(16, baseTitleFontSize / viewport.zoom))
-    : baseTitleFontSize;
+  // 标题栏整体反向补偿缩放：字号、按钮和留白保持屏幕可读，正文仍随画布缩放。
+  const noteZoom = viewport?.zoom && Number.isFinite(viewport.zoom)
+    ? Math.max(0.01, viewport.zoom)
+    : 1;
+  const titleFontSize = 13;
 
   const removeNote = () =>
     onUpdate({ note: "", noteOpen: false, noteEditing: false });
@@ -6677,7 +6674,6 @@ function AssetInlineNote({
           borderRadius: 10,
           boxShadow: "0 10px 30px rgba(0,0,0,0.22)",
           backdropFilter: "blur(16px)",
-          overflow: "hidden",
         }}
       >
         <div
@@ -6687,6 +6683,11 @@ function AssetInlineNote({
             justifyContent: "space-between",
             padding: "6px 6px 6px 10px",
             borderBottom: `1px solid ${bubbleBorder}`,
+            width: `${noteZoom * 100}%`,
+            minWidth: 180,
+            zoom: 1 / noteZoom,
+            background: bubbleBg,
+            borderRadius: "10px 10px 0 0",
           }}
         >
           <span
@@ -11905,6 +11906,14 @@ function TextNodeComponent({
       ? intrinsicSize.height
       : (data.height as number) || 80;
   const isEditing = (data.isEditing as boolean) || false;
+  const textEditorRef = useRef<HTMLTextAreaElement>(null);
+  const textNodesInitialized = useNodesInitialized();
+  useEffect(() => {
+    if (!isEditing || !textNodesInitialized) return;
+    // ReactFlow 初次测量前节点不可见，原生 autoFocus 可能无效；布局就绪后交接焦点。
+    const frame = requestAnimationFrame(() => textEditorRef.current?.focus({ preventScroll: true }));
+    return () => cancelAnimationFrame(frame);
+  }, [isEditing, textNodesInitialized]);
   const strokeColorVal = (data.strokeColor as string) || "";
   const strokeWidthVal = (data.strokeWidth as number) || 0;
   const [isHovered, setIsHovered] = useState(false);
@@ -12016,6 +12025,7 @@ function TextNodeComponent({
     >
       {isEditing ? (
         <textarea
+          ref={textEditorRef}
           autoFocus
           value={textContent}
           onChange={handleTextChange}
@@ -12342,25 +12352,15 @@ function CanvasFrameNode({
     (e: React.MouseEvent) => {
       e.stopPropagation();
       
-      // 触发画板内点击事件，让主组件处理工具模式（文字/图形创建）
-      window.dispatchEvent(
-        new CustomEvent("canvas-frame-interior-click", {
-          detail: {
-            frameId: id,
-            clientX: e.clientX,
-            clientY: e.clientY,
-          },
-        })
-      );
-      
-      // 原有的选择逻辑保持不变
+      // 创建工具在捕获阶段消费手势；普通点击同时更新 React Flow 选择真值。
+      setNodes(nds => nds.map(node => ({ ...node, selected: node.id === id })));
       window.dispatchEvent(
         new CustomEvent("asset-click-selection", {
           detail: { selectedIds: [id] },
         })
       );
     },
-    [id]
+    [id, setNodes]
   );
   const handleCanvasFrameDoubleClick = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -12425,11 +12425,9 @@ function CanvasFrameNode({
         />
       ) : (
         <div
-          className="nodrag"
-          onMouseDown={e => e.stopPropagation()}
-          onPointerDown={e => e.stopPropagation()}
+          data-artx-frame-drag-handle
           onDoubleClick={startTitleEdit}
-          title="双击重命名画板"
+          title="拖动移动画板，双击重命名"
           style={{
             position: "absolute",
             top: -22,
@@ -12443,7 +12441,9 @@ function CanvasFrameNode({
             userSelect: "none",
             overflow: "hidden",
             textOverflow: "ellipsis",
-            cursor: "text",
+            cursor: "grab",
+            pointerEvents: "auto",
+            padding: "2px 0",
           }}
         >
           {title} · {w} × {h} px
@@ -14410,6 +14410,7 @@ type ImageGeneratorPayload = {
    */
   targetWidth?: number;
   targetHeight?: number;
+  frameTarget?: FrameGenerationTarget;
   /**
    * 同款画幅锁（模板图真实像素）。服务端按此比例只裁不放大，不改计费档位。
    * 见 client/src/lib/same-style-generation.ts resolveSameStyleAspectLock。
@@ -14445,6 +14446,7 @@ type ImageGeneratorPayload = {
 
 type ImageRegenerateRequestDetail = {
   nodeId: string;
+  placement?: { x: number; y: number };
   generationId?: string;
   generationIndex?: number;
   status: "completed" | "failed";
@@ -14468,6 +14470,7 @@ type ImageRegenerateRequestDetail = {
   /** 重新生成时必须带上原始的提示词尺寸意图，否则 4K 图重生成会退回 1536。 */
   targetWidth?: number;
   targetHeight?: number;
+  frameTarget?: FrameGenerationTarget;
   /** 同款画幅锁，重新生成时原样重放。 */
   aspectLockWidth?: number;
   aspectLockHeight?: number;
@@ -15527,6 +15530,8 @@ function getRegenerableImageNodeDetail(
         }>)
       : undefined,
     displaySize,
+    frameTarget: data.generationFrameTarget as FrameGenerationTarget | undefined,
+    placement: data.generationPlacement as { x: number; y: number } | undefined,
     sourceBackgroundSrc:
       typeof data.generationSourceBackgroundSrc === "string"
         ? data.generationSourceBackgroundSrc
@@ -15596,6 +15601,8 @@ function getImageGenerationNodeMetadata(detail: ImageGeneratorPayload) {
      */
     generationTargetWidth: detail.targetWidth,
     generationTargetHeight: detail.targetHeight,
+    generationFrameTarget: detail.frameTarget,
+    generationPlacement: detail.frameTarget ? detail.placement : undefined,
     // 同款画幅锁同样要能被「再次生成」重放（读回在 getRegenerableImageNodeDetail）。
     generationAspectLockWidth: detail.aspectLockWidth,
     generationAspectLockHeight: detail.aspectLockHeight,
@@ -29368,13 +29375,14 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 // 否则「刷新页面后自动续跑的那一张」会比前台那张小一圈。
                 targetWidth: task.targetWidth,
                 targetHeight: task.targetHeight,
+                frameTarget: task.frameTarget,
                 deliverable: task.deliverable,
               });
             }
           }
         } catch (error) {
           const message = error instanceof Error ? error.message : "";
-          if (isAiCreditBlockedMessage(message)) {
+          if (isAiCreditBlockedMessage(message) || (task.frameTarget && isDefinitiveImageTaskStartError(error))) {
             billingBlocked = true;
             dispatchImageGenerationTask(
               {
@@ -29848,6 +29856,9 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
   >(new Map());
   // ── 工具模式 ──
   const [activeToolMode, setActiveToolMode] = useState<string>("move");
+  const isPlacementTool = activeToolMode === "text" ||
+    activeToolMode === "smart-canvas" || activeToolMode.startsWith("shape-draw:");
+  const consumedPlacementClickRef = useRef<{ x: number; y: number; until: number } | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const model3dUploadInputRef = useRef<HTMLInputElement>(null);
 
@@ -31754,6 +31765,12 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         };
         return nds.map(n => {
           if (n.id === detail.id) return resizedFrame;
+          const target = n.data.generationFrameTarget as FrameGenerationTarget | undefined;
+          if (n.parentId === detail.id && target?.frameId === detail.id) {
+            const layout = getFrameGenerationLayout([resizedFrame], target, frame.position);
+            return { ...n, position: layout.position, style: { ...n.style, ...layout.style },
+              data: { ...n.data, imgW: layout.size.w, imgH: layout.size.h } };
+          }
           return n;
         });
       });
@@ -32610,9 +32627,18 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
 
   const handleNodesChangeWithHistory = useCallback(
     (changes: Parameters<typeof onNodesChange>[0]) => {
-      const effectiveChanges = isAssetResizingRef.current
-        ? changes.filter(change => change.type !== "dimensions")
-        : changes;
+      const removedFrameIds = new Set(
+        changes.flatMap(change => change.type === "remove" && nodesRef.current.some(
+          node => node.id === change.id && node.type === "canvasFrame"
+        ) ? [change.id] : [])
+      );
+      const effectiveChanges = changes.filter(change => {
+        if (isAssetResizingRef.current && change.type === "dimensions") return false;
+        if (change.type !== "remove") return true;
+        const node = nodesRef.current.find(item => item.id === change.id);
+        // React Flow 自动级联删除的未选中子节点，应保留并原位脱离。
+        return !node?.parentId || !removedFrameIds.has(node.parentId) || node.selected;
+      });
       if (effectiveChanges.length === 0) return;
       const isOnlyAssetSizeSync = effectiveChanges.every(
         change => change.type === "dimensions"
@@ -32630,9 +32656,15 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         );
         if (hasNonDragChange) pushHistory();
       }
+      const removedIds = effectiveChanges
+        .filter(change => change.type === "remove")
+        .map(change => change.id);
+      if (removedIds.length > 0) {
+        setNodes(nds => removeCanvasNodesWithFrameDetach(nds, removedIds));
+      }
       onNodesChange(effectiveChanges);
     },
-    [onNodesChange, pushHistory]
+    [onNodesChange, pushHistory, setNodes]
   );
 
   const handleEdgesChangeWithHistory = useCallback(
@@ -32991,7 +33023,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         );
       } else if (action === "delete") {
         pushHistory();
-        setNodes(nds => nds.filter(n => !actionIds.includes(n.id)));
+        setNodes(nds => removeCanvasNodesWithFrameDetach(nds, actionIds));
         setEdges(eds =>
           eds.filter(
             e => !actionIds.includes(e.source) && !actionIds.includes(e.target)
@@ -33694,15 +33726,17 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           generationId,
           generationStartedAt: startedAt,
           displaySize: detail.displaySize,
+          placement: detail.placement,
           titleBase: detail.titleBase,
           sourceBackgroundSrc: detail.sourceBackgroundSrc,
-          sourceImageSrc: detail.imageSrc,
+          sourceImageSrc: detail.frameTarget ? undefined : detail.imageSrc,
           editMode: detail.editMode,
           backgroundTaskInput,
           // ⚠️ 重新生成必须沿用首次的提示词尺寸意图。
           // 漏掉这两行 = 4K 图点一次「再次生成」就悄悄退回 1536，零报错。
           targetWidth: detail.targetWidth,
           targetHeight: detail.targetHeight,
+          frameTarget: detail.frameTarget,
           aspectLockWidth: detail.aspectLockWidth,
           aspectLockHeight: detail.aspectLockHeight,
         };
@@ -33808,15 +33842,16 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         generationId,
         generationStartedAt: startedAt,
         displaySize: detail.displaySize,
-        placement: desired,
+        placement: detail.frameTarget ? detail.placement : desired,
         titleBase: detail.titleBase,
         sourceBackgroundSrc: detail.sourceBackgroundSrc,
-        sourceImageSrc: detail.imageSrc,
+        sourceImageSrc: detail.frameTarget ? undefined : detail.imageSrc,
         editMode: detail.editMode,
         backgroundTaskInput,
         // 同上：再次生成沿用原始尺寸意图，否则重生成会掉档。
         targetWidth: detail.targetWidth,
         targetHeight: detail.targetHeight,
+        frameTarget: detail.frameTarget,
         aspectLockWidth: detail.aspectLockWidth,
         aspectLockHeight: detail.aspectLockHeight,
         // image2.6 交付物类型（svg / gif），undefined = 普通图片。
@@ -34093,14 +34128,20 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 basePosition,
                 [...nds, ...placedNodes].map(node => node.position)
               );
+              const frameLayout = detail.frameTarget
+                ? getFrameGenerationLayout(nds, detail.frameTarget, anchor)
+                : undefined;
               const placeholderNode = {
                 id,
                 type: "asset" as const,
                 position,
                 zIndex: topZ + index,
                 style: { width: size.w, height: size.h },
+                ...(frameLayout ? { parentId: frameLayout.parentId, extent: frameLayout.extent,
+                  position: frameLayout.position, style: frameLayout.style } : {}),
                 data: {
                   id,
+                  embeddedInFrame: frameLayout?.embeddedInFrame,
                   assetId: "default",
                   generationId,
                   /**
@@ -34126,8 +34167,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                     "生成中",
                     detail.referencesEnabled ? "参考画布" : "无参考",
                   ],
-                  imgW: size.w,
-                  imgH: size.h,
+                  imgW: frameLayout?.size.w ?? size.w,
+                  imgH: frameLayout?.size.h ?? size.h,
                   sourceBackgroundSrc: detail.sourceBackgroundSrc,
                   ...getImageGenerationNodeMetadata(detail),
                 },
@@ -34154,7 +34195,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           }
           return [...nds, ...placeholderNodes];
         });
-        if (pendingFocusCenter) {
+        if (pendingFocusCenter && !detail.frameTarget) {
           /**
            * 必须在移视角**之前**拍：生成被计费拦截时占位框会被撤掉，
            * 视角要退回这里 —— 否则用户停在刚建好又被删的那个空位上。
@@ -34213,6 +34254,9 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
          * 与服务端 AiBillingError 是同一份。
          */
         const blockedByCredits = isAiCreditBlockedMessage(detail.error);
+        if (detail.frameTarget && !blockedByCredits) {
+          toast.error("画板生成失败", { description: detail.error || AI_GENERATION_NETWORK_ERROR_MESSAGE });
+        }
         /**
          * setNodes 的 updater 必须保持纯函数（严格模式下会被调用两次），
          * 所以「要不要捎回视角」只在这里打标记，副作用放到 updater 外面执行。
@@ -34242,9 +34286,9 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 ...data,
                 isGeneratingImage: false,
                 isGenerationFailed: true,
-                processingTitle: AI_GENERATION_NETWORK_ERROR_MESSAGE,
-                processingSubtitle: "",
-                title: AI_GENERATION_NETWORK_ERROR_MESSAGE,
+                processingTitle: detail.frameTarget ? "画板生成失败" : AI_GENERATION_NETWORK_ERROR_MESSAGE,
+                processingSubtitle: detail.frameTarget ? detail.error || "" : "",
+                title: detail.frameTarget ? "画板生成失败" : AI_GENERATION_NETWORK_ERROR_MESSAGE,
                 sourceBackgroundSrc: undefined,
                 ...getImageGenerationNodeMetadata(detail),
               },
@@ -34350,9 +34394,9 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 ...data,
                 isGeneratingImage: false,
                 isGenerationFailed: true,
-                processingTitle: AI_GENERATION_NETWORK_ERROR_MESSAGE,
-                processingSubtitle: "",
-                title: AI_GENERATION_NETWORK_ERROR_MESSAGE,
+                processingTitle: detail.frameTarget ? "画板生成失败" : AI_GENERATION_NETWORK_ERROR_MESSAGE,
+                processingSubtitle: detail.frameTarget ? detail.error || "" : "",
+                title: detail.frameTarget ? "画板生成失败" : AI_GENERATION_NETWORK_ERROR_MESSAGE,
                 sourceBackgroundSrc: undefined,
                 ...getImageGenerationNodeMetadata(detail),
               },
@@ -34428,7 +34472,10 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               h: currentSize.height || size.h,
             };
             // 同上：占位框也必须按真图比例收紧，否则出图后框仍比图大一圈。
-            const fittedSize = fitGeneratedImageSizeToFrame(image, currentFrame);
+            const frameLayout = detail.frameTarget
+              ? getFrameGenerationLayout(nds, detail.frameTarget, anchor, image)
+              : undefined;
+            const fittedSize = frameLayout?.size || fitGeneratedImageSizeToFrame(image, currentFrame);
             const versionedSrc = withCanvasImageCacheKey(
               image.src,
               `${generationId}-${index}`
@@ -34454,7 +34501,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 (typeof data.generationIndex === "number"
                   ? data.generationIndex
                   : 0),
-              position: nextPosition,
+              position: frameLayout?.position || nextPosition,
+              ...(frameLayout ? { parentId: frameLayout.parentId, extent: frameLayout.extent } : {}),
               style: {
                 ...n.style,
                 width: fittedSize.w,
@@ -34462,6 +34510,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               },
               data: {
                 ...data,
+                ...(frameLayout ? { embeddedInFrame: frameLayout.embeddedInFrame } : {}),
                 localSrc: versionedSrc,
                 isGeneratingImage: false,
                 isGenerationFailed: false,
@@ -34520,14 +34569,20 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           if (index === 0) {
             completedFocusCenter = getCanvasNodeCenter(position, fittedSize);
           }
+          const frameLayout = detail.frameTarget
+            ? getFrameGenerationLayout(nds, detail.frameTarget, anchor, image)
+            : undefined;
           const generatedNode = {
             id,
             type: "asset" as const,
             position,
             zIndex: topZ + index,
             style: { width: fittedSize.w, height: fittedSize.h },
+            ...(frameLayout ? { parentId: frameLayout.parentId, extent: frameLayout.extent,
+              position: frameLayout.position, style: frameLayout.style } : {}),
             data: {
               id,
+              embeddedInFrame: frameLayout?.embeddedInFrame,
               assetId: "default",
               generationId,
               generationIndex: index,
@@ -34544,8 +34599,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 `${images.length}张`,
                 detail.referencesEnabled ? "参考画布" : "无参考",
               ],
-              imgW: fittedSize.w,
-              imgH: fittedSize.h,
+              imgW: frameLayout?.size.w ?? fittedSize.w,
+              imgH: frameLayout?.size.h ?? fittedSize.h,
               assetSource: "ai",
               assetCreatedAt: Date.now(),
               sourceBackgroundSrc: undefined,
@@ -34563,7 +34618,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         );
       });
       markImageGenerationTaskConsumed(projectId, generationId);
-      if (completedFocusCenter) {
+      if (completedFocusCenter && !detail.frameTarget) {
         focusGeneratedImageCenter(completedFocusCenter);
       }
       forgetViewportBeforeGeneration(generationId);
@@ -35125,6 +35180,50 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     [enteringGroupId, exitEnteredGroup, isScreenPointInsideGroup, renamingGroupId]
   );
 
+  const createTextAtPoint = useCallback(
+    (point: { clientX: number; clientY: number; frameId?: string }) => {
+      const flowPos = screenToFlowPosition({ x: point.clientX, y: point.clientY });
+      const frames = nodesRef.current.filter(n => n.type === "canvasFrame")
+        .sort((a, b) => (b.zIndex ?? 0) - (a.zIndex ?? 0));
+      const frame = frames.find(n => n.id === point.frameId) ?? frames.find(n => {
+        if (n.type !== "canvasFrame" || n.hidden || n.data.layerHidden) return false;
+        const bounds = getCanvasNodeBounds(n);
+        return flowPos.x >= bounds.x && flowPos.x <= bounds.right &&
+          flowPos.y >= bounds.y && flowPos.y <= bounds.bottom;
+      });
+      const frameBounds = frame ? getCanvasNodeBounds(frame) : null;
+      const id = `text-${Date.now()}`;
+      pushHistory();
+      setNodes(nds => [
+        ...nds.map(n => ({ ...n, selected: false })),
+        {
+          id,
+          type: "text",
+          position: {
+            x: flowPos.x - 160 - (frameBounds?.x ?? 0),
+            y: flowPos.y - 30 - (frameBounds?.y ?? 0),
+          },
+          parentId: frame?.id,
+          selected: true,
+          zIndex: nextCanvasTopZ(nds),
+          data: {
+            id, text: "", fontFamily: "Inter", fontSize: 16, fontWeight: 400,
+            color: isDark ? "#ffffff" : "#1a1a2e", textAlign: "left",
+            lineHeight: 1.4, letterSpacing: 0, textDecoration: "none",
+            textTransform: "none", strokeColor: "", strokeWidth: 0,
+            width: 320, height: 80, sizeCustomized: false, isEditing: true,
+            embeddedInFrame: frame?.id || null,
+          },
+        },
+      ]);
+      setSelectedNodeIds([id]);
+      window.dispatchEvent(
+        new CustomEvent("tool-mode-change", { detail: { mode: "move" } })
+      );
+    },
+    [screenToFlowPosition, getCanvasNodeBounds, pushHistory, setNodes, isDark]
+  );
+
   // ── Click blank canvas → exit group if inside one, also close smart-optimize bar ──
   const handlePaneClick = useCallback(
     (e: React.MouseEvent) => {
@@ -35163,82 +35262,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         exitEnteredGroup();
       }
       // 文字工具：点击画布创建文字节点，创建后自动切换回移动工具
-      if (activeToolMode === "text") {
-        const flowPos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
-        const id = `text-${Date.now()}`;
-        
-        // 检查新文字节点是否应该创建在画板内
-        const allFrames = nodesRef.current.filter(n => n.type === "canvasFrame");
-        let parentFrameId: string | undefined;
-        let finalPosition = { x: flowPos.x - 160, y: flowPos.y - 30 };
-        
-        if (allFrames.length > 0) {
-          // 计算新文字节点的中心点（默认尺寸 320x80）
-          const textCenterX = finalPosition.x + 160;
-          const textCenterY = finalPosition.y + 40;
-          
-          // 检查是否在某个画板内
-          for (const frame of allFrames) {
-            const fData = frame.data as Record<string, unknown>;
-            const fW = (fData.width as number) || 800;
-            const fH = (fData.height as number) || 600;
-            if (
-              textCenterX >= frame.position.x &&
-              textCenterX <= frame.position.x + fW &&
-              textCenterY >= frame.position.y &&
-              textCenterY <= frame.position.y + fH
-            ) {
-              parentFrameId = frame.id;
-              // 转换为相对坐标
-              finalPosition = {
-                x: finalPosition.x - frame.position.x,
-                y: finalPosition.y - frame.position.y,
-              };
-              break;
-            }
-          }
-        }
-        
-        const newNode = {
-          id,
-          type: "text" as const,
-          position: finalPosition,
-          parentId: parentFrameId,
-          data: {
-            id,
-            text: "",
-            fontFamily: "Inter",
-            fontSize: 16,
-            fontWeight: 400,
-            color: isDark ? "#ffffff" : "#1a1a2e",
-            textAlign: "left",
-            lineHeight: 1.4,
-            letterSpacing: 0,
-            textDecoration: "none",
-            textTransform: "none",
-            strokeColor: "",
-            strokeWidth: 0,
-            width: 320,
-            height: 80,
-            sizeCustomized: false,
-            isEditing: true,
-            embeddedInFrame: parentFrameId || null,
-          },
-        };
-        pushHistory();
-        setNodes(nds => {
-          const topZ = nextCanvasTopZ(nds);
-          return [
-            ...nds.map(n => ({ ...n, selected: false })),
-            { ...newNode, selected: true, zIndex: topZ },
-          ];
-        });
-        setSelectedNodeIds([id]);
-        // 创建完成后自动切换回移动工具
-        window.dispatchEvent(
-          new CustomEvent("tool-mode-change", { detail: { mode: "move" } })
-        );
-      }
+      // 文字放置由捕获阶段的完整手势处理，避免取消后 click 再次创建。
     },
     [
       activeToolMode,
@@ -35608,7 +35632,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
 
   // ── 创建画板：鼠标事件处理 ──
   const handleCreateCanvasMouseDown = useCallback(
-    (e: React.MouseEvent) => {
+    (e: MouseEvent) => {
       const isCanvas = activeToolMode === "smart-canvas";
       const isShape = activeToolMode.startsWith("shape-draw:");
       if (!isCanvas && !isShape) return;
@@ -35627,7 +35651,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     [activeToolMode]
   );
 
-  const handleCreateCanvasMouseMove = useCallback((e: React.MouseEvent) => {
+  const handleCreateCanvasMouseMove = useCallback((e: MouseEvent) => {
     if (!isDrawingRef.current || !drawStartRef.current) return;
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -35650,10 +35674,10 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       endX: x,
       endY: y,
     });
-  }, []);
+  }, [activeToolMode]);
 
   const handleCreateCanvasMouseUp = useCallback(
-    (e: React.MouseEvent) => {
+    (e: MouseEvent) => {
       if (!isDrawingRef.current || !drawStartRef.current) return;
       const rect = containerRef.current?.getBoundingClientRect();
       if (!rect) return;
@@ -35731,34 +35755,22 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           const topZ = nextCanvasTopZ(nds);
           
           // 检查新图形是否应该创建在画板内
-          const allFrames = nds.filter(n => n.type === "canvasFrame");
+          const hitFrameId = (e.target instanceof Element ? e.target : null)
+            ?.closest(".react-flow__node-canvasFrame")?.getAttribute("data-id");
+          const allFrames = nds.filter(n => n.type === "canvasFrame" && !n.hidden && !n.data.layerHidden)
+            .sort((a, b) => Number(b.id === hitFrameId) - Number(a.id === hitFrameId) || (b.zIndex ?? 0) - (a.zIndex ?? 0));
           let parentFrameId: string | undefined;
           let finalPosition = flowPos;
-          
-          if (allFrames.length > 0) {
-            // 计算新图形的中心点
-            const shapeCenterX = flowPos.x + fw / 2;
-            const shapeCenterY = flowPos.y + fh / 2;
-            
-            // 检查是否在某个画板内
-            for (const frame of allFrames) {
-              const fData = frame.data as Record<string, unknown>;
-              const fW = (fData.width as number) || 800;
-              const fH = (fData.height as number) || 600;
-              if (
-                shapeCenterX >= frame.position.x &&
-                shapeCenterX <= frame.position.x + fW &&
-                shapeCenterY >= frame.position.y &&
-                shapeCenterY <= frame.position.y + fH
-              ) {
-                parentFrameId = frame.id;
-                // 转换为相对坐标
-                finalPosition = {
-                  x: flowPos.x - frame.position.x,
-                  y: flowPos.y - frame.position.y,
-                };
-                break;
-              }
+
+          const shapeCenterX = flowPos.x + fw / 2;
+          const shapeCenterY = flowPos.y + fh / 2;
+          for (const frame of allFrames) {
+            const bounds = getCanvasNodeBounds(frame);
+            if (shapeCenterX >= bounds.x && shapeCenterX <= bounds.right &&
+                shapeCenterY >= bounds.y && shapeCenterY <= bounds.bottom) {
+              parentFrameId = frame.id;
+              finalPosition = { x: flowPos.x - bounds.x, y: flowPos.y - bounds.y };
+              break;
             }
           }
           
@@ -35809,8 +35821,101 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       shapeStrokeW,
       shapeCornerRadius,
       viewport.zoom,
+      getCanvasNodeBounds,
     ]
   );
+
+  // window 捕获先于 ReactFlow/d3；完整接管手势，松手在容器外也能收尾。
+  const placementGestureRef = useRef<{
+    clientX: number; clientY: number; text: boolean; frameId?: string; cancelled?: boolean;
+  } | null>(null);
+  useEffect(() => {
+    const canStart = (event: MouseEvent | PointerEvent) => {
+      if (!isPlacementTool || isCanvasLocked || event.button !== 0) return false;
+      const target = event.target instanceof Element ? event.target : null;
+      return Boolean(target && containerRef.current?.contains(target) &&
+        target.closest(".react-flow__pane, [data-canvas-group-overlay='true']") && !target.closest(
+          "button, input, textarea, select, [contenteditable='true'], [role='dialog'], [data-group-label='true'], .nodrag, .react-flow__controls, .react-flow__minimap, .react-flow__resize-control, .react-flow__handle"
+        ));
+    };
+    const stop = (event: Event) => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    const pointerDown = (event: PointerEvent) => {
+      // 不 preventDefault，保留随后用于绘制的兼容 mouse 事件。
+      if (canStart(event)) event.stopImmediatePropagation();
+    };
+    const down = (event: MouseEvent) => {
+      if (!canStart(event)) return;
+      stop(event);
+      placementGestureRef.current = {
+        clientX: event.clientX, clientY: event.clientY, text: activeToolMode === "text",
+        frameId: (event.target as Element).closest(".react-flow__node-canvasFrame")?.getAttribute("data-id") ?? undefined,
+      };
+      if (activeToolMode !== "text") handleCreateCanvasMouseDown(event);
+    };
+    const move = (event: MouseEvent) => {
+      if (!placementGestureRef.current) return;
+      stop(event);
+      if (!placementGestureRef.current.text && !placementGestureRef.current.cancelled) handleCreateCanvasMouseMove(event);
+    };
+    const up = (event: MouseEvent) => {
+      const gesture = placementGestureRef.current;
+      if (!gesture || event.button !== 0) return;
+      stop(event);
+      placementGestureRef.current = null;
+      consumedPlacementClickRef.current = {
+        x: event.clientX, y: event.clientY, until: performance.now() + 500,
+      };
+      if (gesture.cancelled) return;
+      if (gesture.text) createTextAtPoint(gesture);
+      else handleCreateCanvasMouseUp(event);
+    };
+    const click = (event: MouseEvent) => {
+      const consumed = consumedPlacementClickRef.current;
+      if (!consumed || performance.now() > consumed.until) return;
+      if (Math.abs(event.clientX - consumed.x) > 3 || Math.abs(event.clientY - consumed.y) > 3) return;
+      consumedPlacementClickRef.current = null;
+      stop(event);
+    };
+    const cancel = () => {
+      // 保留手势所有权到松手，取消后不把余下事件交回节点或空白 click。
+      if (placementGestureRef.current) placementGestureRef.current.cancelled = true;
+      isDrawingRef.current = false;
+      drawStartRef.current = null;
+      setDrawingRect(null);
+    };
+    const keyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") cancel();
+    };
+    window.addEventListener("pointerdown", pointerDown, true);
+    window.addEventListener("mousedown", down, true);
+    window.addEventListener("mousemove", move, true);
+    window.addEventListener("mouseup", up, true);
+    window.addEventListener("click", click, true);
+    window.addEventListener("blur", cancel);
+    window.addEventListener("pointercancel", cancel, true);
+    window.addEventListener("keydown", keyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", pointerDown, true);
+      window.removeEventListener("mousedown", down, true);
+      window.removeEventListener("mousemove", move, true);
+      window.removeEventListener("mouseup", up, true);
+      window.removeEventListener("click", click, true);
+      window.removeEventListener("blur", cancel);
+      window.removeEventListener("pointercancel", cancel, true);
+      window.removeEventListener("keydown", keyDown, true);
+    };
+  }, [isPlacementTool, isCanvasLocked, activeToolMode, createTextAtPoint,
+    handleCreateCanvasMouseDown, handleCreateCanvasMouseMove, handleCreateCanvasMouseUp]);
+
+  useEffect(() => {
+    placementGestureRef.current = null;
+    isDrawingRef.current = false;
+    drawStartRef.current = null;
+    setDrawingRect(null);
+  }, [activeToolMode, isCanvasLocked]);
 
   const handleCreateCanvasConfirm = useCallback(() => {
     if (!pendingRect) return;
@@ -37856,7 +37961,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         nds.map(item => {
           if (item.type !== "asset" && item.type !== "templatePiece") return item;
           const data = item.data as Record<string, unknown>;
-          if (data.embeddedInFrame !== node.id) return item;
+          if (data.embeddedInFrame !== node.id || item.parentId === node.id) return item;
           return {
             ...item,
             position: { x: item.position.x + dx, y: item.position.y + dy },
@@ -37871,7 +37976,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
   // ── 检测图片节点是否拖入画布帧，若是则嵌入 ──
   const checkAndEmbedIntoFrame = useCallback(
     (draggedNode: Node, allNodes: Node[]) => {
-      if (draggedNode.type !== "asset") return null;
+      if (draggedNode.type !== "asset" || draggedNode.parentId) return null;
       const nodePos = draggedNode.position;
       // 找到鼠标中心点所在的 canvasFrame 节点
       const nodeData = draggedNode.data as Record<string, unknown>;
@@ -38147,7 +38252,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         frameLiveDragPositionRef.current.delete(draggedNode.id);
         return;
       }
-      if (draggedNode.type !== "asset") return;
+      if (draggedNode.type !== "asset" || draggedNode.parentId) return;
       const frame = checkAndEmbedIntoFrame(draggedNode, allNodes);
       const currentFrameId = (draggedNode.data as Record<string, unknown>)
         .embeddedInFrame as string | undefined;
@@ -38332,76 +38437,6 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     return () => window.removeEventListener("asset-click-selection", handler);
   }, [clearInactiveAssetCommands]);
 
-  // 监听画板内部点击，支持在画板内创建文字和图形节点
-  useEffect(() => {
-    const handler = (e: Event) => {
-      const detail = (e as CustomEvent).detail as {
-        frameId: string;
-        clientX: number;
-        clientY: number;
-      };
-      
-      // 文字工具：在画板内点击创建文字节点
-      if (activeToolMode === "text") {
-        const flowPos = screenToFlowPosition({ x: detail.clientX, y: detail.clientY });
-        const id = `text-${Date.now()}`;
-        
-        // 获取画板信息
-        const frame = nodesRef.current.find(n => n.id === detail.frameId);
-        if (!frame) return;
-        
-        // 转换为画板相对坐标
-        const relativePos = {
-          x: flowPos.x - frame.position.x - 160,
-          y: flowPos.y - frame.position.y - 30,
-        };
-        
-        const newNode = {
-          id,
-          type: "text" as const,
-          position: relativePos,
-          parentId: detail.frameId,
-          data: {
-            id,
-            text: "",
-            fontFamily: "Inter",
-            fontSize: 16,
-            fontWeight: 400,
-            color: isDark ? "#ffffff" : "#1a1a2e",
-            textAlign: "left",
-            lineHeight: 1.4,
-            letterSpacing: 0,
-            textDecoration: "none",
-            textTransform: "none",
-            strokeColor: "",
-            strokeWidth: 0,
-            width: 320,
-            height: 80,
-            sizeCustomized: false,
-            isEditing: true,
-            embeddedInFrame: detail.frameId,
-          },
-        };
-        pushHistory();
-        setNodes(nds => {
-          const topZ = nextCanvasTopZ(nds);
-          return [
-            ...nds.map(n => ({ ...n, selected: false })),
-            { ...newNode, selected: true, zIndex: topZ },
-          ];
-        });
-        setSelectedNodeIds([id]);
-        window.dispatchEvent(
-          new CustomEvent("tool-mode-change", { detail: { mode: "move" } })
-        );
-        return;
-      }
-    };
-    
-    window.addEventListener("canvas-frame-interior-click", handler);
-    return () => window.removeEventListener("canvas-frame-interior-click", handler);
-  }, [activeToolMode, isDark, pushHistory, screenToFlowPosition, nextCanvasTopZ]);
-
   useEffect(() => {
     const handler = (event: Event) => {
       const detail = (
@@ -38490,7 +38525,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       ) {
         e.preventDefault();
         pushHistory();
-        setNodes(nds => nds.filter(n => !selectedDeletableIds.includes(n.id)));
+        setNodes(nds => removeCanvasNodesWithFrameDetach(nds, selectedDeletableIds));
         setEdges(eds =>
           eds.filter(
             e =>
@@ -39518,6 +39553,54 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
    *    出图是长耗时异步，用户点完生成必须立刻在右侧看到自己说了什么，
    *    否则会以为没点上。生成结果本身由已有的图片任务链路回写画布。
    */
+  const frameSubmissionIdsRef = useRef(new Set<string>());
+  const handleFrameComposerSubmit = useCallback(
+    (nodeId: string, payload: { prompt: string; model: string }) => {
+      if (frameSubmissionIdsRef.current.has(nodeId)) return;
+      const currentNodes = nodesRef.current;
+      const frame = currentNodes.find(node => node.id === nodeId && node.type === "canvasFrame");
+      if (!frame || !payload.prompt.trim()) return;
+      if (currentNodes.some(node => node.data?.isGeneratingImage === true &&
+        (node.data?.generationFrameTarget as FrameGenerationTarget | undefined)?.frameId === nodeId)) return;
+      try {
+        // Read live dimensions at send time; never reuse dimensions captured when the panel opened.
+        const frameTarget = normalizeFrameGenerationTarget({
+          frameId: frame.id,
+          width: frame.data.width ?? frame.style?.width,
+          height: frame.data.height ?? frame.style?.height,
+        });
+        if (!frameTarget) return;
+        const bounds = getCanvasNodeBounds(frame);
+        frameSubmissionIdsRef.current.add(nodeId);
+        dispatchImageGenerationTask({
+          projectId,
+          generationId: `frame-gen-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          generationStartedAt: Date.now(),
+          status: "pending",
+          prompt: payload.prompt.trim(),
+          model: payload.model,
+          ratio: toNearestSupportedRatio(frameTarget.width, frameTarget.height),
+          count: 1,
+          style: "画板生成",
+          titleBase: "画板生成",
+          referencesEnabled: false,
+          targetWidth: frameTarget.width,
+          targetHeight: frameTarget.height,
+          frameTarget,
+          placement: { x: bounds.x, y: bounds.y },
+          displaySize: { w: frameTarget.width, h: frameTarget.height },
+        }, projectId);
+        setSelectedNodeIds([]);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "画板尺寸无效，无法生成");
+      } finally {
+        // The generation node is the persistent busy source; this ref only guards same-tick clicks.
+        queueMicrotask(() => frameSubmissionIdsRef.current.delete(nodeId));
+      }
+    },
+    [getCanvasNodeBounds, nodesRef, projectId]
+  );
+
   const handleNodeComposerSubmit = useCallback(
     async (
       nodeId: string,
@@ -41035,7 +41118,10 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     ? getLatestAssetImageSource(assetMorePanel.nodeId)
     : "";
   const selectedImageBounds = selectedImageNode
-    ? getCanvasNodeBounds(selectedImageNode)
+    ? getCanvasNodeBounds({
+        ...selectedImageNode,
+        position: getCanvasNodeAbsolutePosition(selectedImageNode, nodes),
+      })
     : getCanvasNodesBounds(nodes, selectedVisualNodeIds);
   const selectedImageData = selectedImageNode?.data as
     | Record<string, unknown>
@@ -41187,8 +41273,10 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       : null;
     const frameClipInsets = embeddedFrame
       ? (() => {
-          const assetBounds = getCanvasNodeBounds(n);
           const frameBounds = getCanvasNodeBounds(embeddedFrame);
+          const assetBounds = getCanvasNodeBounds(n.parentId === embeddedFrame.id
+            ? { ...n, position: { x: n.position.x + frameBounds.x, y: n.position.y + frameBounds.y } }
+            : n);
           const left = Math.max(0, Math.round(frameBounds.x - assetBounds.x));
           const top = Math.max(0, Math.round(frameBounds.y - assetBounds.y));
           const right = Math.max(
@@ -41253,6 +41341,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       ...(isLayerLocked
         ? { draggable: false, selectable: false, connectable: false }
         : {}),
+      ...(isPlacementTool ? { draggable: false } : {}),
     };
   });
   // 开着浮层面板（便签 / 文字提取 / 提示词反推）的节点整体提到顶层。
@@ -41307,17 +41396,14 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       onMouseDown={e => {
         handleFreehandMouseDown(e);
         handlePenMouseDown(e);
-        handleCreateCanvasMouseDown(e);
       }}
       onMouseMove={e => {
         handleFreehandMouseMove(e);
         handlePenMouseMove(e);
-        handleCreateCanvasMouseMove(e);
       }}
       onMouseUp={e => {
         handleFreehandMouseUp();
         handlePenMouseUp();
-        handleCreateCanvasMouseUp(e);
       }}
       onClickCapture={handleCanvasClickCapture}
     >
@@ -41506,7 +41592,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
            */
         }}
         proOptions={{ hideAttribution: true }}
-        selectionOnDrag
+        selectionOnDrag={!isPlacementTool}
         selectionMode={SelectionMode.Partial}
         /*
           ⚠️ 显式传，不吃 xyflow 的隐式默认值。
@@ -41514,11 +41600,11 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
              （见 selection-key-guard.ts 的根因分析），必须有名字、有出处，
              兜底复位才能确知自己在复位哪个键。
         */
-        selectionKeyCode={CANVAS_SELECTION_KEY}
+        selectionKeyCode={isPlacementTool ? null : CANVAS_SELECTION_KEY}
         multiSelectionKeyCode={["Control", "Meta"]}
         selectNodesOnDrag={false}
         panOnDrag={isCanvasLocked ? false : [1]}
-        nodesDraggable={!isCanvasLocked}
+        nodesDraggable={!isCanvasLocked && !isPlacementTool}
         nodesConnectable={ENABLE_NODE_CONNECTIONS}
         edgesFocusable={ENABLE_NODE_CONNECTIONS}
         edgesReconnectable={ENABLE_NODE_CONNECTIONS}
@@ -41559,12 +41645,13 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           if (allFrames.length > 0) {
             setNodes(nds =>
               nds.map(n => {
-                if (!draggedIds.has(n.id)) return n;
+                if (!draggedIds.has(n.id) || (n.parentId && n.extent === "parent")) return n;
                 // 扩展到支持 shape 节点
                 if (n.type !== "asset" && n.type !== "text" && n.type !== "shape") return n;
                 const nSize = getCanvasNodeSize(n);
-                const nCx = n.position.x + nSize.width / 2;
-                const nCy = n.position.y + nSize.height / 2;
+                const absolutePosition = getCanvasNodeAbsolutePosition(n, nds);
+                const nCx = absolutePosition.x + nSize.width / 2;
+                const nCy = absolutePosition.y + nSize.height / 2;
                 // 以节点中心点判定是否在画板框内
                 let matchedFrame: Node | undefined;
                 for (const frame of allFrames) {
@@ -41633,13 +41720,13 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                     return {
                       ...n,
                       parentId: undefined,
-                      position: {
-                        x: n.position.x + oldFrame.position.x,
-                        y: n.position.y + oldFrame.position.y,
-                      },
+                      extent: undefined,
+                      position: absolutePosition,
                       data: {
                         ...(n.data as Record<string, unknown>),
-                        embeddedInFrame: null,
+                        embeddedInFrame: undefined,
+                        frameClipInsets: undefined,
+                        frameClipActive: undefined,
                       },
                     };
                   }
@@ -41854,6 +41941,23 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             }
             onAction={handleSingleImageToolbarAction}
             onContextMenu={handleSelectedVisualToolbarContextMenu}
+          />
+        )}
+
+      {selectedVisualNodeIds.length === 1 &&
+        !multiVisualSelectionActive &&
+        selectedImageNode?.type === "canvasFrame" &&
+        attachedNodeComposerAnchor && !editAsset && (
+          <FrameGenerationPromptBar
+            key={`frame-composer-${selectedImageNode.id}`}
+            isDark={isDark}
+            anchor={attachedNodeComposerAnchor}
+            width={Number(selectedImageNode.data.width ?? selectedImageNode.style?.width)}
+            height={Number(selectedImageNode.data.height ?? selectedImageNode.style?.height)}
+            busy={nodes.some(node => node.data?.isGeneratingImage === true &&
+              (node.data?.generationFrameTarget as FrameGenerationTarget | undefined)?.frameId === selectedImageNode.id)}
+            onSubmit={payload => handleFrameComposerSubmit(selectedImageNode.id, payload)}
+            onClose={() => setSelectedNodeIds([])}
           />
         )}
 

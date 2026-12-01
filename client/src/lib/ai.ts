@@ -1,5 +1,6 @@
 import { ART_X_TEST_API_BASE_URL, normalizeApiBaseUrl } from "./api-base-url";
 import { DEFAULT_IMAGE_MODEL_ID } from "../../../shared/image-models";
+import { normalizeFrameGenerationTarget, resolveFrameGenerationRatio, type FrameGenerationTarget } from "../../../shared/canvas-frame-generation";
 import {
   DEFAULT_IMAGE_EXPANSION_PROMPT,
   VOD_EXPANSION_PROMPT_MAX_LENGTH,
@@ -68,6 +69,7 @@ export type BackgroundImageTask = {
 
 export type ImageGenerationTaskInput = Record<string, unknown> & {
   taskId: string;
+  frameTarget?: FrameGenerationTarget;
   capability?: string;
   intent?: string;
   operation?: string;
@@ -331,7 +333,14 @@ function isTransientBackgroundTaskPollingError(error: unknown) {
   return /429|Too Many Requests|AI 后端地址未正确连接|网页内容|non-JSON response|Failed to fetch|NetworkError|后台图像生成查询失败/i.test(message);
 }
 
+export function isDefinitiveImageTaskStartError(error: unknown) {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" && status >= 400 && status < 500 &&
+    status !== 408 && status !== 429;
+}
+
 function isTransientBackgroundTaskStartError(error: unknown) {
+  if (isDefinitiveImageTaskStartError(error)) return false;
   const message = error instanceof Error ? error.message : String(error || "");
   return /429|Too Many Requests|AI 后端地址未正确连接|网页内容|non-JSON response|Failed to fetch|NetworkError|后台图像生成启动失败/i.test(message);
 }
@@ -455,7 +464,10 @@ async function fetchAiJson<T extends ApiErrorResponse>(
        * 而且 AbortError 分支会把错误重写成超时，事件就彻底丢了。
        */
       emitInsufficientCredits(result);
-      throw new Error(normalizeAiErrorMessage(result.error || result.message || fallbackError, fallbackError));
+      throw Object.assign(
+        new Error(normalizeAiErrorMessage(result.error || result.message || fallbackError, fallbackError)),
+        { status: response.status },
+      );
     }
     return result;
   } catch (error) {
@@ -645,6 +657,7 @@ export async function generateImages({
   targetHeight,
   aspectLockWidth,
   aspectLockHeight,
+  frameTarget,
   deliverable,
   signal,
 }: {
@@ -669,6 +682,7 @@ export async function generateImages({
   /** 同款画幅锁，两条出口都带 */
   aspectLockWidth?: number;
   aspectLockHeight?: number;
+  frameTarget?: FrameGenerationTarget;
   /**
    * image2.6 交付物类型。两条出口都要带（同 targetWidth 教训）。
    */
@@ -687,7 +701,11 @@ export async function generateImages({
   requireAiAuth();
   // ⚠️ 默认参数只在调用方「完全不传」时生效。调用方显式传 "auto" 时默认参数兜不住，
   // auto 会一路透传到后端被静默当成 1:1 方图。所以必须在函数体里再收口一次。
+  frameTarget = normalizeFrameGenerationTarget(frameTarget);
+  if (frameTarget) ratio = resolveFrameGenerationRatio(frameTarget);
   const resolvedRatio = resolveImageRatio(ratio);
+  targetWidth = frameTarget?.width ?? targetWidth;
+  targetHeight = frameTarget?.height ?? targetHeight;
   const promptWithContext = [
     style ? `风格：${style}` : "",
     referencesEnabled ? "参考当前画布和已引用素材进行生成。" : "",
@@ -710,6 +728,7 @@ export async function generateImages({
         targetHeight,
         aspectLockWidth,
         aspectLockHeight,
+        frameTarget,
         deliverable,
       });
       return await waitForImageGenerationTask(generationId, signal);
@@ -736,6 +755,7 @@ export async function generateImages({
     targetHeight,
     aspectLockWidth,
     aspectLockHeight,
+    frameTarget,
     deliverable,
   }, "图像生成失败");
 
@@ -746,6 +766,16 @@ export async function startImageGenerationTask(
   input: ImageGenerationTaskInput,
 ) {
   requireAiAuth();
+  const frameTarget = normalizeFrameGenerationTarget(input.frameTarget);
+  if (frameTarget) {
+    input = {
+      ...input,
+      frameTarget,
+      ratio: resolveFrameGenerationRatio(frameTarget),
+      targetWidth: frameTarget.width,
+      targetHeight: frameTarget.height,
+    };
+  }
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
@@ -848,6 +878,7 @@ export async function startBackgroundImageGeneration({
   targetHeight,
   aspectLockWidth,
   aspectLockHeight,
+  frameTarget,
   deliverable,
 }: {
   taskId: string;
@@ -865,10 +896,14 @@ export async function startBackgroundImageGeneration({
   /** 同款画幅锁（模板图真实像素）。 */
   aspectLockWidth?: number;
   aspectLockHeight?: number;
+  frameTarget?: FrameGenerationTarget;
   /** image2.6 交付物类型（svg / gif）。 */
   deliverable?: "svg" | "gif";
 }) {
   requireAiAuth();
+  frameTarget = normalizeFrameGenerationTarget(frameTarget);
+  targetWidth = frameTarget?.width ?? targetWidth;
+  targetHeight = frameTarget?.height ?? targetHeight;
   const promptWithContext = [
     style ? `风格：${style}` : "",
     referencesEnabled ? "参考当前画布和已引用素材进行生成。" : "",
@@ -881,7 +916,7 @@ export async function startBackgroundImageGeneration({
     operation: "generate",
     prompt: promptWithContext,
     model,
-    ratio: resolveImageRatio(ratio),
+    ratio: frameTarget ? resolveFrameGenerationRatio(frameTarget) : resolveImageRatio(ratio),
     count,
     style,
     images: referencedAssets,
@@ -890,6 +925,7 @@ export async function startBackgroundImageGeneration({
     targetHeight,
     aspectLockWidth,
     aspectLockHeight,
+    frameTarget,
     deliverable,
   });
 }

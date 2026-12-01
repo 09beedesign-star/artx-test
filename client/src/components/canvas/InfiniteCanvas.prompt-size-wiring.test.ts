@@ -255,10 +255,12 @@ describe("prompt size intent wiring", () => {
       /const result = await generateImages\(\{[\s\S]*?\}\);/
     )?.[0];
     expect(generateCall).toBeTruthy();
-    // 图片编辑分支一直在传这两个字段，唯独文生图这条曾经没接 ——
-    // 于是「提示词写 4K」在编辑时生效、在生成时静默失效。
-    expect(generateCall).toContain("targetWidth: input.targetWidth");
-    expect(generateCall).toContain("targetHeight: input.targetHeight");
+    expect(source.match(/const result = await generateImages\(\{/g)).toHaveLength(1);
+    expect(generateCall!.length).toBeGreaterThan(300);
+    expect(generateCall!.length).toBeLessThan(1800);
+    // 画板尺寸优先；普通生图仍必须消费提示词裁决的像素，不能只保留画板出口。
+    expect(generateCall).toContain("targetWidth: frameTarget?.width ?? input.targetWidth,");
+    expect(generateCall).toContain("targetHeight: frameTarget?.height ?? input.targetHeight,");
   });
 
   /**

@@ -1,6 +1,7 @@
 import { brandKitToPrompt, getBrandKit } from "./brand-kit";
 import { editImageWithPrompt, eraseImageObjects, expandImageWithVodKling, generateImages, removeImageBackground } from "./image-generation";
 import { DEFAULT_IMAGE_EXPANSION_PROMPT } from "../shared/image-expansion";
+import { normalizeFrameGenerationTarget, resolveFrameGenerationRatio, type FrameGenerationTarget } from "../shared/canvas-frame-generation";
 import { isSelectableTextModelId } from "../shared/text-models";
 import { generateText } from "./text-generation";
 import { getSkill, matchSkill } from "./skill-registry";
@@ -15,6 +16,8 @@ export type OrchestrateRequest = {
   /** 仅本次请求显式选择合法当前文本型号时启用优先执行。 */
   modelSelection?: "manual";
   ratio?: string;
+  frameTarget?: FrameGenerationTarget;
+  deliverable?: "svg" | "gif";
   count?: number;
   style?: string;
   imageSrc?: string;
@@ -170,6 +173,10 @@ export const __testResolveImageEditReferences = resolveImageEditReferences;
 export class AIOrchestrator {
   async run(input: OrchestrateRequest): Promise<OrchestrateResponse> {
     const capability = inferAiCapability(input);
+    const frameTarget = normalizeFrameGenerationTarget(input.frameTarget);
+    if (frameTarget && capability !== "text_to_image") {
+      throw new Error("frameTarget 仅支持普通生图任务");
+    }
     const route = resolveModelRoute(capability, input.model);
     const imageSrc = input.imageSrc || input.image_url || asDataUrl(input.image_base64);
     const images = input.images?.length ? input.images : imageSrc ? [{ src: imageSrc }] : undefined;
@@ -306,15 +313,17 @@ export class AIOrchestrator {
     const result = await generateImages({
       prompt: prompt || "Generate an image.",
       model: route.model,
-      ratio: input.ratio,
+      ratio: frameTarget ? resolveFrameGenerationRatio(frameTarget) : input.ratio,
+      frameTarget,
+      deliverable: frameTarget ? input.deliverable : undefined,
       count: input.count,
       style: input.style,
       images,
       // ⚠️ 提示词尺寸意图（2k/4k/A4/16:9…）解析出的像素。
       // 图片编辑分支（上面 :231）早就在传这两个字段，唯独文生图这条没接 ——
       // 于是「提示词写 4K」在编辑时生效、在生成时静默失效。
-      targetWidth: input.targetWidth,
-      targetHeight: input.targetHeight,
+      targetWidth: frameTarget?.width ?? input.targetWidth,
+      targetHeight: frameTarget?.height ?? input.targetHeight,
       // 同款画幅锁（只裁不放大）。⚠️ 透传 ≠ 被消费：generateImages 两条分支都消费它。
       aspectLockWidth: input.aspectLockWidth,
       aspectLockHeight: input.aspectLockHeight,

@@ -8,6 +8,89 @@
  * 才能用行为测试守住。
  */
 
+import type { FrameGenerationTarget } from "../../../shared/canvas-frame-generation";
+
+type FrameLayoutNode = {
+  id: string;
+  type?: string;
+  parentId?: string;
+  position: { x: number; y: number };
+  style?: { width?: unknown; height?: unknown };
+  data: Record<string, unknown>;
+};
+
+export function getCanvasNodeAbsolutePosition(
+  node: FrameLayoutNode,
+  nodes: FrameLayoutNode[]
+): { x: number; y: number } {
+  const position = { ...node.position };
+  const visited = new Set([node.id]);
+  let parentId = node.parentId;
+  while (parentId && !visited.has(parentId)) {
+    visited.add(parentId);
+    const parent = nodes.find(candidate => candidate.id === parentId);
+    if (!parent) break;
+    position.x += parent.position.x;
+    position.y += parent.position.y;
+    parentId = parent.parentId;
+  }
+  return position;
+}
+
+/** 删除画板只移除明确指定的节点，留下的真实子节点原位脱离。 */
+export function removeCanvasNodesWithFrameDetach<T extends FrameLayoutNode>(
+  nodes: T[],
+  removedIds: string[]
+): T[] {
+  const removed = new Set(removedIds);
+  const removedFrames = new Set(
+    nodes.filter(node => node.type === "canvasFrame" && removed.has(node.id)).map(node => node.id)
+  );
+  return nodes.filter(node => !removed.has(node.id)).map(node => {
+    const detachParent = !!node.parentId && removedFrames.has(node.parentId);
+    if (!detachParent && !removedFrames.has(node.data.embeddedInFrame as string)) return node;
+    return {
+      ...node,
+      ...(detachParent ? {
+        position: getCanvasNodeAbsolutePosition(node, nodes),
+        parentId: undefined,
+        extent: undefined,
+      } : {}),
+      data: {
+        ...node.data,
+        embeddedInFrame: undefined,
+        frameClipInsets: undefined,
+        frameClipActive: undefined,
+      },
+    };
+  });
+}
+
+/** Both placeholders and completed/restored results use the same non-cropping placement. */
+export function getFrameGenerationLayout(
+  nodes: FrameLayoutNode[],
+  target: FrameGenerationTarget,
+  fallback: { x: number; y: number },
+  image = { width: target.width, height: target.height }
+) {
+  const frame = nodes.find(node => node.id === target.frameId && node.type === "canvasFrame");
+  const width = frame ? Number(frame.data.width || frame.style?.width) || target.width : target.width;
+  const height = frame ? Number(frame.data.height || frame.style?.height) || target.height : target.height;
+  const scale = Math.min(width / image.width, height / image.height);
+  const size = { w: image.width * scale, h: image.height * scale };
+  return {
+    parentId: frame?.id,
+    extent: frame ? "parent" as const : undefined,
+    position: {
+      x: (frame ? 0 : fallback.x) + (width - size.w) / 2,
+      y: (frame ? 0 : fallback.y) + (height - size.h) / 2,
+    },
+    style: { width: size.w, height: size.h },
+    size,
+    embeddedInFrame: frame?.id,
+  };
+}
+
 export type CanvasGenerationNodeLike = {
   id: string;
   data?: unknown;

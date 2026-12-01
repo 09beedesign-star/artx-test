@@ -12,7 +12,8 @@ import {
 } from "../shared/image-models";
 import { isKnownTextModelId } from "../shared/text-models";
 import { resolveImageResolutionTier } from "../shared/ai-credit-policy";
-import { resolveImageDeliverable } from "../shared/image-deliverable";
+import { coerceImageDeliverable, detectImageDeliverableFromPrompt, resolveImageDeliverable } from "../shared/image-deliverable";
+import { buildFrameGenerationPrompt, normalizeFrameGenerationTarget, resolveFrameGenerationRatio, type FrameGenerationTarget } from "../shared/canvas-frame-generation";
 import { DEFAULT_AUTO_RATIO, resolveImageRatio } from "../shared/image-ratios";
 import { clampImageExpansionPrompt, VOD_EXPANSION_PROMPT_MAX_LENGTH } from "../shared/image-expansion";
 import { buildTextEditGlobalPrompt, buildTextEditLanguageHint } from "../shared/text-edit-global-prompt";
@@ -81,6 +82,7 @@ async function writeTextEditDebugArtifacts(
 
 type ImageGenerateInput = {
   prompt: string;
+  frameTarget?: FrameGenerationTarget;
   model?: string;
   ratio?: string;
   count?: number;
@@ -4060,6 +4062,35 @@ export async function __testCropGeneratedImagesToAspectLock(
   }));
 }
 
+/** frame 专用出口：以真实图像像素为准等比缩放，透明补边，不裁切、不拉伸。 */
+async function containGeneratedImagesInFrame(
+  images: GeneratedImage[],
+  target: FrameGenerationTarget,
+): Promise<GeneratedImage[]> {
+  const sharp = (await import("sharp")).default;
+  return Promise.all(images.map(async (image) => {
+    const { buffer } = await imageSrcToBuffer(image.src);
+    const source = sharp(buffer);
+    const metadata = await source.metadata();
+    if (metadata.format === "svg" || metadata.format === "gif") {
+      throw new Error("frame 生图暂不支持 SVG/GIF，请选择普通图片生成");
+    }
+    const png = await source.rotate()
+      .resize(target.width, target.height, {
+        fit: "contain",
+        position: "centre",
+        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      })
+      .png()
+      .toBuffer();
+    return {
+      src: `data:image/png;base64,${png.toString("base64")}`,
+      width: target.width,
+      height: target.height,
+    };
+  }));
+}
+
 function pixelDistance(data: Buffer, index: number, color: [number, number, number]) {
   const dr = data[index] - color[0];
   const dg = data[index + 1] - color[1];
@@ -5103,6 +5134,19 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
  * 类型上也被抹掉 —— 调用方读不到，后台追踪里的上游任务号恒为占位符。
  */
 export async function generateImages(input: ImageGenerateInput): Promise<GeneratedImageResult> {
+  const frameTarget = normalizeFrameGenerationTarget(input.frameTarget);
+  if (frameTarget) {
+    if (coerceImageDeliverable(input.deliverable) || detectImageDeliverableFromPrompt(input.prompt)) {
+      throw new Error("frame 生图暂不支持 SVG/GIF，请选择普通图片生成");
+    }
+    input = {
+      ...input,
+      frameTarget,
+      ratio: resolveFrameGenerationRatio(frameTarget),
+      targetWidth: frameTarget.width,
+      targetHeight: frameTarget.height,
+    };
+  }
   if (!input.prompt?.trim()) {
     throw new Error("Missing prompt");
   }
@@ -5132,12 +5176,15 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
   const aspectLock = !hasPromptSizeTarget && aspectLockWidth !== undefined && aspectLockHeight !== undefined
     ? { width: aspectLockWidth, height: aspectLockHeight }
     : null;
-  const targetSize = __testResolveHighDefinitionTargetSize(
+  const targetSize = frameTarget ?? __testResolveHighDefinitionTargetSize(
     promptTargetWidth ?? ratio.width,
     promptTargetHeight ?? ratio.height,
     ratio.width,
     ratio.height,
   );
+  const generationPrompt = frameTarget
+    ? buildFrameGenerationPrompt(buildPrompt(input), frameTarget)
+    : buildPrompt(input);
   /**
    * 必须**归一化后**再参与路由与下发。
    *
@@ -5174,7 +5221,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
     const deliverable = resolveImageDeliverable({ model: vodModelId, deliverable: input.deliverable, prompt: input.prompt });
     console.log("[generate] VOD branch entered, model:", vodModelId, "| maskPresent:", !!maskImage, "| refImages:", nonMaskImages.length);
     const vodInput: VodImageGenerationInput = {
-      prompt: buildPrompt(input),
+      prompt: generationPrompt,
       model: vodModelId,
       aspectRatio: resolveImageRatio(input.ratio),
       /**
@@ -5195,7 +5242,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
       maskDataUrl: isVodMaskEditModel(vodModelId) ? maskImage?.src : undefined,
       // 参考图编辑等对指令精确性要求高的场景（如智能注释），VOD 服务端 prompt 增强会改写用户请求，
       // 导致「加帽子」等具体指令被稀释；由调用方通过 enhancePrompt=false 显式关闭。
-      enhancePrompt: input.enhancePrompt ?? true,
+      enhancePrompt: frameTarget ? false : input.enhancePrompt ?? true,
       negativePrompt: input.negativePrompt,
       // image2.6 专属：svg / gif。非 og26 模型恒为 undefined（auto 链里的其他模型照常出 png）。
       deliverable,
@@ -5225,7 +5272,9 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
      * 不引入任何多余的 sharp 重编码。
      */
     // ⚠️ svg / gif 绝不能进 sharp 归一化：sharp 会把 svg 栅格化、把 gif 压成单帧 png。
-    const images = !deliverable && hasPromptSizeTarget && rawVodImages.length > 0
+    const images = frameTarget
+      ? await containGeneratedImagesInFrame(rawVodImages, frameTarget)
+      : !deliverable && hasPromptSizeTarget && rawVodImages.length > 0
       ? await __testNormalizeGeneratedImagesToTargetAspect(
           rawVodImages,
           targetSize.width,
@@ -5323,7 +5372,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
     );
     const requestBody = {
       model: providerModel,
-      prompt: buildPrompt(input),
+      prompt: generationPrompt,
       n: count,
       size: ratio.size,
       response_format: "b64_json",
@@ -5378,7 +5427,9 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
       }
 
       const images = extractGeneratedImages(providerData, baseUrl, targetSize.width, targetSize.height).slice(0, count);
-      const normalizedImages = aspectLock
+      const normalizedImages = frameTarget
+        ? await containGeneratedImagesInFrame(images, frameTarget)
+        : aspectLock
         ? await __testCropGeneratedImagesToAspectLock(images, aspectLock.width, aspectLock.height)
         : await __testNormalizeGeneratedImagesToTargetAspect(images, targetSize.width, targetSize.height);
       if (normalizedImages.length > 0) {
