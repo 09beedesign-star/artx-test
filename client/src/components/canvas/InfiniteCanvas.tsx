@@ -35132,10 +35132,44 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       if (activeToolMode === "text") {
         const flowPos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
         const id = `text-${Date.now()}`;
+        
+        // 检查新文字节点是否应该创建在画板内
+        const allFrames = nodesRef.current.filter(n => n.type === "canvasFrame");
+        let parentFrameId: string | undefined;
+        let finalPosition = { x: flowPos.x - 160, y: flowPos.y - 30 };
+        
+        if (allFrames.length > 0) {
+          // 计算新文字节点的中心点（默认尺寸 320x80）
+          const textCenterX = finalPosition.x + 160;
+          const textCenterY = finalPosition.y + 40;
+          
+          // 检查是否在某个画板内
+          for (const frame of allFrames) {
+            const fData = frame.data as Record<string, unknown>;
+            const fW = (fData.width as number) || 800;
+            const fH = (fData.height as number) || 600;
+            if (
+              textCenterX >= frame.position.x &&
+              textCenterX <= frame.position.x + fW &&
+              textCenterY >= frame.position.y &&
+              textCenterY <= frame.position.y + fH
+            ) {
+              parentFrameId = frame.id;
+              // 转换为相对坐标
+              finalPosition = {
+                x: finalPosition.x - frame.position.x,
+                y: finalPosition.y - frame.position.y,
+              };
+              break;
+            }
+          }
+        }
+        
         const newNode = {
           id,
           type: "text" as const,
-          position: { x: flowPos.x - 160, y: flowPos.y - 30 },
+          position: finalPosition,
+          parentId: parentFrameId,
           data: {
             id,
             text: "",
@@ -35154,6 +35188,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             height: 80,
             sizeCustomized: false,
             isEditing: true,
+            embeddedInFrame: parentFrameId || null,
           },
         };
         pushHistory();
@@ -35815,12 +35850,46 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     setNodes(nds => {
       pushHistory(nds, edgesRef.current);
       const topZ = nextCanvasTopZ(nds);
+      
+      // 检查新图形是否应该创建在画板内
+      const allFrames = nds.filter(n => n.type === "canvasFrame");
+      let parentFrameId: string | undefined;
+      let finalPosition = flowPos;
+      
+      if (allFrames.length > 0) {
+        // 计算新图形的中心点
+        const shapeCenterX = flowPos.x + w / 2;
+        const shapeCenterY = flowPos.y + h / 2;
+        
+        // 检查是否在某个画板内
+        for (const frame of allFrames) {
+          const fData = frame.data as Record<string, unknown>;
+          const fW = (fData.width as number) || 800;
+          const fH = (fData.height as number) || 600;
+          if (
+            shapeCenterX >= frame.position.x &&
+            shapeCenterX <= frame.position.x + fW &&
+            shapeCenterY >= frame.position.y &&
+            shapeCenterY <= frame.position.y + fH
+          ) {
+            parentFrameId = frame.id;
+            // 转换为相对坐标
+            finalPosition = {
+              x: flowPos.x - frame.position.x,
+              y: flowPos.y - frame.position.y,
+            };
+            break;
+          }
+        }
+      }
+      
       return [
         ...nds.map(n => ({ ...n, selected: false })),
         {
           id,
           type: "shape",
-          position: flowPos,
+          position: finalPosition,
+          parentId: parentFrameId,
           style: { width: w, height: h },
           selected: true,
           zIndex: topZ,
@@ -35834,6 +35903,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             strokeWidth,
             opacity,
             cornerRadius,
+            embeddedInFrame: parentFrameId || null,
           },
         },
       ];
