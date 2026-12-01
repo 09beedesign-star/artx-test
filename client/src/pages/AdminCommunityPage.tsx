@@ -2,11 +2,12 @@
  * AdminCommunityPage — 创意社区管理后台
  * 超级管理员功能: 艺术家授权邀请（异步三方确认）、下架作品、冻结账号、应急开关
  */
-import { useState, useEffect } from "react";
+import { useState, useEffect, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
 import { communityAuthHeaders as authHeaders } from "@/lib/community-client";
 import { useTheme } from "@/contexts/ThemeContext";
 import { useAuth } from "@/contexts/AuthContext";
-import { Shield, Users, AlertCircle, CheckCircle2, Ban, Trash2, Power, Bell } from "lucide-react";
+import { Shield, AlertCircle, CheckCircle2, Power, Bell, Star, Flame, EyeOff } from "lucide-react";
 import { BG_GLOW } from "@/lib/workspace-data";
 
 interface Post {
@@ -20,6 +21,26 @@ interface Post {
   removedAt?: string;
   removedBy?: string;
   removedReason?: string;
+  siteRecommended?: boolean;
+  hot?: boolean;
+}
+
+/** 一行最多 5 个作品卡片：断点逐级放大，xl 封顶 5 列。 */
+const POST_GRID_CLASS = "grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5";
+
+const cardButtonBase: CSSProperties = {
+  padding: "6px 8px", fontSize: 11, borderRadius: "var(--radius-sm)",
+  display: "flex", alignItems: "center", justifyContent: "center", gap: 4,
+  width: "100%", whiteSpace: "nowrap", cursor: "pointer",
+};
+
+/** 卡片上的状态描述：下架原因与运营标记都要能被管理员一眼看到。 */
+function describePost(post: Post): string {
+  if (post.status === "removed") {
+    return `已下架 · 原因：${post.removedReason || "违反社区公约"}`;
+  }
+  const marks = [post.siteRecommended && "站点推荐", post.hot && "热门"].filter(Boolean) as string[];
+  return marks.length ? `展示中 · ${marks.join(" · ")}` : "展示中 · 未推荐";
 }
 
 type InvitationStatus = "pending" | "accepted" | "granted" | "declined" | "revoked";
@@ -68,10 +89,11 @@ export default function AdminCommunityPage() {
   const [grantLoading, setGrantLoading] = useState(false);
   const [busyInvitationId, setBusyInvitationId] = useState("");
 
-  // Remove Post Form
-  const [removePostId, setRemovePostId] = useState("");
+  // 下架原因通知弹窗：由卡片「一键下架」触发，不再手填作品 ID。
+  const [removeDialogPost, setRemoveDialogPost] = useState<Post | null>(null);
   const [removeReason, setRemoveReason] = useState("");
   const [removeLoading, setRemoveLoading] = useState(false);
+  const [flagBusyId, setFlagBusyId] = useState("");
 
   // Freeze Account Form
   const [freezeUserId, setFreezeUserId] = useState("");
@@ -204,25 +226,29 @@ export default function AdminCommunityPage() {
     }
   }
 
+  /** 卡片「一键下架」只负责打开原因通知弹窗，真正下架在用户确认原因后发生。 */
+  function openRemoveDialog(post: Post) {
+    setRemoveReason("");
+    setRemoveDialogPost(post);
+  }
+
   async function handleRemovePost() {
-    if (!removePostId.trim()) {
-      showMessage("error", "请输入作品ID");
-      return;
-    }
+    const post = removeDialogPost;
+    if (!post) return;
 
     setRemoveLoading(true);
     try {
       const response = await fetch("/api/community/admin/remove-post", {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ postId: removePostId, reason: removeReason }),
+        body: JSON.stringify({ postId: post.id, reason: removeReason.trim() || "违反社区公约" }),
       });
 
       if (response.ok) {
-        showMessage("success", "作品已下架");
-        setRemovePostId("");
+        showMessage("success", "作品已下架，艺术家端将收到下架原因通知");
+        setRemoveDialogPost(null);
         setRemoveReason("");
-        loadData();
+        await loadData();
       } else {
         const data = await response.json();
         showMessage("error", data.error || "下架失败");
@@ -231,6 +257,30 @@ export default function AdminCommunityPage() {
       showMessage("error", "下架失败,请重试");
     } finally {
       setRemoveLoading(false);
+    }
+  }
+
+  async function handleSetFlag(post: Post, kind: "site" | "hot", enabled: boolean) {
+    setFlagBusyId(post.id);
+    try {
+      const response = await fetch(`/api/community/admin/posts/${post.id}/flag`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ kind, enabled }),
+      });
+      if (response.ok) {
+        showMessage("success", kind === "site"
+          ? (enabled ? "已设为站点推荐" : "已取消站点推荐")
+          : (enabled ? "已上热门" : "已取消热门"));
+        await loadData();
+      } else {
+        const data = await response.json();
+        showMessage("error", data.error || "操作失败");
+      }
+    } catch {
+      showMessage("error", "操作失败，请重试");
+    } finally {
+      setFlagBusyId("");
     }
   }
 
@@ -456,64 +506,81 @@ export default function AdminCommunityPage() {
         )}
 
         {activeTab === "posts" && (
-          <div style={{ maxWidth: "1200px" }}>
-            <div style={{ background: cardBg, borderRadius: "var(--radius-lg)", padding: "var(--space-lg)", border: `1px solid ${border}`, marginBottom: "var(--space-lg)" }}>
-              <h2 className="type-headline" style={{ color: text, marginBottom: "var(--space-md)" }}>下架作品</h2>
-              <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-md)" }}>
-                <div>
-                  <label className="type-body" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}>作品ID</label>
-                  <input
-                    type="text"
-                    value={removePostId}
-                    onChange={e => setRemovePostId(e.target.value)}
-                    placeholder="post-xxx"
-                    className="type-body"
-                    style={{ width: "100%", padding: "var(--space-sm)", background: inputBg, border: `1px solid ${border}`, borderRadius: "var(--radius-md)", color: text }}
-                  />
-                </div>
-                <div>
-                  <label className="type-body" style={{ color: text, display: "block", marginBottom: "var(--space-xs)" }}>下架原因</label>
-                  <textarea
-                    value={removeReason}
-                    onChange={e => setRemoveReason(e.target.value)}
-                    placeholder="请填写下架原因"
-                    className="type-body"
-                    style={{ width: "100%", padding: "var(--space-sm)", background: inputBg, border: `1px solid ${border}`, borderRadius: "var(--radius-md)", color: text, minHeight: "80px", resize: "vertical" }}
-                  />
-                </div>
-                <button
-                  onClick={handleRemovePost}
-                  disabled={removeLoading}
-                  className="type-body-strong"
-                  style={{ padding: "var(--space-sm) var(--space-lg)", background: removeLoading ? "#555" : "#ef4444", color: "#fff", border: "none", borderRadius: "var(--radius-md)", cursor: removeLoading ? "not-allowed" : "pointer" }}
-                >
-                  {removeLoading ? "处理中..." : "下架作品"}
-                </button>
-              </div>
-            </div>
-
-            {/* Posts List */}
+          <div style={{ maxWidth: "1400px" }}>
             <div style={{ background: cardBg, borderRadius: "var(--radius-lg)", padding: "var(--space-lg)", border: `1px solid ${border}` }}>
-              <h2 className="type-headline" style={{ color: text, marginBottom: "var(--space-md)" }}>作品列表</h2>
+              <div style={{ display: "flex", alignItems: "baseline", gap: "var(--space-sm)", marginBottom: "var(--space-md)", flexWrap: "wrap" }}>
+                <h2 className="type-headline" style={{ color: text }}>作品管理</h2>
+                <span className="type-caption" style={{ color: subText }}>共 {posts.length} 个作品 · 卡片式，一行最多 5 个</span>
+              </div>
               {posts.length === 0 ? (
                 <p className="type-body" style={{ color: subText }}>暂无作品</p>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-sm)" }}>
-                  {posts.map(post => (
-                    <div key={post.id} style={{ padding: "var(--space-sm)", border: `1px solid ${border}`, borderRadius: "var(--radius-md)", display: "flex", alignItems: "center", gap: "var(--space-md)", background: post.status === "removed" ? "rgba(239, 68, 68, 0.1)" : "none" }}>
-                      <img src={post.imageUrl} alt="" style={{ width: "60px", height: "60px", objectFit: "cover", borderRadius: "var(--radius-sm)" }} />
-                      <div style={{ flex: 1 }}>
-                        <p className="type-body" style={{ color: text }}>{post.title || "无标题"}</p>
-                        <p className="type-caption" style={{ color: subText }}>ID: {post.id} · by {post.username}</p>
-                        {post.status === "removed" && post.removedReason && (
-                          <p className="type-caption" style={{ color: "#ef4444" }}>下架原因: {post.removedReason}</p>
-                        )}
+                <div className={POST_GRID_CLASS} data-artx-admin-post-grid="">
+                  {posts.map(post => {
+                    const removed = post.status === "removed";
+                    const busy = flagBusyId === post.id;
+                    return (
+                      <div
+                        key={post.id}
+                        data-artx-admin-post-card=""
+                        style={{ background: removed ? "rgba(239,68,68,0.06)" : cardBg, border: `1px solid ${border}`, borderRadius: "var(--radius-md)", overflow: "hidden", display: "flex", flexDirection: "column" }}
+                      >
+                        <div style={{ position: "relative", aspectRatio: "4 / 3", background: inputBg, overflow: "hidden" }}>
+                          <img src={post.imageUrl} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                          <span className="type-caption" style={{ position: "absolute", left: 8, top: 8, padding: "2px 8px", borderRadius: "var(--radius-xs)", background: removed ? "rgba(239,68,68,0.92)" : "rgba(34,197,94,0.92)", color: "#fff" }}>
+                            {removed ? "已下架" : "正常"}
+                          </span>
+                        </div>
+                        <div style={{ padding: "var(--space-sm)", display: "flex", flexDirection: "column", gap: 6, flex: 1 }}>
+                          <p className="type-body" title={post.title || "无标题"} style={{ color: text, margin: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {post.title || "无标题"}
+                          </p>
+                          <p className="type-caption" style={{ color: subText, margin: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>by {post.username}</p>
+                          <p
+                            data-artx-admin-post-status=""
+                            className="type-caption"
+                            style={{ color: removed ? "#ef4444" : "#22c55e", margin: 0, minHeight: 32, lineHeight: 1.4, overflow: "hidden" }}
+                          >
+                            {describePost(post)}
+                          </p>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: "auto" }}>
+                            <button
+                              type="button"
+                              data-artx-admin-remove=""
+                              disabled={removed}
+                              onClick={() => openRemoveDialog(post)}
+                              className="type-caption"
+                              style={{ ...cardButtonBase, background: removed ? "#f5f5f5" : "rgba(239,68,68,0.12)", color: removed ? "#999" : "#ef4444", border: "1px solid rgba(239,68,68,0.35)", cursor: removed ? "not-allowed" : "pointer" }}
+                            >
+                              <EyeOff size={12} /> {removed ? "已下架" : "一键下架"}
+                            </button>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <button
+                                type="button"
+                                data-artx-admin-site=""
+                                disabled={busy || removed}
+                                onClick={() => { void handleSetFlag(post, "site", !post.siteRecommended); }}
+                                className="type-caption"
+                                style={{ ...cardButtonBase, background: post.siteRecommended ? "rgba(34,197,94,0.18)" : "transparent", color: post.siteRecommended ? "#22c55e" : subText, border: `1px solid ${border}`, cursor: busy || removed ? "not-allowed" : "pointer" }}
+                              >
+                                <Star size={12} /> {post.siteRecommended ? "取消推荐" : "站点推荐"}
+                              </button>
+                              <button
+                                type="button"
+                                data-artx-admin-hot=""
+                                disabled={busy || removed}
+                                onClick={() => { void handleSetFlag(post, "hot", !post.hot); }}
+                                className="type-caption"
+                                style={{ ...cardButtonBase, background: post.hot ? "rgba(249,115,22,0.18)" : "transparent", color: post.hot ? "#f97316" : subText, border: `1px solid ${border}`, cursor: busy || removed ? "not-allowed" : "pointer" }}
+                              >
+                                <Flame size={12} /> {post.hot ? "取消热门" : "上热门"}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
                       </div>
-                      <span className="type-caption" style={{ padding: "2px 8px", background: post.status === "removed" ? "rgba(239, 68, 68, 0.2)" : "rgba(34, 197, 94, 0.2)", color: post.status === "removed" ? "#ef4444" : "#22c55e", borderRadius: "var(--radius-xs)" }}>
-                        {post.status === "removed" ? "已下架" : "正常"}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -580,6 +647,64 @@ export default function AdminCommunityPage() {
           </div>
         )}
       </div>
+
+      {/* 下架原因通知：由卡片「一键下架」触发，挂 body portal 避开页面过渡 transform */}
+      {removeDialogPost && createPortal(
+        <div
+          data-artx-admin-remove-dialog=""
+          role="dialog"
+          aria-modal="true"
+          aria-label="下架原因通知"
+          style={{ position: "fixed", inset: 0, zIndex: 10000, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.6)", padding: 16 }}
+        >
+          <div style={{ width: "min(460px, 100%)", background: isDark ? "#1e1e1e" : "#ffffff", border: `1px solid ${border}`, borderRadius: "var(--radius-lg)", padding: 24, boxShadow: "0 24px 72px rgba(0,0,0,0.34)" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+              <EyeOff size={18} style={{ color: "#ef4444" }} />
+              <h2 className="type-headline" style={{ color: text, margin: 0 }}>下架原因通知</h2>
+            </div>
+            <p className="type-caption" style={{ color: subText, lineHeight: 1.7, margin: "0 0 14px" }}>
+              确认后作品立即下架，艺术家端会收到本条下架原因通知，并可选择重新发布。
+            </p>
+            <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 14 }}>
+              <img src={removeDialogPost.imageUrl} alt="" style={{ width: 64, height: 48, objectFit: "cover", borderRadius: "var(--radius-sm)" }} />
+              <div style={{ minWidth: 0 }}>
+                <p className="type-body" style={{ color: text, margin: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{removeDialogPost.title || "无标题"}</p>
+                <p className="type-caption" style={{ color: subText, margin: 0 }}>by {removeDialogPost.username}</p>
+              </div>
+            </div>
+            <label className="type-body" style={{ color: text, display: "block", marginBottom: 6 }}>下架原因</label>
+            <textarea
+              data-artx-admin-remove-reason=""
+              value={removeReason}
+              onChange={e => setRemoveReason(e.target.value)}
+              placeholder="请填写违反社区公约的具体原因（留空默认「违反社区公约」）"
+              className="type-body"
+              style={{ width: "100%", padding: "var(--space-sm)", background: inputBg, border: `1px solid ${border}`, borderRadius: "var(--radius-md)", color: text, minHeight: "88px", resize: "vertical", boxSizing: "border-box" }}
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 18 }}>
+              <button
+                type="button"
+                onClick={() => setRemoveDialogPost(null)}
+                className="type-body"
+                style={{ padding: "8px 16px", background: "transparent", color: subText, border: `1px solid ${border}`, borderRadius: "var(--radius-md)", cursor: "pointer" }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-artx-admin-remove-confirm=""
+                onClick={() => { void handleRemovePost(); }}
+                disabled={removeLoading}
+                className="type-body-strong"
+                style={{ padding: "8px 16px", background: removeLoading ? "#888" : "#ef4444", color: "#fff", border: "none", borderRadius: "var(--radius-md)", cursor: removeLoading ? "not-allowed" : "pointer" }}
+              >
+                {removeLoading ? "处理中..." : "确认下架并通知艺术家"}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
     </div>
   );
 }

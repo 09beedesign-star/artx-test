@@ -37,6 +37,18 @@ interface CommunityPost {
   removedAt?: string;
   removedBy?: string;
   removedReason?: string;
+
+  // 作品运营标记（站点推荐 / 上热门），由超管在作品管理卡片上切换。
+  siteRecommended?: boolean;
+  siteRecommendedAt?: string;
+  siteRecommendedBy?: string;
+  hot?: boolean;
+  hotAt?: string;
+  hotBy?: string;
+
+  // 下架通知闭环：艺术家确认或重新发布成功后才终止，未确认前每次登录都会弹窗。
+  removalNoticeAcknowledgedAt?: string;
+  removalNoticeRepublishedAt?: string;
 }
 
 interface CommunityComment {
@@ -166,9 +178,75 @@ export async function removePost(postId: string, removedBy: string, reason?: str
     post.removedBy = removedBy;
     post.removedReason = reason;
     post.updatedAt = new Date().toISOString();
-    
+    // 每次下架都重新开启通知闭环：哪怕艺术家之前点过「我知道了」，
+    // 新的违规下架也必须再通知一次，否则通知会被旧已读状态静默吞掉。
+    delete post.removalNoticeAcknowledgedAt;
+    delete post.removalNoticeRepublishedAt;
+
     await tx.save({ posts });
     return true;
+  });
+}
+
+/** 艺术家本人可见的、尚未终止的下架通知。 */
+export async function listRemovalNotices(userId: string): Promise<CommunityPost[]> {
+  const data = await postsStore.load();
+  const posts = data?.posts || [];
+  return posts
+    .filter(p => p.userId === userId && p.status === "removed" && !p.removalNoticeAcknowledgedAt)
+    .sort((a, b) => new Date(b.removedAt || b.updatedAt).getTime() - new Date(a.removedAt || a.updatedAt).getTime());
+}
+
+/**
+ * 终止下架通知流程。只允许本人操作，且只允许作用于已下架作品。
+ * republished=true 表示「重新发布」流程已发布成功，两者都算流程终止。
+ */
+export async function closeRemovalNotice(
+  postId: string,
+  userId: string,
+  republished: boolean,
+): Promise<boolean> {
+  return postsStore.transaction(async (tx) => {
+    const data = await tx.load();
+    const posts = data?.posts || [];
+    const post = posts.find(p => p.id === postId);
+    if (!post || post.userId !== userId || post.status !== "removed") return false;
+    // 幂等：POST 成功但响应丢失时前端会重试，不能让第二次把整个流程卡死。
+    if (post.removalNoticeAcknowledgedAt) return true;
+    const now = new Date().toISOString();
+    post.removalNoticeAcknowledgedAt = now;
+    if (republished) post.removalNoticeRepublishedAt = now;
+    post.updatedAt = now;
+    await tx.save({ posts });
+    return true;
+  });
+}
+
+/** 超管切换「站点推荐 / 上热门」，两个标记彼此独立、可同时存在。 */
+export async function setPostFlag(
+  postId: string,
+  kind: "site" | "hot",
+  enabled: boolean,
+  actorId: string,
+): Promise<CommunityPost | null> {
+  return postsStore.transaction(async (tx) => {
+    const data = await tx.load();
+    const posts = data?.posts || [];
+    const post = posts.find(p => p.id === postId);
+    if (!post) return null;
+    const now = new Date().toISOString();
+    if (kind === "site") {
+      post.siteRecommended = enabled;
+      post.siteRecommendedAt = enabled ? now : undefined;
+      post.siteRecommendedBy = enabled ? actorId : undefined;
+    } else {
+      post.hot = enabled;
+      post.hotAt = enabled ? now : undefined;
+      post.hotBy = enabled ? actorId : undefined;
+    }
+    post.updatedAt = now;
+    await tx.save({ posts });
+    return post;
   });
 }
 

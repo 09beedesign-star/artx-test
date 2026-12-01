@@ -88,6 +88,8 @@ function mount(initialUser: User = { id: "artist-a" }, search = "") {
       if (id === "wouter") return { useLocation: () => ["/community", () => {}] };
       if (id === "@/components/community/UploadDialog") return { default: "UploadDialog" };
       if (id === "@/components/community/PostDetailModal") return { default: "PostDetailModal" };
+      if (id === "@/components/community/CommunityBadges") return { default: "CommunityBadges" };
+      if (id === "@/components/community/community-card-layout") return { COMMUNITY_CARD_ROWS: { titleHeight: 20, descriptionHeight: 18, badgeRowHeight: 18, actionsHeight: 24, authorHeight: 20, buttonHeight: 44 } };
       if (id === "@/lib/inspiration-same-style") return { applyInspirationSameStyle: async () => {} };
       throw new Error(`未模拟的依赖：${id}`);
     },

@@ -21,7 +21,7 @@ function image(type = "image/png", size = 10) {
   return new File([new Uint8Array(size)], "art.png", { type });
 }
 
-function mount(prefilledData?: Record<string, unknown>, fetcher = vi.fn(async (..._args: any[]) => new Response(null, { status: 201 })), theme = "light") {
+function mount(prefilledData?: Record<string, unknown>, fetcher = vi.fn(async (..._args: any[]) => new Response(null, { status: 201 })), theme = "light", onPublished = vi.fn()) {
   const slots: any[] = [];
   let cursor = 0;
   let dirty = false;
@@ -91,7 +91,7 @@ function mount(prefilledData?: Record<string, unknown>, fetcher = vi.fn(async (.
     },
   });
   const onOpenChange = vi.fn();
-  const props = { open: true, onOpenChange, prefilledData };
+  const props = { open: true, onOpenChange, prefilledData, onPublished };
   let tree: Element | null = null;
   const render = () => {
     do {
@@ -121,6 +121,10 @@ function mount(prefilledData?: Record<string, unknown>, fetcher = vi.fn(async (.
     elements().find(node => node.props.type === "file")!.props.onChange({ target: { files: [file] } });
     render();
   };
+  const selectMany = (files: File[]) => {
+    elements().find(node => node.props.type === "file")!.props.onChange({ target: { files } });
+    render();
+  };
   const fields = () => [
     elements().find(node => node.type === "input" && node.props.type === "text")!,
     ...elements().filter(node => node.type === "textarea"),
@@ -144,7 +148,7 @@ function mount(prefilledData?: Record<string, unknown>, fetcher = vi.fn(async (.
     render();
   };
   render();
-  return { props, render, elements, text, send, checkboxes, fields, select, completeRequiredFields, submit, settle, fetcher, onOpenChange, scrollContent, scroll, resize, portals, fieldNodes };
+  return { props, render, elements, text, send, checkboxes, fields, select, selectMany, completeRequiredFields, submit, settle, fetcher, onOpenChange, onPublished, scrollContent, scroll, resize, portals, fieldNodes };
 }
 
 describe("社区上传表单", () => {
@@ -243,6 +247,73 @@ describe("社区上传表单", () => {
     view.props.open = true; view.render();
     expect(view.elements().some(node => node.props["data-upload-invalid"] === true)).toBe(false);
     expect(view.elements().some(node => node.props.role === "alert")).toBe(false);
+  });
+
+  it("文件输入支持一次多选，图片区复用创作历史风格的卡片网格与计数", () => {
+    const view = mount();
+    const input = view.elements().find(node => node.props.type === "file")!;
+    expect(input.props.multiple).toBe(true);
+    expect(input.props["data-upload-file-input"]).toBe(true);
+    view.selectMany([image(), image("image/jpeg", 11), image("image/webp", 12)]);
+    expect(view.elements().filter(node => "data-upload-image-card" in node.props)).toHaveLength(3);
+    expect(view.elements().filter(node => "data-upload-image-badge" in node.props).map(node => view.text(node))).toEqual(["1", "2", "3"]);
+    expect(view.text()).toContain("已选 3 / 6 张");
+    expect(view.elements().some(node => "data-upload-image-toolbar" in node.props)).toBe(true);
+    expect(view.elements().filter(node => view.text(node) === "更换")).toHaveLength(3);
+  });
+
+  it("一次选择超过 6 张只保留前 6 张并提示上限，继续添加按钮在满 6 张时消失", async () => {
+    const view = mount();
+    view.selectMany(Array.from({ length: 9 }, (_, i) => image("image/png", 10 + i)));
+    expect(view.text()).toContain("一次最多上传 6 张图片，已添加前 6 张");
+    expect(view.elements().filter(node => node.type === "img")).toHaveLength(6);
+    expect(view.text()).toContain("已选 6 / 6 张");
+    expect(view.elements().some(node => view.text(node) === "继续添加")).toBe(false);
+    view.completeRequiredFields();
+    await view.submit();
+    const posts = view.fetcher.mock.calls.filter(([url]) => url === "/api/community/posts");
+    expect(posts).toHaveLength(6);
+  });
+
+  it("全部图片发布成功后才回调 onPublished 并带上成功张数，下架通知据此终止流程", async () => {
+    const published = vi.fn();
+    const view = mount(undefined, undefined, "light", published);
+    view.selectMany([image(), image("image/jpeg", 11), image("image/webp", 12)]);
+    view.completeRequiredFields();
+    await view.submit();
+    expect(published).toHaveBeenCalledTimes(1);
+    expect(published).toHaveBeenCalledWith(3);
+    expect(view.onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("批量中途失败时零回调，避免下架通知被「假发布成功」提前终止", async () => {
+    let posts = 0;
+    const fetcher = vi.fn(async (url: string) => {
+      if (url !== "/api/community/posts") return new Response(image());
+      return ++posts === 2 ? new Response('{"error":"存储配额不足"}', { status: 403 }) : new Response(null, { status: 201 });
+    });
+    const published = vi.fn();
+    const view = mount({ imageUrls: ["first", "second"] }, fetcher, "light", published);
+    await view.settle();
+    view.completeRequiredFields();
+    await view.submit();
+    expect(view.text()).toContain("已成功上传 1 张，存储配额不足");
+    expect(published).not.toHaveBeenCalled();
+    expect(view.onOpenChange).not.toHaveBeenCalled();
+    await view.submit();
+    expect(published).toHaveBeenCalledTimes(1);
+    expect(published).toHaveBeenCalledWith(2);
+  });
+
+  it("已有图片时继续添加会追加槽位而非覆盖，非法图片整批拒绝", () => {
+    const view = mount();
+    view.select(image("image/png", 10));
+    view.selectMany([image("image/jpeg", 11), image("image/webp", 12)]);
+    expect(view.elements().filter(node => node.type === "img")).toHaveLength(3);
+    expect(view.text()).toContain("已选 3 / 6 张");
+    view.selectMany([image("image/png", 13), image("image/gif", 14)]);
+    expect(view.text()).toContain("仅支持 JPG、PNG、WEBP");
+    expect(view.elements().filter(node => node.type === "img")).toHaveLength(3);
   });
 
   it("独立滚动内容、常驻轨道、固定头尾和有高度上限的提示区保留可用空间", async () => {

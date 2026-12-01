@@ -6,6 +6,7 @@ import { X, MessageSquare, Copy } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { communityAuthHeaders } from "@/lib/community-client";
 import type { CommunityPost } from "@/pages/CommunityPage";
+import CommunityBadges from "@/components/community/CommunityBadges";
 
 interface Comment {
   id: string;
@@ -306,29 +307,8 @@ export default function PostDetailModal({
                 </p>
               </div>
 
-              {/* 标签 */}
-              <div style={{ display: "flex", gap: "var(--space-xs)", flexWrap: "wrap" }}>
-                {post.isAiGenerated && (
-                  <span className="type-micro" style={{ padding: "2px 6px", background: "rgba(99, 102, 241, 0.1)", color: "#6366f1", borderRadius: "var(--radius-xs)" }}>
-                    AI生成
-                  </span>
-                )}
-                {post.isOriginal && (
-                  <span className="type-micro" style={{ padding: "2px 6px", background: "rgba(34, 197, 94, 0.1)", color: "#22c55e", borderRadius: "var(--radius-xs)" }}>
-                    原创
-                  </span>
-                )}
-                {post.isOpenSource && (
-                  <span className="type-micro" style={{ padding: "2px 6px", background: "rgba(234, 179, 8, 0.1)", color: "#eab308", borderRadius: "var(--radius-xs)" }}>
-                    开源
-                  </span>
-                )}
-                {post.allowCommercialUse && (
-                  <span className="type-micro" style={{ padding: "2px 6px", background: "rgba(168, 85, 247, 0.1)", color: "#a855f7", borderRadius: "var(--radius-xs)" }}>
-                    可商用
-                  </span>
-                )}
-              </div>
+              {/* 标签：与社区卡片共用单一事实源，单行 + 超出「…」 */}
+              <CommunityBadges post={post} />
 
               {/* 一键同款按钮 */}
               {post.prompt && (

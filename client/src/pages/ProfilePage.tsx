@@ -6,8 +6,8 @@ import { getOwnedItem, ownerScopedKey } from "@/lib/owner-storage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Camera, Heart, KeyRound, LogOut, Mail, MapPin, Pencil, Sparkles, Star, Upload, UserRound, X, Bell, Image, Trash2, Copy } from "lucide-react";
 import { useLocation } from "wouter";
-import { useSearchParams } from "wouter";
 import { InspirationCard } from "@/components/inspiration/InspirationCard";
+import UploadDialog from "@/components/community/UploadDialog";
 import { InspirationReactionButton } from "@/components/inspiration/InspirationReactionButton";
 import { useInspirationReactions } from "@/hooks/useInspirationReactions";
 import type { InspirationReactionItem } from "@/lib/inspiration-reactions";
@@ -304,6 +304,12 @@ export default function ProfilePage() {
   const [myPosts, setMyPosts] = useState<CommunityPost[]>([]);
   const [myPostsLoading, setMyPostsLoading] = useState(false);
   const [myPostsError, setMyPostsError] = useState("");
+  /**
+   * 个人中心「我的作品」就地打开上传面板。
+   * ⚠️ 复用与创作历史 / 创意社区完全同一个 UploadDialog（含 prefilledData 协议），
+   *    不跳转、不复制一份 UI —— 否则批量多图（一次最多 6 张）的能力会在这里静默缺位。
+   */
+  const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
 
   const loadMyPosts = useCallback(async () => {
     if (!user?.id) return;
@@ -356,10 +362,12 @@ export default function ProfilePage() {
   };
 
   /**
-   * 导航到社区页面并打开上传对话框
+   * 在个人中心就地打开上传面板（与创作历史同一个 UploadDialog）。
+   * 早期实现要跳到社区页才能上传，用户会离开「我的」页面；
+   * 现在直接在本页挂载，多图选择 / 卡片网格 / 计数 / 重试全部一致。
    */
   const goToUploadInCommunity = () => {
-    navigate("/community?upload=true");
+    setUploadDialogOpen(true);
   };
 
 
@@ -821,6 +829,15 @@ export default function ProfilePage() {
           </section>
         </div>
       </main>
+
+      {/* 与创作历史共用的多图上传面板：一次最多 6 张，关闭后刷新「我的作品」 */}
+      <UploadDialog
+        open={uploadDialogOpen}
+        onOpenChange={open => {
+          setUploadDialogOpen(open);
+          if (!open) void loadMyPosts();
+        }}
+      />
 
       {editOpen && (
         <div

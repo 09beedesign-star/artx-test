@@ -33,9 +33,11 @@ interface UploadDialogProps {
     prompt?: string;
     title?: string;
   };
+  /** 全部图片发布成功后触发一次，供下架通知等外部流程判定「重新发布已完成」。 */
+  onPublished?: (count: number) => void;
 }
 
-export default function UploadDialog({ open, onOpenChange, prefilledData }: UploadDialogProps) {
+export default function UploadDialog({ open, onOpenChange, prefilledData, onPublished }: UploadDialogProps) {
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === "dark";
   const bg = isDark ? "#1e1e1e" : "#ffffff";
@@ -226,28 +228,47 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
   function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
     const selected = Array.from(e.target.files || []);
     if (!selected.length) return;
+    if (fileInputRef.current) fileInputRef.current.value = "";
 
     const idx = replaceIndexRef.current;
-    const file = selected[0];
-    if (fileInputRef.current) fileInputRef.current.value = "";
-    const validationError = validateImage(file);
-    if (validationError) { setError(validationError); return; }
 
-    const slot = idx ?? 0;
-    slotVersionsRef.current[slot] = (slotVersionsRef.current[slot] || 0) + 1;
+    // 替换单个槽位：只取第一张，保留其余槽位与已成功标记。
     if (idx !== null) {
-      // 替换后，尚未结束的预填请求不能覆盖此槽位。
+      const file = selected[0];
+      const validationError = validateImage(file);
+      if (validationError) { setError(validationError); return; }
+      slotVersionsRef.current[idx] = (slotVersionsRef.current[idx] || 0) + 1;
       setFiles(prev => { const next = [...prev]; next[idx] = file; return next; });
       setPreviewUrls(prev => { const next = [...prev]; next[idx] = URL.createObjectURL(file); return next; });
       setUploadedSlots(prev => { const next = [...prev]; next[idx] = false; return next; });
-    } else {
-      setFiles([file]);
-      setPreviewUrls([URL.createObjectURL(file)]);
-      setUploadedSlots([]);
+      setImageErrors(prev => { const next = [...prev]; next[idx] = ""; return next; });
+      replaceIndexRef.current = null;
+      setError("");
+      return;
     }
-    setImageErrors(prev => { const next = [...prev]; next[slot] = ""; return next; });
+
+    // 批量新增：一次最多 6 张；任一文件非法则整批拒绝，避免静默丢图。
+    for (const file of selected) {
+      const validationError = validateImage(file);
+      if (validationError) { setError(validationError); return; }
+    }
+    const currentFiles = files.filter(Boolean) as File[];
+    const currentUrls = previewUrls.filter(Boolean);
+    const remaining = MAX_IMAGES - currentFiles.length;
+    if (remaining <= 0) {
+      setError(`一次最多上传 ${MAX_IMAGES} 张图片`);
+      return;
+    }
+    const accepted = selected.slice(0, remaining);
+    const nextFiles = [...currentFiles, ...accepted];
+    const nextUrls = [...currentUrls, ...accepted.map(file => URL.createObjectURL(file))];
+    slotVersionsRef.current = nextFiles.map(() => 0);
+    setFiles(nextFiles);
+    setPreviewUrls(nextUrls);
+    setUploadedSlots([]);
+    setImageErrors([]);
     replaceIndexRef.current = null;
-    setError("");
+    setError(selected.length > remaining ? `一次最多上传 ${MAX_IMAGES} 张图片，已添加前 ${remaining} 张` : "");
   }
 
   function toggleTag(tagId: string) {
@@ -305,7 +326,11 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
         setUploadedSlots(prev => { const next = [...prev]; next[i] = true; return next; });
         successCount++;
       }
-      if (sessionRef.current === session && versions.every((version, idx) => slotVersionsRef.current[idx] === version)) onOpenChange(false);
+      if (sessionRef.current === session && versions.every((version, idx) => slotVersionsRef.current[idx] === version)) {
+        // 只在「全部槽位都成功」后才回调：中途失败 / 用户关掉面板都不算重新发布成功。
+        onPublished?.(successCount);
+        onOpenChange(false);
+      }
     } catch (err) {
       if (sessionRef.current !== session) return;
       setError(
@@ -362,57 +387,78 @@ export default function UploadDialog({ open, onOpenChange, prefilledData }: Uplo
             <input
               ref={fileInputRef}
               type="file"
+              multiple
               accept="image/jpeg,image/png,image/webp"
+              data-upload-file-input
               onChange={handleFileSelect}
               style={{ display: "none" }}
             />
 
             {imageCount > 0 ? (
-              <div style={{
-                display: "grid",
-                gridTemplateColumns: `repeat(${gridCols}, 1fr)`,
-                gap: "4px",
-                borderRadius: "var(--radius-md)",
-                overflow: "hidden",
-                border: `1px solid ${border}`,
-              }}>
-                {previewUrls.map((url, idx) => (
-                  url ? (
-                    <div key={idx} style={{ position: "relative", height: cellHeight, background: "#000" }}>
-                      <img
-                        src={url}
-                        alt={`图片 ${idx + 1}`}
-                        style={{ width: "100%", height: "100%", objectFit: "cover" }}
-                      />
-                      {/* 加载中遮罩 */}
-                      {!files[idx] && (
-                        <div style={{ position: "absolute", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                          <span role="status" style={{ color: "#fff", fontSize: 11, padding: 8 }}>{imageErrors[idx] ? "加载失败，请点击更换" : "加载中..."}</span>
+              <>
+                {/* 复用创作历史多张上传的卡片网格布局 */}
+                <div data-upload-image-grid style={{
+                  display: "grid",
+                  gridTemplateColumns: `repeat(${gridCols}, 1fr)`,
+                  gap: "var(--space-sm)",
+                }}>
+                  {previewUrls.map((url, idx) => (
+                    url ? (
+                      <div key={idx} data-upload-image-card style={{ position: "relative", borderRadius: "var(--radius-md)", overflow: "hidden", border: `1px solid ${border}`, background: inputBg }}>
+                        <div style={{ position: "relative", height: cellHeight, background: "#000" }}>
+                          <img
+                            src={url}
+                            alt={`图片 ${idx + 1}`}
+                            style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                          />
+                          {/* 创作历史风格的右上角勾选序号徽标 */}
+                          <span data-upload-image-badge style={{
+                            position: "absolute", right: 8, top: 8,
+                            display: "flex", alignItems: "center", justifyContent: "center",
+                            minWidth: 24, height: 24, padding: "0 6px", borderRadius: 6,
+                            background: text, color: bg, fontSize: 11, fontWeight: 600,
+                            border: `1px solid ${border}`,
+                          }}>{idx + 1}</span>
+                          {!files[idx] && (
+                            <div style={{ position: "absolute", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                              <span role="status" style={{ color: "#fff", fontSize: 11, padding: 8 }}>{imageErrors[idx] ? "加载失败，请点击更换" : "加载中..."}</span>
+                            </div>
+                          )}
+                          {uploadedSlots[idx] && (
+                            <span role="status" style={{ position: "absolute", bottom: 6, left: 6, padding: "2px 6px", background: "rgba(0,0,0,0.65)", color: "#fff", borderRadius: 4, fontSize: 11 }}>
+                              已上传，重试时跳过
+                            </span>
+                          )}
                         </div>
-                      )}
-                      {uploadedSlots[idx] && (
-                        <span role="status" style={{ position: "absolute", top: 4, left: 4, padding: "2px 6px", background: "rgba(0,0,0,0.65)", color: "#fff", borderRadius: 4, fontSize: 11 }}>
-                          已上传，重试时跳过
-                        </span>
-                      )}
-                      {/* 替换按钮 */}
-                      <button
-                        onClick={() => { replaceIndexRef.current = idx; fileInputRef.current?.click(); }}
-                        className="type-caption"
-                        style={{ position: "absolute", top: 4, right: 4, padding: "2px 6px", background: "rgba(0,0,0,0.65)", color: "#fff", border: "none", borderRadius: 4, cursor: "pointer", fontSize: 11 }}
-                      >
-                        更换
-                      </button>
-                      {/* 序号徽标 */}
-                      {isBatch && (
-                        <span style={{ position: "absolute", bottom: 4, left: 4, background: "rgba(0,0,0,0.6)", color: "#fff", fontSize: 10, padding: "1px 5px", borderRadius: 3 }}>
-                          {idx + 1}
-                        </span>
-                      )}
-                    </div>
-                  ) : null
-                ))}
-              </div>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 8px" }}>
+                          <span className="type-caption" style={{ color: subText }}>图片 {idx + 1}</span>
+                          <button
+                            type="button"
+                            onClick={() => { replaceIndexRef.current = idx; fileInputRef.current?.click(); }}
+                            className="type-caption"
+                            style={{ padding: "4px 8px", height: 28, background: "none", border: `1px solid ${border}`, borderRadius: 8, color: text, cursor: "pointer" }}
+                          >
+                            更换
+                          </button>
+                        </div>
+                      </div>
+                    ) : null
+                  ))}
+                </div>
+                <div data-upload-image-toolbar style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: "var(--space-sm)" }}>
+                  <span className="type-caption" style={{ color: subText }}>已选 {imageCount} / {MAX_IMAGES} 张</span>
+                  {imageCount < MAX_IMAGES && (
+                    <button
+                      type="button"
+                      onClick={() => { replaceIndexRef.current = null; fileInputRef.current?.click(); }}
+                      className="type-caption"
+                      style={{ display: "flex", alignItems: "center", gap: 6, height: 32, padding: "0 12px", borderRadius: 8, border: `1px solid ${border}`, color: text, cursor: "pointer" }}
+                    >
+                      <Upload size={13} />继续添加
+                    </button>
+                  )}
+                </div>
+              </>
             ) : (
               <button
                 onClick={() => { replaceIndexRef.current = null; fileInputRef.current?.click(); }}

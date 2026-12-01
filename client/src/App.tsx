@@ -16,6 +16,7 @@ import { useAuth } from "./contexts/AuthContext";
 import CreditGrantNotification from "./components/billing/CreditGrantNotification";
 import BillingDialogProvider from "./components/billing/BillingDialogProvider";
 import InsufficientCreditsDialog from "./components/billing/InsufficientCreditsDialog";
+import CommunityRemovalNotice from "./components/community/CommunityRemovalNotice";
 import { startWorkspaceAutoSync } from "./lib/workspace-sync";
 import { addEcommerceHistoryEntry, smartCommerceEntryFromTask } from "./lib/image-gen-history";
 import { startCreationHistoryRecorder } from "./lib/creation-history-recorder";
@@ -567,6 +568,8 @@ function App() {
               <BillingDialogProvider>
                 <OnboardingProvider>
                   <AppRoutes />
+                  {/* 艺术家端下架通知：登录后全局轮询，弹窗挂 body portal */}
+                  <CommunityRemovalNotice />
                 </OnboardingProvider>
                 <InsufficientCreditsDialog />
               </BillingDialogProvider>

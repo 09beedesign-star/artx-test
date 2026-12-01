@@ -6683,18 +6683,18 @@ function AssetInlineNote({
             justifyContent: "space-between",
             padding: "6px 6px 6px 10px",
             borderBottom: `1px solid ${bubbleBorder}`,
-            width: `${noteZoom * 100}%`,
-            minWidth: 180,
-            zoom: 1 / noteZoom,
+            width: "100%",
+            minWidth: 0,
             background: bubbleBg,
             borderRadius: "10px 10px 0 0",
           }}
         >
           <span
-            style={{ 
-              fontSize: titleFontSize, 
-              color: subColor, 
-              letterSpacing: "0.03em" 
+            style={{
+              flexShrink: 0,
+              fontSize: titleFontSize,
+              color: subColor,
+              letterSpacing: "0.03em",
             }}
           >
             文本备注
@@ -6705,6 +6705,7 @@ function AssetInlineNote({
               style={{
                 width: 22,
                 height: 22,
+                flexShrink: 0,
                 borderRadius: 5,
                 display: "flex",
                 alignItems: "center",
@@ -6729,6 +6730,7 @@ function AssetInlineNote({
               style={{
                 width: 34,
                 height: 22,
+                flexShrink: 0,
                 borderRadius: 5,
                 display: "flex",
                 alignItems: "center",

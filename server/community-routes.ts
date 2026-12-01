@@ -9,6 +9,9 @@ import {
   getPost,
   listPosts,
   removePost,
+  listRemovalNotices,
+  closeRemovalNotice,
+  setPostFlag,
   incrementPostViews,
   createComment,
   listComments,
@@ -242,12 +245,14 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
 // 获取帖子列表
 router.get("/posts", async (req, res) => {
   try {
-    const { status = "active", userId, limit = "20", offset = "0" } = req.query;
-    
+    const { status = "active", userId, limit, offset = "0", includeRemoved } = req.query;
+    // 作品管理后台用 includeRemoved=true 取全量（含已下架）作品做卡片展示。
+    // 旧行为默认只取 20 条 active，不能因为管理端漏传 limit 就把作品截掉。
+    const allForAdmin = includeRemoved === "true";
     const posts = await listPosts({
-      status: status as any,
+      status: allForAdmin ? undefined : (status as any),
       userId: userId as string,
-      limit: parseInt(limit as string),
+      limit: limit !== undefined ? parseInt(limit as string) : (allForAdmin ? undefined : 20),
       offset: parseInt(offset as string),
     });
     
@@ -564,6 +569,70 @@ router.post("/admin/revoke-artist", requireSuperAdmin, async (req, res) => {
   } catch (err) {
     console.error("撤销艺术家权限失败:", err);
     res.status(500).json({ error: "服务器错误" });
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 艺术家端下架通知闭环
+ * 管理员下架 -> 艺术家下次进站弹窗（我知道了 / 重新发布）
+ * 「我知道了」直接终止；「重新发布」必须等新作品发布成功才终止。
+ * 通知状态存在帖子本身，服务端只认本人 + removed 状态，不信任请求体里的 userId。
+ * ------------------------------------------------------------------ */
+router.get("/removal-notices", async (req, res) => {
+  try {
+    const user = (req as any).user as StoredUser;
+    if (!user) return res.status(401).json({ error: "未登录" });
+    const notices = await listRemovalNotices(user.id);
+    return res.json({ notices });
+  } catch (err) {
+    console.error("读取下架通知失败:", err);
+    return res.status(500).json({ error: "服务器错误" });
+  }
+});
+
+router.post("/removal-notices/:id/ack", async (req, res) => {
+  try {
+    const user = (req as any).user as StoredUser;
+    if (!user) return res.status(401).json({ error: "未登录" });
+    const closed = await closeRemovalNotice(req.params.id, user.id, false);
+    if (!closed) return res.status(404).json({ error: "下架通知不存在或已结束" });
+    return res.json({ success: true, message: "下架通知已确认" });
+  } catch (err) {
+    console.error("确认下架通知失败:", err);
+    return res.status(500).json({ error: "服务器错误" });
+  }
+});
+
+router.post("/removal-notices/:id/republished", async (req, res) => {
+  try {
+    const user = (req as any).user as StoredUser;
+    if (!user) return res.status(401).json({ error: "未登录" });
+    const closed = await closeRemovalNotice(req.params.id, user.id, true);
+    if (!closed) return res.status(404).json({ error: "下架通知不存在或已结束" });
+    return res.json({ success: true, message: "重新发布成功，下架通知已结束" });
+  } catch (err) {
+    console.error("结束重新发布通知失败:", err);
+    return res.status(500).json({ error: "服务器错误" });
+  }
+});
+
+// 作品运营标记：站点推荐 / 上热门
+router.post("/admin/posts/:id/flag", requireSuperAdmin, async (req, res) => {
+  try {
+    const { kind, enabled } = req.body;
+    const admin = (req as any).user as StoredUser;
+    if (kind !== "site" && kind !== "hot") {
+      return res.status(400).json({ error: "标记类型只能为 site 或 hot" });
+    }
+    if (typeof enabled !== "boolean") {
+      return res.status(400).json({ error: "请提供布尔开关状态" });
+    }
+    const post = await setPostFlag(req.params.id, kind, enabled, admin.id);
+    if (!post) return res.status(404).json({ error: "帖子不存在" });
+    return res.json({ success: true, post });
+  } catch (err) {
+    console.error("设置作品标记失败:", err);
+    return res.status(500).json({ error: "服务器错误" });
   }
 });
 

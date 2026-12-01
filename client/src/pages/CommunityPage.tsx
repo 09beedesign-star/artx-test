@@ -10,6 +10,8 @@ import { BG_GLOW } from "@/lib/workspace-data";
 import { useLocation } from "wouter";
 import UploadDialog from "@/components/community/UploadDialog";
 import PostDetailModal from "@/components/community/PostDetailModal";
+import CommunityBadges from "@/components/community/CommunityBadges";
+import { COMMUNITY_CARD_ROWS } from "@/components/community/community-card-layout";
 import { applyInspirationSameStyle } from "@/lib/inspiration-same-style";
 
 interface CommunityPost {
@@ -321,35 +323,28 @@ export default function CommunityPage() {
                   />
                 </div>
                 
-                {/* Content */}
-                <div style={{ padding: "var(--space-md)" }}>
-                  {post.title && (
-                    <h3 className="type-body-strong" style={{ color: text, marginBottom: "var(--space-xs)" }}>{post.title}</h3>
-                  )}
-                  {post.description && (
-                    <p className="type-caption" style={{ color: subText, marginBottom: "var(--space-sm)", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-                      {post.description}
-                    </p>
-                  )}
-                  
-                  {/* Metadata */}
-                  <div style={{ display: "flex", gap: "var(--space-xs)", marginBottom: "var(--space-sm)", flexWrap: "wrap" }}>
-                    {post.isAiGenerated && (
-                      <span className="type-micro" style={{ padding: "2px 6px", background: "rgba(99, 102, 241, 0.1)", color: "#6366f1", borderRadius: "var(--radius-xs)" }}>AI生成</span>
+                {/* Content：每行固定高度，标签数量不影响卡片内部布局 */}
+                <div data-artx-community-card-content style={{ padding: "var(--space-md)", display: "flex", flexDirection: "column" }}>
+                  <div style={{ height: COMMUNITY_CARD_ROWS.titleHeight, minHeight: COMMUNITY_CARD_ROWS.titleHeight, overflow: "hidden", display: "flex", alignItems: "center" }}>
+                    {post.title && (
+                      <h3 className="type-body-strong" style={{ color: text, margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{post.title}</h3>
                     )}
-                    {post.isOriginal && (
-                      <span className="type-micro" style={{ padding: "2px 6px", background: "rgba(34, 197, 94, 0.1)", color: "#22c55e", borderRadius: "var(--radius-xs)" }}>原创</span>
-                    )}
-                    {post.isOpenSource && (
-                      <span className="type-micro" style={{ padding: "2px 6px", background: "rgba(234, 179, 8, 0.1)", color: "#eab308", borderRadius: "var(--radius-xs)" }}>开源</span>
-                    )}
-                    {post.allowCommercialUse && (
-                      <span className="type-micro" style={{ padding: "2px 6px", background: "rgba(168, 85, 247, 0.1)", color: "#a855f7", borderRadius: "var(--radius-xs)" }}>可商用</span>
+                  </div>
+                  <div style={{ height: COMMUNITY_CARD_ROWS.descriptionHeight, minHeight: COMMUNITY_CARD_ROWS.descriptionHeight, overflow: "hidden", display: "flex", alignItems: "center" }}>
+                    {post.description && (
+                      <p className="type-caption" style={{ color: subText, margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {post.description}
+                      </p>
                     )}
                   </div>
 
+                  {/* Metadata：共享标签行，单行 + 超出「…」 */}
+                  <div style={{ marginBottom: "var(--space-sm)" }}>
+                    <CommunityBadges post={post} />
+                  </div>
+
                   {/* Actions */}
-                  <div style={{ display: "flex", gap: "var(--space-md)", alignItems: "center" }}>
+                  <div style={{ display: "flex", gap: "var(--space-md)", alignItems: "center", height: COMMUNITY_CARD_ROWS.actionsHeight }}>
                     <button
                       onClick={() => toggleLike(post.id)}
                       style={{ display: "flex", alignItems: "center", gap: "var(--space-xs)", background: "none", border: "none", cursor: "pointer", color: post.hasLiked ? "#ef4444" : subText }}
@@ -373,8 +368,8 @@ export default function CommunityPage() {
                   </div>
 
                   {/* Author */}
-                  <div style={{ marginTop: "var(--space-sm)", paddingTop: "var(--space-sm)", borderTop: `1px solid ${border}` }}>
-                    <p className="type-micro" style={{ color: subText }}>by {post.username}</p>
+                  <div style={{ marginTop: "var(--space-sm)", paddingTop: "var(--space-sm)", borderTop: `1px solid ${border}`, height: COMMUNITY_CARD_ROWS.authorHeight + 12, boxSizing: "border-box" }}>
+                    <p className="type-micro" style={{ color: subText, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>by {post.username}</p>
                   </div>
 
                   {/* Persistent "一键复刻" Button */}
@@ -387,6 +382,7 @@ export default function CommunityPage() {
                     className="type-body-strong"
                     style={{
                       width: "100%",
+                      minHeight: COMMUNITY_CARD_ROWS.buttonHeight,
                       padding: "var(--space-sm)",
                       marginTop: "var(--space-md)",
                       background: applyingSameStyle ? "#999" : "#161616",
