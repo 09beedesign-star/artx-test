@@ -38016,6 +38016,28 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           if (n.id !== node.id) return n;
           const data = n.data as Record<string, unknown>;
 	          if (!frame) {
+	            // 节点拖出画板：转回绝对坐标，清除 parentId
+	            const oldParentId = n.parentId;
+	            if (oldParentId) {
+	              const oldFrame = allNodes.find(f => f.id === oldParentId);
+	              if (oldFrame) {
+	                return {
+	                  ...n,
+	                  parentId: undefined,
+	                  position: {
+	                    x: n.position.x + oldFrame.position.x,
+	                    y: n.position.y + oldFrame.position.y,
+	                  },
+	                  data: {
+	                    ...data,
+	                    embeddedInFrame: undefined,
+	                    frameClipInsets: undefined,
+	                    frameClipActive: undefined,
+	                  },
+	                  extent: undefined,
+	                };
+	              }
+	            }
 	            return {
 	              ...n,
 	              data: {
@@ -38065,8 +38087,14 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
 	              Math.max(nodeLeft - shadowBleed, frameLeft) - nodeLeft
 	            ),
 	          };
+	          // 节点进入画板：转为相对坐标，设置 parentId
 	          return {
 	            ...n,
+	            parentId: frame.id,
+	            position: {
+	              x: nodeLeft - frameLeft,
+	              y: nodeTop - frameTop,
+	            },
 	            data: {
 	              ...data,
 	              embeddedInFrame: frame.id,
@@ -38074,7 +38102,6 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
 	              frameClipInsets,
 	            },
 	            zIndex: (frame.zIndex || 0) + 1,
-	            parentId: undefined,
             extent: undefined,
           };
         })
@@ -41310,9 +41337,9 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               )
             );
           }
-          // 🔒 画板区域纳入判定(2026-12,更新于2026-12-25):
+          // 🔒 画板区域纳入判定(2026-12,更新于2026-12-25, 修复于2026-12-01):
           // 拖动结束后,检查被拖节点(asset / text / shape)是否落入某个画板框(canvasFrame)的 bounding box 内。
-          // 若落入 → 自动设 embeddedInFrame；若不再落入任何画板框 → 清除 embeddedInFrame。
+          // 若落入 → 设置 parentId 和相对坐标；若拖出 → 清除 parentId 并转回绝对坐标。
           // ⚠️ 只处理 asset、text 和 shape 节点；画板框本身和其他类型节点不参与判定。
           const draggedIds = new Set(nodes.map(n => n.id));
           const allFrames = nodesRef.current.filter(
@@ -41328,7 +41355,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 const nCx = n.position.x + nSize.width / 2;
                 const nCy = n.position.y + nSize.height / 2;
                 // 以节点中心点判定是否在画板框内
-                let matchedFrameId: string | undefined;
+                let matchedFrame: Node | undefined;
                 for (const frame of allFrames) {
                   const fData = frame.data as Record<string, unknown>;
                   const fW = (fData.width as number) || 800;
@@ -41339,19 +41366,75 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                     nCy >= frame.position.y &&
                     nCy <= frame.position.y + fH
                   ) {
-                    matchedFrameId = frame.id;
+                    matchedFrame = frame;
                     break;
                   }
                 }
-                const prevEmbedded = (n.data as Record<string, unknown>).embeddedInFrame as string | undefined;
-                if (matchedFrameId === prevEmbedded) return n;
-                return {
-                  ...n,
-                  data: {
-                    ...(n.data as Record<string, unknown>),
-                    embeddedInFrame: matchedFrameId ?? null,
-                  },
-                };
+                const prevParent = n.parentId;
+                const newParent = matchedFrame?.id;
+                
+                // 没有变化,不需要更新
+                if (prevParent === newParent) return n;
+                
+                // 情况1: 从无父节点 → 进入画板 (绝对坐标 → 相对坐标)
+                if (!prevParent && newParent && matchedFrame) {
+                  return {
+                    ...n,
+                    parentId: newParent,
+                    position: {
+                      x: n.position.x - matchedFrame.position.x,
+                      y: n.position.y - matchedFrame.position.y,
+                    },
+                    data: {
+                      ...(n.data as Record<string, unknown>),
+                      embeddedInFrame: newParent,
+                    },
+                  };
+                }
+                
+                // 情况2: 从画板A → 画板B (相对坐标A → 绝对坐标 → 相对坐标B)
+                if (prevParent && newParent && matchedFrame) {
+                  const oldFrame = allFrames.find(f => f.id === prevParent);
+                  if (oldFrame) {
+                    // 先转回绝对坐标
+                    const absX = n.position.x + oldFrame.position.x;
+                    const absY = n.position.y + oldFrame.position.y;
+                    // 再转为新画板的相对坐标
+                    return {
+                      ...n,
+                      parentId: newParent,
+                      position: {
+                        x: absX - matchedFrame.position.x,
+                        y: absY - matchedFrame.position.y,
+                      },
+                      data: {
+                        ...(n.data as Record<string, unknown>),
+                        embeddedInFrame: newParent,
+                      },
+                    };
+                  }
+                }
+                
+                // 情况3: 从画板 → 拖出到空白区域 (相对坐标 → 绝对坐标)
+                if (prevParent && !newParent) {
+                  const oldFrame = allFrames.find(f => f.id === prevParent);
+                  if (oldFrame) {
+                    return {
+                      ...n,
+                      parentId: undefined,
+                      position: {
+                        x: n.position.x + oldFrame.position.x,
+                        y: n.position.y + oldFrame.position.y,
+                      },
+                      data: {
+                        ...(n.data as Record<string, unknown>),
+                        embeddedInFrame: null,
+                      },
+                    };
+                  }
+                }
+                
+                return n;
               })
             );
           }
