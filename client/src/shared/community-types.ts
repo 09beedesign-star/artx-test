@@ -14,6 +14,8 @@ export interface CommunityPost {
   isOriginal: boolean;
   isOpenSource: boolean;
   allowCommercialUse: boolean;
+  siteRecommended?: boolean;
+  hot?: boolean;
   likes: number;
   commentsCount: number;
   favoritesCount: number;

@@ -10,7 +10,7 @@ import { BG_GLOW } from "@/lib/workspace-data";
 import { useLocation } from "wouter";
 import UploadDialog from "@/components/community/UploadDialog";
 import PostDetailModal from "@/components/community/PostDetailModal";
-import CommunityBadges from "@/components/community/CommunityBadges";
+import CommunityBadges, { CommunityPromotionBadge } from "@/components/community/CommunityBadges";
 import { COMMUNITY_CARD_ROWS } from "@/components/community/community-card-layout";
 import { applyInspirationSameStyle } from "@/lib/inspiration-same-style";
 
@@ -26,6 +26,8 @@ interface CommunityPost {
   isOriginal: boolean;
   isOpenSource: boolean;
   allowCommercialUse: boolean;
+  siteRecommended?: boolean;
+  hot?: boolean;
   likes: number;
   commentsCount: number;
   favoritesCount: number;
@@ -321,22 +323,23 @@ export default function CommunityPage() {
                     alt={post.title || ""}
                     style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", objectFit: "cover" }}
                   />
+                  <CommunityPromotionBadge post={post} />
                 </div>
                 
                 {/* Content：每行固定高度，标签数量不影响卡片内部布局 */}
-                <div data-artx-community-card-content style={{ padding: "var(--space-md)", display: "flex", flexDirection: "column" }}>
-                  <div style={{ height: COMMUNITY_CARD_ROWS.titleHeight, minHeight: COMMUNITY_CARD_ROWS.titleHeight, overflow: "hidden", display: "flex", alignItems: "center" }}>
-                    {post.title && (
+                <div data-artx-community-card-content style={{ padding: "12px var(--space-md)", display: "flex", flexDirection: "column" }}>
+                  {post.title?.trim() && (
+                    <div data-artx-community-title style={{ height: COMMUNITY_CARD_ROWS.titleHeight, overflow: "hidden", display: "flex", alignItems: "center" }}>
                       <h3 className="type-body-strong" style={{ color: text, margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{post.title}</h3>
-                    )}
-                  </div>
-                  <div style={{ height: COMMUNITY_CARD_ROWS.descriptionHeight, minHeight: COMMUNITY_CARD_ROWS.descriptionHeight, overflow: "hidden", display: "flex", alignItems: "center" }}>
-                    {post.description && (
+                    </div>
+                  )}
+                  {post.description?.trim() && (
+                    <div data-artx-community-description style={{ height: COMMUNITY_CARD_ROWS.descriptionHeight, overflow: "hidden", display: "flex", alignItems: "center" }}>
                       <p className="type-caption" style={{ color: subText, margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                         {post.description}
                       </p>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
                   {/* Metadata：共享标签行，单行 + 超出「…」 */}
                   <div style={{ marginBottom: "var(--space-sm)" }}>

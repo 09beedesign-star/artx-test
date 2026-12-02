@@ -88,5 +88,11 @@ describe("社区管理 · 作品管理卡片化", () => {
     expect(src).toContain('kind: "site" | "hot"');
     expect(src).toContain('"/api/community/posts?includeRemoved=true"');
     expect(src).toContain("describePost(post)");
+    const tab = postsTab();
+    expect(tab).toContain('aria-pressed={promotion === "site"}');
+    expect(tab).toContain('aria-pressed={promotion === "hot"}');
+    expect(tab).toContain('handleSetFlag(post, "site", promotion !== "site")');
+    expect(tab).toContain('handleSetFlag(post, "hot", promotion !== "hot")');
+    expect(tab).toContain("站点推荐与热门二选一，选择后自动替换");
   });
 });

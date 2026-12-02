@@ -1,6 +1,6 @@
 /**
  * 作品下架通知闭环 + 作品运营标记：真实 express 路由 + 真实状态迁移。
- * 只替换持久化层（内存 Map），鉴权、事务锁、权限中间件全部照生产执行。
+ * 只替换持久化层（内存 Map + 文档级事务锁模拟），鉴权、权限中间件执行生产代码。
  */
 import crypto from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -16,6 +16,8 @@ const persistence = vi.hoisted(() => ({
   locks: new Map<string, Promise<unknown>>(),
   active: 0,
   peak: 0,
+  postCommits: [] as { posts: Record<string, any>[] }[],
+  postOverlap: undefined as { ready: Promise<void>; release: () => void; entered: number } | undefined,
 }));
 
 vi.mock("./postgres-json-store", () => ({
@@ -30,6 +32,11 @@ vi.mock("./postgres-json-store", () => ({
       let unlock!: () => void;
       const held = new Promise<void>(resolve => { unlock = resolve; });
       persistence.locks.set(this.key, held);
+      if (this.key === "community-posts" && persistence.postOverlap) {
+        const overlap = persistence.postOverlap;
+        if (++overlap.entered === 2) overlap.release();
+        await overlap.ready;
+      }
       await previous;
       let draft = await this.load();
       let dirty = false;
@@ -41,7 +48,10 @@ vi.mock("./postgres-json-store", () => ({
           },
           save: async (data: any) => { draft = structuredClone(data); dirty = true; },
         });
-        if (dirty) persistence.documents.set(this.key, draft);
+        if (dirty) {
+          persistence.documents.set(this.key, draft);
+          if (this.key === "community-posts") persistence.postCommits.push(structuredClone(draft));
+        }
         return result;
       } finally {
         persistence.active--;
@@ -126,6 +136,8 @@ beforeEach(() => {
   persistence.documents.clear();
   persistence.locks.clear();
   persistence.active = persistence.peak = 0;
+  persistence.postCommits.length = 0;
+  persistence.postOverlap = undefined;
   const seeded = [user("admin", { role: "super_admin" }), user("artist"), user("other")];
   persistence.documents.set("auth-users", {
     users: seeded,
@@ -222,24 +234,124 @@ describe("艺术家端下架通知闭环", () => {
 });
 
 describe("作品运营标记（站点推荐 / 上热门）", () => {
-  it("两个标记独立切换，写入操作人与时间，取消一个不影响另一个", async () => {
+  const flags = {
+    site: ["siteRecommended", "siteRecommendedAt", "siteRecommendedBy"],
+    hot: ["hot", "hotAt", "hotBy"],
+  } as const;
+  const oldAt = "2026-01-01T00:00:00.000Z";
+  const flag = (kind: "site" | "hot", enabled: boolean) =>
+    request("POST", "/admin/posts/p1/flag", "admin", { kind, enabled });
+
+  function expectExclusive(post: Record<string, any>, selected: "site" | "hot") {
+    const [value, at, by] = flags[selected];
+    const [other, otherAt, otherBy] = flags[selected === "site" ? "hot" : "site"];
+    expect(post[value]).toBe(true);
+    expect(post[at]).toBe(post.updatedAt);
+    expect(new Date(post[at]).toISOString()).toBe(post[at]);
+    expect(post[by]).toBe("admin");
+    expect(post[other]).toBe(false);
+    expect(post[otherAt]).toBeUndefined();
+    expect(post[otherBy]).toBeUndefined();
+  }
+
+  it.each(["site", "hot"] as const)("从 %s 切到另一标记，同一提交互斥并清理旧时间与操作人", async first => {
     seedPost("p1");
-    const site = await request("POST", "/admin/posts/p1/flag", "admin", { kind: "site", enabled: true });
-    expect(site.status).toBe(200);
-    expect(site.body.post.siteRecommended).toBe(true);
-    expect(site.body.post.siteRecommendedBy).toBe("admin");
-    expect(typeof site.body.post.siteRecommendedAt).toBe("string");
+    const initial = await flag(first, true);
+    expect(initial.status).toBe(200);
+    expectExclusive(initial.body.post, first);
+    expectExclusive(postById("p1"), first);
 
-    const hot = await request("POST", "/admin/posts/p1/flag", "admin", { kind: "hot", enabled: true });
-    expect(hot.status).toBe(200);
-    expect(hot.body.post.hot).toBe(true);
-    expect(hot.body.post.siteRecommended).toBe(true);
+    const next = first === "site" ? "hot" : "site";
+    const switched = await flag(next, true);
+    expect(switched.status).toBe(200);
+    expectExclusive(switched.body.post, next);
+    expectExclusive(postById("p1"), next);
+    expect(persistence.postCommits).toHaveLength(2);
+    expectExclusive(persistence.postCommits[0].posts[0], first);
+    expectExclusive(persistence.postCommits[1].posts[0], next);
+    expect((await request("GET", "/posts")).body).toEqual([switched.body.post]);
+    expect(JSON.parse(JSON.stringify(postById("p1")))).toEqual(switched.body.post);
+  });
 
-    const off = await request("POST", "/admin/posts/p1/flag", "admin", { kind: "site", enabled: false });
+  it.each([
+    ["site", false], ["site", true], ["hot", false], ["hot", true],
+  ] as const)("取消 %s 时保留另一项状态（%s）及其原始时间和操作人", async (kind, otherEnabled) => {
+    const [value, at, by] = flags[kind];
+    const [other, otherAt, otherBy] = flags[kind === "site" ? "hot" : "site"];
+    seedPost("p1", {
+      [value]: !otherEnabled, [at]: oldAt, [by]: "旧操作人",
+      [other]: otherEnabled,
+      ...(otherEnabled ? { [otherAt]: oldAt, [otherBy]: "另一操作人" } : {}),
+    });
+    const off = await flag(kind, false);
     expect(off.status).toBe(200);
-    expect(off.body.post.siteRecommended).toBe(false);
-    expect(off.body.post.hot).toBe(true);
-    expect(postById("p1").hot).toBe(true);
+    for (const post of [off.body.post, postById("p1")]) {
+      expect(post[value]).toBe(false);
+      expect(post[at]).toBeUndefined();
+      expect(post[by]).toBeUndefined();
+      expect(post[other]).toBe(otherEnabled);
+      expect(post[otherAt]).toBe(otherEnabled ? oldAt : undefined);
+      expect(post[otherBy]).toBe(otherEnabled ? "另一操作人" : undefined);
+    }
+    expect(persistence.postCommits).toHaveLength(1);
+    expect(JSON.parse(JSON.stringify(postById("p1")))).toEqual(off.body.post);
+    expect((await request("GET", "/posts")).body).toEqual([off.body.post]);
+  });
+
+  it.each([
+    ["site", true], ["hot", true], ["site", false], ["hot", false],
+  ] as const)("历史双 true 通过 %s=%s 操作收敛并持久化", async (kind, enabled) => {
+    seedPost("p1", {
+      siteRecommended: true, siteRecommendedAt: oldAt, siteRecommendedBy: "旧推荐人",
+      hot: true, hotAt: oldAt, hotBy: "旧热门人",
+    });
+    const result = await flag(kind, enabled);
+    expect(result.status).toBe(200);
+    const selected = enabled ? kind : kind === "site" ? "hot" : "site";
+    const [value, at, by] = flags[selected];
+    const [other, otherAt, otherBy] = flags[selected === "site" ? "hot" : "site"];
+    for (const post of [result.body.post, postById("p1"), persistence.postCommits[0].posts[0]]) {
+      expect(post[value]).toBe(true);
+      expect(post[at]).toBe(enabled ? post.updatedAt : oldAt);
+      expect(post[by]).toBe(enabled ? "admin" : selected === "site" ? "旧推荐人" : "旧热门人");
+      expect(post[other]).toBe(false);
+      expect(post[otherAt]).toBeUndefined();
+      expect(post[otherBy]).toBeUndefined();
+    }
+    expect(persistence.postCommits).toHaveLength(1);
+    expect(JSON.parse(JSON.stringify(postById("p1")))).toEqual(result.body.post);
+    expect((await request("GET", "/posts")).body).toEqual([result.body.post]);
+  });
+
+  it.each(["site", "hot"] as const)("多请求并发从 %s 开始交替开启，每个提交和最终持久化状态都不能双 true", async first => {
+    seedPost("p1", {
+      siteRecommended: true, siteRecommendedAt: oldAt, siteRecommendedBy: "旧推荐人",
+      hot: true, hotAt: oldAt, hotBy: "旧热门人",
+    });
+    const untouched = seedPost("p2", { title: "不应被覆盖的作品" });
+    // 门闩保证至少两个 HTTP 请求同时抵达事务入口，不靠网络调度碰巧重叠。
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    persistence.postOverlap = { ready, release, entered: 0 };
+    const kinds = Array.from({ length: 32 }, (_, i) => i % 2 === 0 ? first : first === "site" ? "hot" : "site");
+    const results = await Promise.all(kinds.map(kind => flag(kind, true)));
+    results.forEach((result, i) => {
+      expect(result.status).toBe(200);
+      expectExclusive(result.body.post, kinds[i]);
+    });
+    expect(persistence.peak).toBeGreaterThan(1);
+    expect(persistence.postCommits).toHaveLength(kinds.length);
+    for (const commit of persistence.postCommits) {
+      const post = commit.posts.find(item => item.id === "p1")!;
+      expectExclusive(post, post.siteRecommended ? "site" : "hot");
+      expect(commit.posts.find(item => item.id === "p2")).toEqual(untouched);
+    }
+    const final = postById("p1");
+    expectExclusive(final, final.siteRecommended ? "site" : "hot");
+    expect(final).toEqual(persistence.postCommits.at(-1)!.posts.find(item => item.id === "p1"));
+    expect(postById("p2")).toEqual(untouched);
+    expect((await request("GET", "/posts")).body.find((item: { id: string }) => item.id === "p1"))
+      .toEqual(JSON.parse(JSON.stringify(final)));
   });
 
   it("匿名 / 非超管 / 非法参数 / 不存在作品一律拒绝且不写库", async () => {

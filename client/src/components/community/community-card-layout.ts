@@ -3,7 +3,7 @@
  *
  * 2026-12-01：原卡片/详情各自内联四枚标签，padding 2px 6px + 继承字号，
  * 数量不同会把内容区撑成不同高度。这里统一：
- * - 标签尺寸大幅压缩（字号 9px、padding 1px 4px，较原来缩小约 65%~70%）；
+ * - 标签基于紧凑版放大 20%，提升可读性；
  * - 单行 nowrap + 固定行高，超出按可用宽度用「…」替代；
  * - 卡片内容区每行固定高度，标签数量不再影响卡片内部布局。
  */
@@ -39,11 +39,11 @@ export interface CommunityBadgeGeometry {
 
 /** 缩小后的标签尺寸口径；测试与渲染都从这里读，避免两处漂移。 */
 export const COMMUNITY_BADGE_GEOMETRY: CommunityBadgeGeometry = {
-  fontSize: 9,
-  horizontalPadding: 4,
-  gap: 4,
-  rowHeight: 18,
-  ellipsisWidth: 12,
+  fontSize: 10.8,
+  horizontalPadding: 4.8,
+  gap: 4.8,
+  rowHeight: 21.6,
+  ellipsisWidth: 14.4,
 };
 
 const BADGE_FLAGS: ReadonlyArray<{ key: keyof CommunityBadgeSource; index: number }> = [
@@ -103,7 +103,17 @@ export function fitCommunityBadges(
   return { visible, truncated: false };
 }
 
-/** 卡片内容区固定行高：标签数量变化不再改变卡片高度。 */
+export interface CommunityPromotionSource {
+  siteRecommended?: boolean;
+  hot?: boolean;
+}
+
+/** 旧数据若同时带两项，统一只展示站点推荐；下次后台选择由服务端收敛。 */
+export function getCommunityPromotion(post: CommunityPromotionSource): "site" | "hot" | null {
+  return post.siteRecommended ? "site" : post.hot ? "hot" : null;
+}
+
+/** 有内容的行保持固定行高，空标题/描述不再预留空白。 */
 export const COMMUNITY_CARD_ROWS = {
   titleHeight: 20,
   descriptionHeight: 18,

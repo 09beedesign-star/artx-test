@@ -19,7 +19,7 @@ const response = (data: unknown, status = 200) => ({
 });
 const artist = { isArtist: true, isSuperAdmin: false, emergencySwitch: false };
 
-function mount(initialUser: User = { id: "artist-a" }, search = "") {
+function mount(initialUser: User = { id: "artist-a" }, search = "", posts: any[] = []) {
   const slots: any[] = [];
   let cursor = 0;
   let user = initialUser;
@@ -53,7 +53,7 @@ function mount(initialUser: User = { id: "artist-a" }, search = "") {
       removeEventListener: (name: string) => listeners.delete(name),
     },
     fetch: (url: string, options: any) => {
-      if (url === "/api/community/posts") { postRequests++; return Promise.resolve(response([])); }
+      if (url === "/api/community/posts") { postRequests++; return Promise.resolve(response(posts)); }
       if (url !== "/api/community/settings") throw new Error(`未模拟的请求：${url}`);
       const request = { ...deferred(), userId: user?.id, options };
       requests.push(request);
@@ -88,7 +88,7 @@ function mount(initialUser: User = { id: "artist-a" }, search = "") {
       if (id === "wouter") return { useLocation: () => ["/community", () => {}] };
       if (id === "@/components/community/UploadDialog") return { default: "UploadDialog" };
       if (id === "@/components/community/PostDetailModal") return { default: "PostDetailModal" };
-      if (id === "@/components/community/CommunityBadges") return { default: "CommunityBadges" };
+      if (id === "@/components/community/CommunityBadges") return { default: "CommunityBadges", CommunityPromotionBadge: "CommunityPromotionBadge" };
       if (id === "@/components/community/community-card-layout") return { COMMUNITY_CARD_ROWS: { titleHeight: 20, descriptionHeight: 18, badgeRowHeight: 18, actionsHeight: 24, authorHeight: 20, buttonHeight: 44 } };
       if (id === "@/lib/inspiration-same-style") return { applyInspirationSameStyle: async () => {} };
       throw new Error(`未模拟的依赖：${id}`);
@@ -99,11 +99,12 @@ function mount(initialUser: User = { id: "artist-a" }, search = "") {
     tree = exported.default();
     pendingEffects.splice(0).forEach(effect => effect());
   };
-  const elements = (root: any = tree): Element[] => {
+  const visitElements = (root: any): Element[] => {
     if (!root || typeof root !== "object") return [];
-    if (Array.isArray(root)) return root.flatMap(elements);
-    return [root, ...elements(root.props?.children ?? null)];
+    if (Array.isArray(root)) return root.flatMap(child => visitElements(child));
+    return [root, ...visitElements(root.props?.children)];
   };
+  const elements = (root: any = tree): Element[] => visitElements(root);
   const button = () => elements().find(node => node.type === "button" && elements(node).some(child => child.type === "Upload"));
   const dialog = () => elements().find(node => node.type === "UploadDialog")!;
   const flush = async () => {
@@ -112,7 +113,7 @@ function mount(initialUser: User = { id: "artist-a" }, search = "") {
   };
   render();
   return {
-    requests, replaced, location, render, flush, button, dialog,
+    requests, replaced, location, render, flush, button, dialog, elements,
     click: () => button()!.props.onClick(),
     text: () => elements().flatMap(node => typeof node.props.children === "string" ? [node.props.children] : []).join(" "),
     switchUser: (next: User) => { user = next; render(); },
@@ -124,6 +125,26 @@ function mount(initialUser: User = { id: "artist-a" }, search = "") {
     postRequests: () => postRequests,
   };
 }
+
+describe("社区卡片紧凑布局", () => {
+  it.each([undefined, "", "   "])("空标题/描述 %s 不产生占位节点，推广信息透传到图片角标", async value => {
+    const view = mount(null, "", [{ id: "p", title: value, description: value, siteRecommended: true }]);
+    await view.flush();
+    expect(view.elements().filter(node => node.props["data-artx-community-title"] !== undefined || node.props["data-artx-community-description"] !== undefined)).toHaveLength(0);
+    const badge = view.elements().find(node => node.type === "CommunityPromotionBadge");
+    expect(badge?.props.post.siteRecommended).toBe(true);
+    view.unmount();
+  });
+  it("有标题/描述时仍展示真实内容", async () => {
+    const view = mount(null, "", [{ id: "p", title: "作品标题", description: "创作描述" }]);
+    await view.flush();
+    expect(view.elements().filter(node => node.props["data-artx-community-title"] !== undefined)).toHaveLength(1);
+    expect(view.elements().filter(node => node.props["data-artx-community-description"] !== undefined)).toHaveLength(1);
+    expect(view.text()).toContain("作品标题");
+    expect(view.text()).toContain("创作描述");
+    view.unmount();
+  });
+});
 
 describe("社区上传入口实时权限检查", () => {
   it("初次 settings 延迟期间点击仍重新读取，以本次结果放行且旧轮询不能覆盖", async () => {

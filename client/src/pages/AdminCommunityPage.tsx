@@ -9,6 +9,8 @@ import { useTheme } from "@/contexts/ThemeContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { Shield, AlertCircle, CheckCircle2, Power, Bell, Star, Flame, EyeOff } from "lucide-react";
 import { BG_GLOW } from "@/lib/workspace-data";
+import { CommunityPromotionBadge } from "@/components/community/CommunityBadges";
+import { getCommunityPromotion } from "@/components/community/community-card-layout";
 
 interface Post {
   id: string;
@@ -39,8 +41,8 @@ function describePost(post: Post): string {
   if (post.status === "removed") {
     return `已下架 · 原因：${post.removedReason || "违反社区公约"}`;
   }
-  const marks = [post.siteRecommended && "站点推荐", post.hot && "热门"].filter(Boolean) as string[];
-  return marks.length ? `展示中 · ${marks.join(" · ")}` : "展示中 · 未推荐";
+  const promotion = getCommunityPromotion(post);
+  return promotion === "site" ? "展示中 · 站点推荐" : promotion === "hot" ? "展示中 · 热门" : "展示中 · 未推荐";
 }
 
 type InvitationStatus = "pending" | "accepted" | "granted" | "declined" | "revoked";
@@ -510,7 +512,7 @@ export default function AdminCommunityPage() {
             <div style={{ background: cardBg, borderRadius: "var(--radius-lg)", padding: "var(--space-lg)", border: `1px solid ${border}` }}>
               <div style={{ display: "flex", alignItems: "baseline", gap: "var(--space-sm)", marginBottom: "var(--space-md)", flexWrap: "wrap" }}>
                 <h2 className="type-headline" style={{ color: text }}>作品管理</h2>
-                <span className="type-caption" style={{ color: subText }}>共 {posts.length} 个作品 · 卡片式，一行最多 5 个</span>
+                <span className="type-caption" style={{ color: subText }}>共 {posts.length} 个作品 · 一行最多 5 个 · 站点推荐与热门二选一，选择后自动替换</span>
               </div>
               {posts.length === 0 ? (
                 <p className="type-body" style={{ color: subText }}>暂无作品</p>
@@ -519,6 +521,7 @@ export default function AdminCommunityPage() {
                   {posts.map(post => {
                     const removed = post.status === "removed";
                     const busy = flagBusyId === post.id;
+                    const promotion = getCommunityPromotion(post);
                     return (
                       <div
                         key={post.id}
@@ -527,7 +530,8 @@ export default function AdminCommunityPage() {
                       >
                         <div style={{ position: "relative", aspectRatio: "4 / 3", background: inputBg, overflow: "hidden" }}>
                           <img src={post.imageUrl} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
-                          <span className="type-caption" style={{ position: "absolute", left: 8, top: 8, padding: "2px 8px", borderRadius: "var(--radius-xs)", background: removed ? "rgba(239,68,68,0.92)" : "rgba(34,197,94,0.92)", color: "#fff" }}>
+                          <CommunityPromotionBadge post={post} />
+                          <span className="type-caption" style={{ position: "absolute", right: 8, top: 8, padding: "2px 8px", borderRadius: "var(--radius-xs)", background: removed ? "rgba(239,68,68,0.92)" : "rgba(34,197,94,0.92)", color: "#fff" }}>
                             {removed ? "已下架" : "正常"}
                           </span>
                         </div>
@@ -558,22 +562,26 @@ export default function AdminCommunityPage() {
                               <button
                                 type="button"
                                 data-artx-admin-site=""
+                                aria-pressed={promotion === "site"}
+                                title="与热门二选一，选中后自动替换热门"
                                 disabled={busy || removed}
-                                onClick={() => { void handleSetFlag(post, "site", !post.siteRecommended); }}
+                                onClick={() => { void handleSetFlag(post, "site", promotion !== "site"); }}
                                 className="type-caption"
-                                style={{ ...cardButtonBase, background: post.siteRecommended ? "rgba(34,197,94,0.18)" : "transparent", color: post.siteRecommended ? "#22c55e" : subText, border: `1px solid ${border}`, cursor: busy || removed ? "not-allowed" : "pointer" }}
+                                style={{ ...cardButtonBase, background: promotion === "site" ? "rgba(34,197,94,0.18)" : "transparent", color: promotion === "site" ? "#22c55e" : subText, border: `1px solid ${border}`, cursor: busy || removed ? "not-allowed" : "pointer" }}
                               >
-                                <Star size={12} /> {post.siteRecommended ? "取消推荐" : "站点推荐"}
+                                <Star size={12} /> {promotion === "site" ? "取消推荐" : "站点推荐"}
                               </button>
                               <button
                                 type="button"
                                 data-artx-admin-hot=""
+                                aria-pressed={promotion === "hot"}
+                                title="与站点推荐二选一，选中后自动替换站点推荐"
                                 disabled={busy || removed}
-                                onClick={() => { void handleSetFlag(post, "hot", !post.hot); }}
+                                onClick={() => { void handleSetFlag(post, "hot", promotion !== "hot"); }}
                                 className="type-caption"
-                                style={{ ...cardButtonBase, background: post.hot ? "rgba(249,115,22,0.18)" : "transparent", color: post.hot ? "#f97316" : subText, border: `1px solid ${border}`, cursor: busy || removed ? "not-allowed" : "pointer" }}
+                                style={{ ...cardButtonBase, background: promotion === "hot" ? "rgba(249,115,22,0.18)" : "transparent", color: promotion === "hot" ? "#f97316" : subText, border: `1px solid ${border}`, cursor: busy || removed ? "not-allowed" : "pointer" }}
                               >
-                                <Flame size={12} /> {post.hot ? "取消热门" : "上热门"}
+                                <Flame size={12} /> {promotion === "hot" ? "取消热门" : "上热门"}
                               </button>
                             </div>
                           </div>

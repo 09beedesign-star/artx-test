@@ -222,7 +222,7 @@ export async function closeRemovalNotice(
   });
 }
 
-/** 超管切换「站点推荐 / 上热门」，两个标记彼此独立、可同时存在。 */
+/** 超管切换「站点推荐 / 上热门」；开启时互斥，取消时保留另一项。 */
 export async function setPostFlag(
   postId: string,
   kind: "site" | "hot",
@@ -239,10 +239,20 @@ export async function setPostFlag(
       post.siteRecommended = enabled;
       post.siteRecommendedAt = enabled ? now : undefined;
       post.siteRecommendedBy = enabled ? actorId : undefined;
+      if (enabled) {
+        post.hot = false;
+        delete post.hotAt;
+        delete post.hotBy;
+      }
     } else {
       post.hot = enabled;
       post.hotAt = enabled ? now : undefined;
       post.hotBy = enabled ? actorId : undefined;
+      if (enabled) {
+        post.siteRecommended = false;
+        delete post.siteRecommendedAt;
+        delete post.siteRecommendedBy;
+      }
     }
     post.updatedAt = now;
     await tx.save({ posts });

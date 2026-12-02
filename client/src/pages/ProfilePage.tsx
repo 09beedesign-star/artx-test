@@ -8,6 +8,7 @@ import { Camera, Heart, KeyRound, LogOut, Mail, MapPin, Pencil, Sparkles, Star, 
 import { useLocation } from "wouter";
 import { InspirationCard } from "@/components/inspiration/InspirationCard";
 import UploadDialog from "@/components/community/UploadDialog";
+import { CommunityPromotionBadge } from "@/components/community/CommunityBadges";
 import { InspirationReactionButton } from "@/components/inspiration/InspirationReactionButton";
 import { useInspirationReactions } from "@/hooks/useInspirationReactions";
 import type { InspirationReactionItem } from "@/lib/inspiration-reactions";
@@ -730,6 +731,7 @@ export default function ProfilePage() {
                           alt={post.title || "作品"} 
                           className="w-full h-full object-cover"
                         />
+                        <CommunityPromotionBadge post={post} />
                       </div>
                       <div className="p-4">
                         {post.title && (

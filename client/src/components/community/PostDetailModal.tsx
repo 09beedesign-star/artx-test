@@ -6,7 +6,7 @@ import { X, MessageSquare, Copy } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { communityAuthHeaders } from "@/lib/community-client";
 import type { CommunityPost } from "@/pages/CommunityPage";
-import CommunityBadges from "@/components/community/CommunityBadges";
+import CommunityBadges, { CommunityPromotionBadge } from "@/components/community/CommunityBadges";
 
 interface Comment {
   id: string;
@@ -248,6 +248,7 @@ export default function PostDetailModal({
                   objectFit: "cover",
                 }}
               />
+              <CommunityPromotionBadge post={post} />
             </div>
             {post.description && (
               <div>
