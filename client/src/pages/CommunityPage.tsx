@@ -294,8 +294,11 @@ export default function CommunityPage() {
             {posts.map(post => (
               <div
                 key={post.id}
+                data-artx-community-card={post.id}
                 onClick={() => handlePostClick(post)}
                 style={{
+                  display: "flex",
+                  flexDirection: "column",
                   background: cardBg,
                   borderRadius: "var(--radius-lg)",
                   overflow: "hidden",
@@ -316,7 +319,7 @@ export default function CommunityPage() {
               >
                 {/* Image */}
                 <div 
-                  style={{ position: "relative", paddingTop: "100%", background: "#f5f5f5" }}
+                  style={{ position: "relative", paddingTop: "100%", flexShrink: 0, background: "#f5f5f5" }}
                 >
                   <img
                     src={post.imageUrl}
@@ -326,8 +329,8 @@ export default function CommunityPage() {
                   <CommunityPromotionBadge post={post} />
                 </div>
                 
-                {/* Content：每行固定高度，标签数量不影响卡片内部布局 */}
-                <div data-artx-community-card-content style={{ padding: "12px var(--space-md)", display: "flex", flexDirection: "column" }}>
+                {/* 空文本不占位；剩余空间放在底部操作区上方，确保按钮始终贴底。 */}
+                <div data-artx-community-card-content style={{ padding: "12px var(--space-md)", display: "flex", flexDirection: "column", flex: 1 }}>
                   {post.title?.trim() && (
                     <div data-artx-community-title style={{ height: COMMUNITY_CARD_ROWS.titleHeight, overflow: "hidden", display: "flex", alignItems: "center" }}>
                       <h3 className="type-body-strong" style={{ color: text, margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{post.title}</h3>
@@ -370,35 +373,37 @@ export default function CommunityPage() {
                     </button>
                   </div>
 
-                  {/* Author */}
-                  <div style={{ marginTop: "var(--space-sm)", paddingTop: "var(--space-sm)", borderTop: `1px solid ${border}`, height: COMMUNITY_CARD_ROWS.authorHeight + 12, boxSizing: "border-box" }}>
-                    <p className="type-micro" style={{ color: subText, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>by {post.username}</p>
-                  </div>
+                  <div data-artx-community-card-footer style={{ marginTop: "auto", paddingTop: "var(--space-sm)", flexShrink: 0 }}>
+                    {/* Author */}
+                    <div style={{ paddingTop: "var(--space-sm)", borderTop: `1px solid ${border}`, height: COMMUNITY_CARD_ROWS.authorHeight + 12, boxSizing: "border-box" }}>
+                      <p className="type-micro" style={{ color: subText, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>by {post.username}</p>
+                    </div>
 
-                  {/* Persistent "一键复刻" Button */}
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleCardSameStyle(post);
-                    }}
-                    disabled={applyingSameStyle}
-                    className="type-body-strong"
-                    style={{
-                      width: "100%",
-                      minHeight: COMMUNITY_CARD_ROWS.buttonHeight,
-                      padding: "var(--space-sm)",
-                      marginTop: "var(--space-md)",
-                      background: applyingSameStyle ? "#999" : "#161616",
-                      color: "#ffffff",
-                      border: "none",
-                      borderRadius: "var(--radius-md)",
-                      cursor: applyingSameStyle ? "not-allowed" : "pointer",
-                      transition: "background 0.2s ease",
-                      opacity: applyingSameStyle ? 0.6 : 1,
-                    }}
-                  >
-                    {applyingSameStyle ? "处理中..." : "一键复刻"}
-                  </button>
+                    {/* Persistent "一键复刻" Button */}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleCardSameStyle(post);
+                      }}
+                      disabled={applyingSameStyle}
+                      className="type-body-strong"
+                      style={{
+                        width: "100%",
+                        minHeight: COMMUNITY_CARD_ROWS.buttonHeight,
+                        padding: "var(--space-sm)",
+                        marginTop: "var(--space-md)",
+                        background: applyingSameStyle ? "#999" : "#161616",
+                        color: "#ffffff",
+                        border: "none",
+                        borderRadius: "var(--radius-md)",
+                        cursor: applyingSameStyle ? "not-allowed" : "pointer",
+                        transition: "background 0.2s ease",
+                        opacity: applyingSameStyle ? 0.6 : 1,
+                      }}
+                    >
+                      {applyingSameStyle ? "处理中..." : "一键复刻"}
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}

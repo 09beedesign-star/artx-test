@@ -135,6 +135,32 @@ describe("社区卡片紧凑布局", () => {
     expect(badge?.props.post.siteRecommended).toBe(true);
     view.unmount();
   });
+  it("不同标题/描述组合共用纵向伸展卡片，作者和复刻按钮固定在底部操作区", async () => {
+    const variants = [
+      { id: "empty" },
+      { id: "title", title: "只有标题" },
+      { id: "description", description: "只有描述" },
+      { id: "both", title: "作品标题", description: "创作描述" },
+      { id: "spaces", title: "   ", description: "   " },
+    ];
+    const view = mount(null, "", variants);
+    await view.flush();
+    const cards = view.elements().filter(node => node.props["data-artx-community-card"] !== undefined);
+    expect(cards).toHaveLength(variants.length);
+    for (const card of cards) {
+      expect(card.props.style).toMatchObject({ display: "flex", flexDirection: "column" });
+      const content = view.elements(card).find(node => node.props["data-artx-community-card-content"] !== undefined)!;
+      expect(content.props.style).toMatchObject({ display: "flex", flexDirection: "column", flex: 1 });
+      const footer = view.elements(content).find(node => node.props["data-artx-community-card-footer"] !== undefined)!;
+      expect(footer.props.style).toMatchObject({ marginTop: "auto", flexShrink: 0 });
+      const button = view.elements(footer).find(node => node.type === "button")!;
+      expect(button.props.children).toBe("一键复刻");
+      expect(content.props.children.at(-1)).toBe(footer);
+      expect(footer.props.children.at(-1)).toBe(button);
+      expect(button.props.style.minHeight).toBe(44);
+    }
+    view.unmount();
+  });
   it("有标题/描述时仍展示真实内容", async () => {
     const view = mount(null, "", [{ id: "p", title: "作品标题", description: "创作描述" }]);
     await view.flush();
