@@ -16,14 +16,27 @@ const persistence = vi.hoisted(() => ({
   active: 0,
   peak: 0,
   events: [] as string[],
+  pausePostRead: undefined as { entered: () => void; waiting: Promise<void> } | undefined,
+  postTransactions: 0,
+  unlockedPostWrites: 0,
 }));
 
 // 仅替换持久化：真实路由、状态机、auth 写锁和会话验证均执行。
 vi.mock("./postgres-json-store", () => ({
   PostgresJsonDocumentStore: class {
     constructor(_url: string, private key: string) {}
-    async load() { return structuredClone(persistence.documents.get(this.key) ?? null); }
+    async load() {
+      const snapshot = structuredClone(persistence.documents.get(this.key) ?? null);
+      if (this.key === "community-posts" && persistence.pausePostRead) {
+        const gate = persistence.pausePostRead;
+        persistence.pausePostRead = undefined;
+        gate.entered();
+        await gate.waiting;
+      }
+      return snapshot;
+    }
     async save(data: unknown) {
+      if (this.key === "community-posts") persistence.unlockedPostWrites++;
       persistence.events.push(`save:${this.key}`);
       if (persistence.failSave === this.key) {
         persistence.failSave = "";
@@ -32,41 +45,62 @@ vi.mock("./postgres-json-store", () => ({
       persistence.documents.set(this.key, structuredClone(data));
     }
     async transaction(fn: (tx: any) => Promise<unknown>) {
+      return this.transactionDocuments([this.key], tx => fn({
+        load: () => tx.load(this.key), save: (data: unknown) => tx.save(this.key, data),
+      }));
+    }
+    async transactionDocuments(keys: readonly string[], fn: (tx: any) => Promise<unknown>) {
       persistence.active++;
       persistence.peak = Math.max(persistence.peak, persistence.active);
-      const previous = persistence.locks.get(this.key) ?? Promise.resolve();
-      let unlock!: () => void;
-      const held = new Promise<void>(resolve => { unlock = resolve; });
-      persistence.locks.set(this.key, held);
-      await previous;
-      let draft = await this.load();
-      let dirty = false;
+      const allowed = [...new Set(keys)].sort();
+      const unlocks: (() => void)[] = [];
+      const drafts = new Map<string, unknown>();
+      const assertAllowed = (key: string) => {
+        if (!allowed.includes(key)) throw new Error(`事务未锁定文档：${key}`);
+      };
       try {
+        for (const key of allowed) {
+          const previous = persistence.locks.get(key) ?? Promise.resolve();
+          let unlock!: () => void;
+          persistence.locks.set(key, new Promise<void>(resolve => { unlock = resolve; }));
+          await previous;
+          unlocks.push(unlock);
+          persistence.events.push(`begin:${key}`);
+          if (key === "community-posts") persistence.postTransactions++;
+        }
         const result = await fn({
-          load: async () => {
+          load: async (key: string) => {
+            assertAllowed(key);
             await new Promise<void>(resolve => setImmediate(resolve));
-            return structuredClone(draft);
+            const snapshot = structuredClone(drafts.has(key) ? drafts.get(key) : persistence.documents.get(key) ?? null);
+            if (key === "community-posts" && persistence.pausePostRead) {
+              const gate = persistence.pausePostRead;
+              persistence.pausePostRead = undefined;
+              gate.entered();
+              await gate.waiting;
+            }
+            return snapshot;
           },
-          save: async (data: any) => {
-            persistence.events.push(`save:${this.key}`);
-            if (persistence.failSave === this.key) {
+          save: async (key: string, data: unknown) => {
+            assertAllowed(key);
+            persistence.events.push(`save:${key}`);
+            if (persistence.failSave === key) {
               persistence.failSave = "";
               throw new Error("模拟数据库写入失败");
             }
-            draft = structuredClone(data);
-            dirty = true;
+            drafts.set(key, structuredClone(data));
           },
         });
-        if (persistence.failCommit === this.key) {
+        if (allowed.includes(persistence.failCommit)) {
           persistence.failCommit = "";
           throw new Error("模拟数据库提交失败");
         }
-        if (dirty) persistence.documents.set(this.key, draft);
-        persistence.events.push(`commit:${this.key}`);
+        for (const [key, data] of drafts) persistence.documents.set(key, data);
+        for (const key of allowed) persistence.events.push(`commit:${key}`);
         return result;
       } finally {
         persistence.active--;
-        unlock();
+        for (const unlock of unlocks.reverse()) unlock();
       }
     }
   },
@@ -175,6 +209,9 @@ beforeEach(() => {
   persistence.failSave = persistence.failCommit = "";
   persistence.active = persistence.peak = 0;
   persistence.events = [];
+  persistence.pausePostRead = undefined;
+  persistence.postTransactions = 0;
+  persistence.unlockedPostWrites = 0;
   const seeded = [user("admin", { role: "super_admin" }), user("artist"), user("other"),
     user("special", { username: "09beedesign@gmail.com", role: "viewer" }),
     user("disabled-admin", { role: "super_admin", status: "disabled" })];
@@ -582,6 +619,370 @@ describe("艺术家上传真实 multipart HTTP 边界", () => {
     expect(await uploadPost()).toEqual({ status: 500, body: { error: "服务器错误" } });
     expect(await uploadedFiles()).toEqual(filesBefore);
     expect(await store.listPosts({})).toEqual([]);
+  });
+});
+
+const editFields = () => ({
+  title: "  编辑标题  ", description: "  编辑描述  ", prompt: "  编辑提示词  ",
+  tags: ["平面设计", " 空间设计 ", "平面设计"], creativeProcess: "  独立创作思路  ",
+  isAiGenerated: false, isOriginal: true, isOpenSource: false, allowCommercialUse: true,
+});
+async function editMultipart(id: string, token = "artist", fields: Record<string, unknown> = editFields(), image: "png" | "txt" | "large" | "extra" | false = "png") {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.set(key, Array.isArray(value) ? JSON.stringify(value) : String(value));
+  if (image) form.set("image", new Blob([image === "large" ? Buffer.alloc(10 * 1024 * 1024 + 1) : imageBytes], {
+    type: image === "txt" ? "text/plain" : "image/png",
+  }), image === "txt" ? "invalid.txt" : "edited.png");
+  if (image === "extra") form.append("image", new Blob([imageBytes], { type: "image/png" }), "extra.png");
+  const response = await fetch(`${origin}/api/community/posts/${id}`, {
+    method: "PATCH", headers: token ? { authorization: `Bearer ${token}` } : {}, body: form,
+  });
+  return { status: response.status, body: await response.json() };
+}
+async function ownPost(extra: Record<string, unknown> = {}) {
+  target().communityRole = "artist";
+  return store.createPost({
+    userId: "artist", username: target().username, imageUrl: "/uploads/community/old.png",
+    title: "旧标题", description: "历史描述不迁移", prompt: "旧提示词", tags: ["平面设计"],
+    isAiGenerated: true, isOriginal: false, isOpenSource: true, allowCommercialUse: false,
+    disclaimerAccepted: true, disclaimerAcceptedAt: "2026-01-01T00:00:00.000Z", status: "active", ...extra,
+  });
+}
+
+describe("本人作品编辑删除真实 HTTP", () => {
+  it("JSON 全字段编辑仅修改白名单，无图片保持原图，历史描述不复制为创作思路", async () => {
+    const post = await ownPost({ siteRecommended: true, siteRecommendedBy: "admin", hot: false });
+    const { creativeProcess: _unused, ...fields } = editFields();
+    const result = await request("PATCH", `/posts/${post.id}`, "artist", {
+      ...fields, userId: "other", username: "伪造", status: "removed", imageUrl: "/forged.png",
+      siteRecommended: false, hot: true, likes: 999, ownerDeletedAt: "伪造", disclaimerAccepted: false,
+    });
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({
+      ...post, title: "编辑标题", description: "编辑描述", prompt: "编辑提示词", tags: ["平面设计", "空间设计"],
+      isAiGenerated: false, isOriginal: true, isOpenSource: false, allowCommercialUse: true, updatedAt: expect.any(String),
+    });
+    expect(result.body.creativeProcess).toBeUndefined();
+    expect(result.body.ownerDeletedAt).toBeUndefined();
+    expect(await store.getPost(post.id)).toEqual(result.body);
+    const next = await request("PATCH", `/posts/${post.id}`, "artist", editFields());
+    expect(next.body.creativeProcess).toBe("独立创作思路");
+    const cleared = await request("PATCH", `/posts/${post.id}`, "artist", { ...editFields(), creativeProcess: "", prompt: "" });
+    expect(cleared.body).toMatchObject({ creativeProcess: "", prompt: "", description: "编辑描述" });
+  });
+
+  it("真实 multipart 换图后新旧文件均保留，创作思路与四声明独立保存", async () => {
+    await grantArtistViaHttp();
+    const uploaded = await uploadPost("artist", { ...uploadFields(), creativeProcess: "初始思路" });
+    expect(uploaded.body.creativeProcess).toBe("初始思路");
+    const before = await uploadedFiles();
+    const result = await editMultipart(uploaded.body.id);
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ creativeProcess: "独立创作思路", description: "编辑描述", isAiGenerated: false, isOriginal: true, isOpenSource: false, allowCommercialUse: true });
+    expect(result.body.imageUrl).not.toBe(uploaded.body.imageUrl);
+    const newPath = path.join(uploadsRoot, "community", path.basename(result.body.imageUrl));
+    expect(await uploadedFiles()).toEqual([...before, newPath].sort());
+    expect(await readFile(newPath)).toEqual(imageBytes);
+    const noImage = await editMultipart(uploaded.body.id, "artist", editFields(), false);
+    expect(noImage.body.imageUrl).toBe(result.body.imageUrl);
+  });
+
+  it.each(["", "invalid-session", "other", "admin"])("%s 不可编辑他人作品，上传文件不残留", async token => {
+    const post = await ownPost();
+    users().find(u => u.id === "other")!.communityRole = "artist";
+    const before = await uploadedFiles();
+    const result = await editMultipart(post.id, token);
+    expect(result.status).toBe(!token || token === "invalid-session" ? 401 : 404);
+    expect(await store.getPost(post.id)).toEqual(post);
+    expect(await uploadedFiles()).toEqual(before);
+  });
+
+  it.each(["撤权", "冻结", "停用", "应急"])("%s 后本人不能编辑，拒绝发生在上传前", async state => {
+    const post = await ownPost();
+    if (state === "撤权") delete target().communityRole;
+    if (state === "冻结") target().communityStatus = "frozen";
+    if (state === "停用") target().status = "disabled";
+    if (state === "应急") await store.setEmergencySwitch(true, "admin");
+    const before = await uploadedFiles();
+    expect((await editMultipart(post.id)).status).toBe(state === "应急" ? 503 : 403);
+    expect(await uploadedFiles()).toEqual(before);
+  });
+
+  it.each([
+    { title: " " }, { title: "x".repeat(201) }, { description: {} }, { description: "x".repeat(10001) },
+    { creativeProcess: [] }, { creativeProcess: "x".repeat(10001) }, { prompt: {} }, { prompt: "x".repeat(20001) },
+    { tags: [] }, { tags: "invalid" }, { tags: [1] }, { tags: [" "] }, { tags: ["x".repeat(51)] },
+    { tags: Array(21).fill("设计") }, { isAiGenerated: 1 }, { isOriginal: null }, { isOpenSource: "TRUE" }, { allowCommercialUse: {} },
+  ])("非法字段 %j 返回 400，原帖保持不变", async invalid => {
+    const post = await ownPost();
+    const result = await request("PATCH", `/posts/${post.id}`, "artist", { ...editFields(), ...invalid });
+    expect(result.status).toBe(400);
+    expect(typeof result.body.error).toBe("string");
+    expect(await store.getPost(post.id)).toEqual(post);
+  });
+
+  it.each(["title", "description", "tags", "isAiGenerated", "isOriginal", "isOpenSource", "allowCommercialUse"])("完整编辑缺少 %s 拒绝而不部分更新", async field => {
+    const post = await ownPost();
+    const fields: Record<string, unknown> = editFields();
+    delete fields[field];
+    expect((await request("PATCH", `/posts/${post.id}`, "artist", fields)).status).toBe(400);
+    expect(await store.getPost(post.id)).toEqual(post);
+  });
+
+  it.each(["校验", "missing", "removed", "pending", "save", "commit", "txt", "large", "extra"])("%s 失败仅清理本次图片，不删除原有文件或修改原帖", async failure => {
+    await grantArtistViaHttp();
+    const uploaded = await uploadPost();
+    const id = uploaded.body.id;
+    if (failure === "removed") await store.removePost(id, "admin", "违规");
+    if (failure === "pending") persistence.documents.get("community-posts").posts[0].status = "pending";
+    const snapshot = await store.getPost(id);
+    const before = await uploadedFiles();
+    if (failure === "save") persistence.failSave = "community-posts";
+    if (failure === "commit") persistence.failCommit = "community-posts";
+    const result = await editMultipart(failure === "missing" ? "missing" : id, "artist",
+      failure === "校验" ? { ...editFields(), title: " " } : editFields(),
+      failure === "txt" || failure === "large" || failure === "extra" ? failure : "png");
+    expect(result.status).toBe(["save", "commit"].includes(failure) ? 500 : ["missing", "removed", "pending"].includes(failure) ? 404 : 400);
+    expect(await uploadedFiles()).toEqual(before);
+    expect(await store.getPost(id)).toEqual(snapshot);
+  });
+
+  it("本人软删除幂等，撤权和应急不阻拦；社区、收藏、管理列表和通知均不可见", async () => {
+    const post = await ownPost();
+    await store.toggleFavorite(post.id, "artist");
+    delete target().communityRole;
+    await store.setEmergencySwitch(true, "admin");
+    expect(await request("DELETE", `/posts/${post.id}`, "artist", { userId: "other" })).toEqual({ status: 200, body: { success: true, message: "帖子已删除" } });
+    const deleted = await store.getPost(post.id);
+    expect(deleted).toMatchObject({ status: "removed", ownerDeletedAt: expect.any(String), removalNoticeAcknowledgedAt: expect.any(String) });
+    expect(deleted?.removedBy).toBeUndefined();
+    expect(deleted?.removedAt).toBeUndefined();
+    expect((await request("DELETE", `/posts/${post.id}`, "artist")).status).toBe(200);
+    expect(await store.getPost(post.id)).toEqual(deleted);
+    for (const route of ["/posts", "/my/posts", "/favorites"]) expect((await request("GET", route, "artist")).body).toEqual([]);
+    expect((await request("GET", "/posts?includeRemoved=true", "admin")).body).toEqual([]);
+    expect((await request("GET", `/posts/${post.id}`, "admin")).status).toBe(404);
+    expect((await request("GET", "/removal-notices", "artist")).body).toEqual({ notices: [] });
+    expect((await request("POST", "/admin/remove-post", "admin", { postId: post.id })).status).toBe(404);
+    expect((await request("GET", "/removal-notices", "artist")).body.notices).toEqual([]);
+  });
+
+  it.each(["", "invalid-session", "other", "admin"])("%s 不能冒充作者删除", async token => {
+    const post = await ownPost();
+    expect((await request("DELETE", `/posts/${post.id}`, token, { userId: "artist" })).status).toBe(!token || token === "invalid-session" ? 401 : 404);
+    expect(await store.getPost(post.id)).toEqual(post);
+  });
+
+  it("我的作品不限 20，只认会话本人，包含管理员下架但不可编辑复活；本人删除终止通知", async () => {
+    const removed = await ownPost();
+    await store.removePost(removed.id, "admin", "违规");
+    for (let i = 0; i < 22; i++) await ownPost();
+    await ownPost({ userId: "other" });
+    expect((await request("GET", "/my/posts")).status).toBe(401);
+    const mine = await request("GET", "/my/posts?userId=other&limit=1", "artist");
+    expect(mine.status).toBe(200);
+    expect(mine.body).toHaveLength(23);
+    expect(mine.body.every((p: any) => p.userId === "artist")).toBe(true);
+    expect(mine.body.find((p: any) => p.id === removed.id).status).toBe("removed");
+    expect((await editMultipart(removed.id)).status).toBe(404);
+    expect((await request("GET", "/removal-notices", "artist")).body.notices).toHaveLength(1);
+    expect((await request("DELETE", `/posts/${removed.id}`, "artist")).status).toBe(200);
+    expect((await request("GET", "/removal-notices", "artist")).body.notices).toEqual([]);
+    expect((await request("GET", "/my/posts", "artist")).body).toHaveLength(22);
+  });
+
+  it.each(["includeRemoved=true", "status=removed", "status=pending"])("%s 只允许超管读取，匿名和普通用户无法绕过 active", async query => {
+    const active = await ownPost();
+    await ownPost({ status: "removed" });
+    await ownPost({ status: "pending" });
+    expect((await request("GET", `/posts?${query}`)).status).toBe(401);
+    expect((await request("GET", `/posts?${query}`, "artist")).status).toBe(403);
+    expect((await request("GET", `/posts?${query}`, "disabled-admin")).status).toBe(403);
+    expect((await request("GET", `/posts?${query}`, "admin")).status).toBe(200);
+    expect((await request("GET", "/posts")).body).toEqual([active]);
+  });
+
+  it.each(["save", "commit"])("删除事务 %s 失败返回 500，原帖仍可见并可重试", async phase => {
+    const post = await ownPost();
+    if (phase === "save") persistence.failSave = "community-posts";
+    else persistence.failCommit = "community-posts";
+    expect((await request("DELETE", `/posts/${post.id}`, "artist")).status).toBe(500);
+    expect(await store.getPost(post.id)).toEqual(post);
+    expect((await request("DELETE", `/posts/${post.id}`, "artist")).status).toBe(200);
+  });
+
+  it.each(["like+", "like-", "favorite+", "favorite-", "comment+", "comment-"])("%s 计数与编辑/删除重叠时，帖子事务不被旧快照覆盖", async kind => {
+    const post = await ownPost();
+    let commentId = "";
+    if (kind === "like-") await store.toggleLike(post.id, "other");
+    if (kind === "favorite-") await store.toggleFavorite(post.id, "other");
+    if (kind === "comment-") commentId = (await store.createComment({ postId: post.id, userId: "other", username: "other", content: "评论" })).id;
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    persistence.pausePostRead = { entered, waiting };
+    const countBefore = persistence.postTransactions;
+    const interaction = kind.startsWith("like") ? store.toggleLike(post.id, "other") : kind.startsWith("favorite") ? store.toggleFavorite(post.id, "other") : kind === "comment+" ?
+      store.createComment({ postId: post.id, userId: "other", username: "other", content: "新评论" }) : store.removeComment(commentId, "admin");
+    await started;
+    const edited = store.updateOwnPost(post.id, "artist", { ...editFields(), imageUrl: "/uploads/community/new.png" });
+    const deleted = store.deleteOwnPost(post.id, "artist");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    release();
+    await Promise.all([interaction, edited, deleted]);
+    const final = await store.getPost(post.id);
+    expect(final).toMatchObject({ title: editFields().title, imageUrl: "/uploads/community/new.png", status: "removed", ownerDeletedAt: expect.any(String) });
+    const field = kind.startsWith("like") ? "likes" : kind.startsWith("favorite") ? "favoritesCount" : "commentsCount";
+    expect(final?.[field]).toBe(kind.endsWith("+") ? 1 : 0);
+    expect(persistence.postTransactions - countBefore).toBe(3);
+    expect(persistence.unlockedPostWrites).toBe(0);
+    expect(await store.listPosts({})).toEqual([]);
+  });
+
+  it("删除或管理员下架先取得事务锁时，等待中的编辑不可复活", async () => {
+    for (const action of ["本人删除", "管理员下架"]) {
+      const post = await ownPost();
+      let entered!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      const waiting = new Promise<void>(resolve => { release = resolve; });
+      persistence.pausePostRead = { entered, waiting };
+      const first = action === "本人删除" ? store.deleteOwnPost(post.id, "artist") : store.removePost(post.id, "admin", "违规");
+      await started;
+      const editing = store.updateOwnPost(post.id, "artist", editFields());
+      release();
+      await first;
+      expect(await editing).toBeNull();
+      expect((await store.getPost(post.id))?.title).toBe("旧标题");
+    }
+  });
+
+  it("ownerDeleted 墓碑优先于脏 active 状态，各列表、详情、通知仍隐藏且不能编辑", async () => {
+    const post = await ownPost({ ownerDeletedAt: "2026-01-01T00:00:00.000Z" });
+    await store.toggleFavorite(post.id, "artist");
+    expect((await request("GET", "/posts")).body).toEqual([]);
+    expect((await request("GET", "/posts?includeRemoved=true", "admin")).body).toEqual([]);
+    expect((await request("GET", "/my/posts", "artist")).body).toEqual([]);
+    expect((await request("GET", "/favorites", "artist")).body).toEqual([]);
+    expect((await request("GET", `/posts/${post.id}`)).status).toBe(404);
+    expect((await request("PATCH", `/posts/${post.id}`, "artist", editFields())).status).toBe(404);
+  });
+
+  it.each(["like", "favorite"] as const)("%s 添加关系后暂停，反向取消不能越过未提交的计数", async kind => {
+    const post = await ownPost();
+    const toggle = () => kind === "like" ? store.toggleLike(post.id, "other") : store.toggleFavorite(post.id, "other");
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    persistence.pausePostRead = { entered, waiting };
+    const adding = toggle();
+    await started;
+    let cancelled = false;
+    const cancelling = toggle().then(result => { cancelled = true; return result; });
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(cancelled).toBe(false);
+      expect(await store.hasUserLiked(post.id, "other")).toBe(false);
+      expect(await store.hasUserFavorited(post.id, "other")).toBe(false);
+      expect(await store.getPost(post.id)).toMatchObject({ likes: 0, favoritesCount: 0 });
+    } finally {
+      release();
+    }
+    const results = await Promise.all([adding, cancelling]);
+    expect(results.map(result => result.count)).toEqual([1, 0]);
+    expect(await store.hasUserLiked(post.id, "other")).toBe(false);
+    expect(await store.hasUserFavorited(post.id, "other")).toBe(false);
+    expect(await store.getPost(post.id)).toMatchObject({ likes: 0, favoritesCount: 0 });
+  });
+
+  it("评论删除暂停时新增评论不能越过关系与计数事务", async () => {
+    const post = await ownPost();
+    const original = await store.createComment({ postId: post.id, userId: "other", username: "other", content: "待删除评论" });
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    persistence.pausePostRead = { entered, waiting };
+    const removing = store.removeComment(original.id, "admin");
+    await started;
+    let created = false;
+    const adding = store.createComment({ postId: post.id, userId: "other", username: "other", content: "保留评论" })
+      .then(result => { created = true; return result; });
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(created).toBe(false);
+      expect(await store.listComments(post.id)).toEqual([original]);
+      expect((await store.getPost(post.id))?.commentsCount).toBe(1);
+    } finally {
+      release();
+    }
+    const [, added] = await Promise.all([removing, adding]);
+    expect(await store.listComments(post.id)).toEqual([added]);
+    expect((await store.getPost(post.id))?.commentsCount).toBe(1);
+    expect(await store.removeComment(original.id, "admin")).toBe(true);
+    expect((await store.getPost(post.id))?.commentsCount).toBe(1);
+  });
+
+  it.each((["like+", "like-", "favorite+", "favorite-", "comment+", "comment-"] as const)
+    .flatMap(kind => (["relation-save", "post-save", "commit"] as const).map(phase => ({ kind, phase }))))(
+    "$kind 在 $phase 失败时两份文档全部回滚，重试不反转、不重复、不漏减", async ({ kind, phase }) => {
+      const post = await ownPost();
+      let commentId = "";
+      if (kind === "like-") await store.toggleLike(post.id, "other");
+      if (kind === "favorite-") await store.toggleFavorite(post.id, "other");
+      if (kind === "comment-") commentId = (await store.createComment({ postId: post.id, userId: "other", username: "other", content: "评论" })).id;
+      const relationKey = kind.startsWith("like") ? "community-likes" : kind.startsWith("favorite") ? "community-favorites" : "community-comments";
+      const field = kind.startsWith("like") ? "likes" : kind.startsWith("favorite") ? "favoritesCount" : "commentsCount";
+      const action = () => kind.startsWith("like") ? store.toggleLike(post.id, "other") : kind.startsWith("favorite") ? store.toggleFavorite(post.id, "other") : kind === "comment+" ?
+        store.createComment({ postId: post.id, userId: "other", username: "other", content: "新评论" }) : store.removeComment(commentId, "admin");
+      const snapshot = structuredClone(persistence.documents);
+      persistence.events = [];
+      if (phase === "commit") persistence.failCommit = "community-posts";
+      else persistence.failSave = phase === "post-save" ? "community-posts" : relationKey;
+      await expect(action()).rejects.toThrow(phase === "commit" ? "模拟数据库提交失败" : "模拟数据库写入失败");
+      expect(persistence.documents).toEqual(snapshot);
+      if (phase !== "relation-save") {
+        expect(persistence.events.indexOf(`save:${relationKey}`)).toBeLessThan(persistence.events.indexOf("save:community-posts"));
+      }
+      expect(persistence.events.filter(event => event.startsWith("commit:"))).toEqual([]);
+      await action();
+      const added = kind.endsWith("+");
+      expect((await store.getPost(post.id))?.[field]).toBe(added ? 1 : 0);
+      if (kind.startsWith("like")) expect(await store.hasUserLiked(post.id, "other")).toBe(added);
+      else if (kind.startsWith("favorite")) expect(await store.hasUserFavorited(post.id, "other")).toBe(added);
+      else {
+        expect(await store.listComments(post.id)).toHaveLength(added ? 1 : 0);
+        expect(persistence.documents.get(relationKey).comments).toHaveLength(1);
+        if (!added) {
+          expect(await store.removeComment(commentId, "admin")).toBe(true);
+          expect((await store.getPost(post.id))?.commentsCount).toBe(0);
+        }
+      }
+      expect(persistence.active).toBe(0);
+    });
+
+  it("多类互动并发计数完整且关系和帖子共用一次事务提交", async () => {
+    const post = await ownPost();
+    const start = persistence.postTransactions;
+    persistence.events = [];
+    const results = await Promise.all(Array.from({ length: 20 }, (_, i) => Promise.all([
+      store.toggleLike(post.id, `u${i}`), store.toggleFavorite(post.id, `u${i}`),
+      store.createComment({ postId: post.id, userId: `u${i}`, username: `u${i}`, content: "评论" }),
+    ])));
+    expect(results).toHaveLength(20);
+    expect(await store.getPost(post.id)).toMatchObject({ likes: 20, favoritesCount: 20, commentsCount: 20 });
+    expect(persistence.postTransactions - start).toBe(60);
+    expect(persistence.events.filter(event => event === "commit:community-posts")).toHaveLength(60);
+    for (let i = 0; i < 20; i++) {
+      expect(await store.hasUserLiked(post.id, `u${i}`)).toBe(true);
+      expect(await store.hasUserFavorited(post.id, `u${i}`)).toBe(true);
+    }
+    expect(await store.listComments(post.id)).toHaveLength(20);
+    // 每个请求只进入一次持久化事务，不嵌套申请帖子连接。
+    expect(persistence.peak).toBe(60);
+    expect(persistence.active).toBe(0);
   });
 });
 

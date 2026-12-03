@@ -14,30 +14,8 @@ import CommunityBadges, { CommunityPromotionBadge } from "@/components/community
 import { COMMUNITY_CARD_ROWS } from "@/components/community/community-card-layout";
 import { applyInspirationSameStyle } from "@/lib/inspiration-same-style";
 
-interface CommunityPost {
-  id: string;
-  userId: string;
-  username: string;
-  imageUrl: string;
-  prompt?: string;
-  title?: string;
-  description?: string;
-  isAiGenerated: boolean;
-  isOriginal: boolean;
-  isOpenSource: boolean;
-  allowCommercialUse: boolean;
-  siteRecommended?: boolean;
-  hot?: boolean;
-  likes: number;
-  commentsCount: number;
-  favoritesCount: number;
-  viewsCount: number;
-  createdAt: string;
-  hasLiked?: boolean;
-  hasFavorited?: boolean;
-}
-
-export type { CommunityPost };
+import type { CommunityPost } from "@/shared/community-types";
+export type { CommunityPost } from "@/shared/community-types";
 
 export default function CommunityPage() {
   const { resolvedTheme } = useTheme();

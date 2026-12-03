@@ -10,6 +10,10 @@ export interface CommunityPost {
   prompt?: string;
   title?: string;
   description?: string;
+  tags?: string[];
+  creativeProcess?: string;
+  status?: "active" | "removed" | "pending";
+  updatedAt?: string;
   isAiGenerated: boolean;
   isOriginal: boolean;
   isOpenSource: boolean;

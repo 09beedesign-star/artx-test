@@ -1,7 +1,9 @@
 /**
  * PostDetailModal — 作品详情浮窗
  */
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import { DESIGN_TAGS } from "@/shared/design-tags";
 import { X, MessageSquare, Copy } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { communityAuthHeaders } from "@/lib/community-client";
@@ -36,6 +38,7 @@ export default function PostDetailModal({
   onApplySameStyle,
 }: PostDetailModalProps) {
   const { user } = useAuth();
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const [comments, setComments] = useState<Comment[]>([]);
   const [newComment, setNewComment] = useState("");
   const [loadingComments, setLoadingComments] = useState(false);
@@ -128,11 +131,9 @@ export default function PostDetailModal({
   if (!open || !post) return null;
 
   return (
-    <>
-      {/* 背景遮罩 */}
-      {open && (
-        <div
-          onClick={() => onOpenChange(false)}
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay
           style={{
             position: "fixed",
             inset: 0,
@@ -140,17 +141,28 @@ export default function PostDetailModal({
             zIndex: 999,
           }}
         />
-      )}
-
-      {/* 浮窗 */}
-      <div
+      <Dialog.Content
+        aria-describedby={undefined}
+        onOpenAutoFocus={() => {
+          returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        }}
+        onCloseAutoFocus={event => {
+          event.preventDefault();
+          returnFocusRef.current?.focus({ preventScroll: true });
+        }}
+        onEscapeKeyDown={event => {
+          if (event.isComposing) event.preventDefault();
+        }}
         style={{
           position: "fixed",
-          inset: "50%",
+          top: "50%",
+          left: "50%",
           transform: "translate(-50%, -50%)",
-          width: "90%",
+          width: "calc(100% - 24px)",
           maxWidth: "1200px",
-          height: "85vh",
+          height: "min(900px, calc(100dvh - 24px))",
+          maxHeight: "calc(100dvh - 24px)",
+          overflow: "hidden",
           background: cardBg,
           borderRadius: "var(--radius-xl)",
           display: "flex",
@@ -166,13 +178,15 @@ export default function PostDetailModal({
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
-            padding: "var(--space-lg)",
+            padding: "clamp(12px, 3vw, 24px)",
+            gap: 12,
+            flexShrink: 0,
             borderBottom: `1px solid ${border}`,
           }}
         >
-          <h2 className="type-headline" style={{ color: text }}>
+          <Dialog.Title className="type-headline" style={{ color: text }}>
             作品详情
-          </h2>
+          </Dialog.Title>
           <div style={{ display: "flex", gap: "var(--space-md)", alignItems: "center" }}>
             {onApplySameStyle && post && (
               <button
@@ -191,8 +205,9 @@ export default function PostDetailModal({
                 一键复刻
               </button>
             )}
+            <Dialog.Close asChild>
             <button
-              onClick={() => onOpenChange(false)}
+              aria-label="关闭作品详情"
               style={{
                 background: "none",
                 border: "none",
@@ -204,34 +219,46 @@ export default function PostDetailModal({
             >
               <X size={24} />
             </button>
+            </Dialog.Close>
           </div>
         </div>
 
+        <style>{`
+          .community-post-detail-content {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+            gap: var(--space-lg);
+            flex: 1;
+            min-height: 0;
+            overflow: hidden;
+            padding: clamp(12px, 3vw, 24px);
+          }
+          .community-post-detail-column { min-width: 0; min-height: 0; overflow: auto; }
+          .community-post-detail-image { height: min(60dvh, 640px); }
+          @media (max-width: 767px) {
+            .community-post-detail-content { display: flex; flex-direction: column; overflow-y: auto; }
+            .community-post-detail-column { flex-shrink: 0; overflow: visible; }
+            .community-post-detail-image { height: min(50dvh, 440px); }
+          }
+        `}</style>
         {/* Content */}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "1fr 1fr",
-            gap: "var(--space-lg)",
-            flex: 1,
-            overflow: "hidden",
-            padding: "var(--space-lg)",
-          }}
-        >
+        <div className="community-post-detail-content">
           {/* 左侧：图片 */}
           <div
+            className="community-post-detail-column"
             style={{
               display: "flex",
               flexDirection: "column",
               gap: "var(--space-md)",
-              overflow: "auto",
             }}
           >
             <div
+              className="community-post-detail-image"
               style={{
                 position: "relative",
-                paddingTop: "100%",
-                background: "#f5f5f5",
+                flexShrink: 0,
+                minWidth: 0,
+                background: bg,
                 borderRadius: "var(--radius-lg)",
                 overflow: "hidden",
               }}
@@ -240,12 +267,10 @@ export default function PostDetailModal({
                 src={post.imageUrl}
                 alt={post.title || ""}
                 style={{
-                  position: "absolute",
-                  top: 0,
-                  left: 0,
+                  display: "block",
                   width: "100%",
                   height: "100%",
-                  objectFit: "cover",
+                  objectFit: "contain",
                 }}
               />
               <CommunityPromotionBadge post={post} />
@@ -264,11 +289,12 @@ export default function PostDetailModal({
 
           {/* 右侧：属性和评论 */}
           <div
+            className="community-post-detail-column"
             style={{
               display: "flex",
               flexDirection: "column",
               gap: "var(--space-lg)",
-              overflow: "auto",
+              overflowWrap: "anywhere",
             }}
           >
             {/* 属性信息 */}
@@ -307,6 +333,25 @@ export default function PostDetailModal({
                   {formatDate(post.createdAt)}
                 </p>
               </div>
+
+              {post.creativeProcess && (
+                <div style={{ marginBottom: "var(--space-md)" }}>
+                  <p className="type-micro" style={{ color: subText, marginBottom: "var(--space-xs)" }}>创作过程</p>
+                  <p className="type-body" style={{ color: text, whiteSpace: "pre-wrap" }}>{post.creativeProcess}</p>
+                </div>
+              )}
+              {!!post.tags?.length && (
+                <div style={{ marginBottom: "var(--space-md)" }}>
+                  <p className="type-micro" style={{ color: subText, marginBottom: "var(--space-xs)" }}>设计标签</p>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {post.tags.map(tag => (
+                      <span key={tag} className="type-caption" style={{ color: text }}>
+                        {DESIGN_TAGS.find(item => item.id === tag)?.label || tag}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* 标签：与社区卡片共用单一事实源，单行 + 超出「…」 */}
               <CommunityBadges post={post} />
@@ -406,6 +451,7 @@ export default function PostDetailModal({
                   onKeyPress={e => e.key === "Enter" && handleAddComment()}
                   style={{
                     flex: 1,
+                    minWidth: 0,
                     padding: "var(--space-sm) var(--space-md)",
                     background: inputBg,
                     border: `1px solid ${border}`,
@@ -433,7 +479,8 @@ export default function PostDetailModal({
             </div>
           </div>
         </div>
-      </div>
-    </>
+      </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

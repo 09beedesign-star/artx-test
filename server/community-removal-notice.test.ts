@@ -373,7 +373,7 @@ describe("作品管理列表可读到全量作品", () => {
     seedPost("c");
     for (let i = 0; i < 21; i++) seedPost(`extra-${i}`);
 
-    const all = await request("GET", "/posts?includeRemoved=true");
+    const all = await request("GET", "/posts?includeRemoved=true", "admin");
     expect(all.status).toBe(200);
     expect(all.body).toHaveLength(24);
     expect(all.body.some((item: Record<string, unknown>) => item.id === "b" && item.status === "removed")).toBe(true);

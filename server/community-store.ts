@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
-import { PostgresJsonDocumentStore } from "./postgres-json-store";
+import { PostgresJsonDocumentStore, type PostgresJsonTransaction } from "./postgres-json-store";
 import { findUserById } from "./auth-store";
 
 const asyncLocalStorage = new AsyncLocalStorage<{ requestId: string }>();
@@ -13,6 +13,8 @@ interface CommunityPost {
   prompt?: string;
   title?: string;
   description?: string;
+  creativeProcess?: string;
+  ownerDeletedAt?: string;
   tags?: string[];  // 设计标签
   
   // 5项必选声明
@@ -139,7 +141,7 @@ export async function listPosts(options: {
   const data = await postsStore.load();
   const posts = data?.posts || [];
   
-  let filtered = posts;
+  let filtered = posts.filter(p => !p.ownerDeletedAt);
   
   if (options.status) {
     filtered = filtered.filter(p => p.status === options.status);
@@ -163,13 +165,54 @@ export async function listPosts(options: {
   return filtered;
 }
 
+export type PostEdit = Pick<CommunityPost,
+  "title" | "description" | "tags" | "creativeProcess" | "prompt" |
+  "isAiGenerated" | "isOriginal" | "isOpenSource" | "allowCommercialUse"> & { imageUrl?: string };
+
+export async function updateOwnPost(postId: string, userId: string, patch: PostEdit): Promise<CommunityPost | null> {
+  return postsStore.transaction(async tx => {
+    const posts = (await tx.load())?.posts || [];
+    const post = posts.find(p => p.id === postId);
+    if (!post || post.userId !== userId || post.status !== "active" || post.ownerDeletedAt) return null;
+    post.title = patch.title;
+    post.description = patch.description;
+    post.tags = patch.tags;
+    post.prompt = patch.prompt;
+    if (patch.creativeProcess !== undefined) post.creativeProcess = patch.creativeProcess;
+    post.isAiGenerated = patch.isAiGenerated;
+    post.isOriginal = patch.isOriginal;
+    post.isOpenSource = patch.isOpenSource;
+    post.allowCommercialUse = patch.allowCommercialUse;
+    if (patch.imageUrl !== undefined) post.imageUrl = patch.imageUrl;
+    post.updatedAt = new Date().toISOString();
+    await tx.save({ posts });
+    return post;
+  });
+}
+
+export async function deleteOwnPost(postId: string, userId: string): Promise<boolean> {
+  return postsStore.transaction(async tx => {
+    const posts = (await tx.load())?.posts || [];
+    const post = posts.find(p => p.id === postId);
+    if (!post || post.userId !== userId) return false;
+    if (post.ownerDeletedAt) return true;
+    const now = new Date().toISOString();
+    post.status = "removed";
+    post.ownerDeletedAt = now;
+    post.removalNoticeAcknowledgedAt = now;
+    post.updatedAt = now;
+    await tx.save({ posts });
+    return true;
+  });
+}
+
 export async function removePost(postId: string, removedBy: string, reason?: string): Promise<boolean> {
   return postsStore.transaction(async (tx) => {
     const data = await tx.load();
     const posts = data?.posts || [];
     const post = posts.find(p => p.id === postId);
     
-    if (!post) {
+    if (!post || post.ownerDeletedAt) {
       return false;
     }
     
@@ -193,7 +236,7 @@ export async function listRemovalNotices(userId: string): Promise<CommunityPost[
   const data = await postsStore.load();
   const posts = data?.posts || [];
   return posts
-    .filter(p => p.userId === userId && p.status === "removed" && !p.removalNoticeAcknowledgedAt)
+    .filter(p => p.userId === userId && p.status === "removed" && !p.ownerDeletedAt && !p.removalNoticeAcknowledgedAt)
     .sort((a, b) => new Date(b.removedAt || b.updatedAt).getTime() - new Date(a.removedAt || a.updatedAt).getTime());
 }
 
@@ -274,6 +317,17 @@ export async function incrementPostViews(postId: string): Promise<void> {
   });
 }
 
+// 复用互动事务的连接与帖子锁，关系和计数不会部分提交或反向交错。
+async function adjustPostCount(tx: PostgresJsonTransaction, postId: string, field: "likes" | "commentsCount" | "favoritesCount", delta: number): Promise<number> {
+  const posts = (await tx.load<{ posts: CommunityPost[] }>("community-posts"))?.posts || [];
+  const post = posts.find(p => p.id === postId);
+  if (!post) return 0;
+  post[field] = Math.max(0, (post[field] || 0) + delta);
+  post.updatedAt = new Date().toISOString();
+  await tx.save("community-posts", { posts });
+  return post[field];
+}
+
 // 评论
 export async function createComment(comment: Omit<CommunityComment, "id" | "createdAt" | "status">): Promise<CommunityComment> {
   const id = crypto.randomUUID();
@@ -286,22 +340,12 @@ export async function createComment(comment: Omit<CommunityComment, "id" | "crea
     createdAt: now,
   };
   
-  return commentsStore.transaction(async (tx) => {
-    const commentsData = await tx.load();
+  return commentsStore.transactionDocuments(["community-comments", "community-posts"], async tx => {
+    const commentsData = await tx.load<{ comments: CommunityComment[] }>("community-comments");
     const comments = commentsData?.comments || [];
     comments.push(newComment);
-    await tx.save({ comments });
-    
-    // 更新帖子评论计数
-    const postsData = await postsStore.load();
-    const posts = postsData?.posts || [];
-    const post = posts.find(p => p.id === comment.postId);
-    if (post) {
-      post.commentsCount = (post.commentsCount || 0) + 1;
-      post.updatedAt = now;
-      await postsStore.save({ posts });
-    }
-    
+    await tx.save("community-comments", { comments });
+    await adjustPostCount(tx, comment.postId, "commentsCount", 1);
     return newComment;
   });
 }
@@ -315,58 +359,32 @@ export async function listComments(postId: string): Promise<CommunityComment[]> 
 }
 
 export async function removeComment(commentId: string, removedBy: string): Promise<boolean> {
-  return commentsStore.transaction(async (tx) => {
-    const commentsData = await tx.load();
-    const comments = commentsData?.comments || [];
+  return commentsStore.transactionDocuments(["community-comments", "community-posts"], async tx => {
+    const comments = (await tx.load<{ comments: CommunityComment[] }>("community-comments"))?.comments || [];
     const comment = comments.find(c => c.id === commentId);
-    
-    if (!comment) {
-      return false;
-    }
-    
+    if (!comment) return false;
+    if (comment.status === "removed") return true;
     comment.status = "removed";
     comment.removedAt = new Date().toISOString();
     comment.removedBy = removedBy;
-    
-    await tx.save({ comments });
-    
-    // 更新帖子评论计数
-    const postsData = await postsStore.load();
-    const posts = postsData?.posts || [];
-    const post = posts.find(p => p.id === comment.postId);
-    if (post && post.commentsCount > 0) {
-      post.commentsCount -= 1;
-      post.updatedAt = new Date().toISOString();
-      await postsStore.save({ posts });
-    }
-    
+    await tx.save("community-comments", { comments });
+    await adjustPostCount(tx, comment.postId, "commentsCount", -1);
     return true;
   });
 }
 
 // 点赞
 export async function toggleLike(postId: string, userId: string): Promise<{ liked: boolean; count: number }> {
-  return likesStore.transaction(async (tx) => {
-    const likesData = await tx.load();
+  return likesStore.transactionDocuments(["community-likes", "community-posts"], async tx => {
+    const likesData = await tx.load<{ likes: CommunityLike[] }>("community-likes");
     const likes = likesData?.likes || [];
     const existingLike = likes.find(l => l.postId === postId && l.userId === userId);
     
     if (existingLike) {
       // 取消点赞
       const filtered = likes.filter(l => !(l.postId === postId && l.userId === userId));
-      await tx.save({ likes: filtered });
-      
-      // 更新帖子点赞计数
-      const postsData = await postsStore.load();
-      const posts = postsData?.posts || [];
-      const post = posts.find(p => p.id === postId);
-      if (post && post.likes > 0) {
-        post.likes -= 1;
-        post.updatedAt = new Date().toISOString();
-        await postsStore.save({ posts });
-        return { liked: false, count: post.likes };
-      }
-      return { liked: false, count: 0 };
+      await tx.save("community-likes", { likes: filtered });
+      return { liked: false, count: await adjustPostCount(tx, postId, "likes", -1) };
     } else {
       // 添加点赞
       const newLike: CommunityLike = {
@@ -376,19 +394,8 @@ export async function toggleLike(postId: string, userId: string): Promise<{ like
         createdAt: new Date().toISOString(),
       };
       likes.push(newLike);
-      await tx.save({ likes });
-      
-      // 更新帖子点赞计数
-      const postsData = await postsStore.load();
-      const posts = postsData?.posts || [];
-      const post = posts.find(p => p.id === postId);
-      if (post) {
-        post.likes = (post.likes || 0) + 1;
-        post.updatedAt = new Date().toISOString();
-        await postsStore.save({ posts });
-        return { liked: true, count: post.likes };
-      }
-      return { liked: true, count: 1 };
+      await tx.save("community-likes", { likes });
+      return { liked: true, count: await adjustPostCount(tx, postId, "likes", 1) };
     }
   });
 }
@@ -401,27 +408,16 @@ export async function hasUserLiked(postId: string, userId: string): Promise<bool
 
 // 收藏
 export async function toggleFavorite(postId: string, userId: string): Promise<{ favorited: boolean; count: number }> {
-  return favoritesStore.transaction(async (tx) => {
-    const favoritesData = await tx.load();
+  return favoritesStore.transactionDocuments(["community-favorites", "community-posts"], async tx => {
+    const favoritesData = await tx.load<{ favorites: CommunityFavorite[] }>("community-favorites");
     const favorites = favoritesData?.favorites || [];
     const existingFavorite = favorites.find(f => f.postId === postId && f.userId === userId);
     
     if (existingFavorite) {
       // 取消收藏
       const filtered = favorites.filter(f => !(f.postId === postId && f.userId === userId));
-      await tx.save({ favorites: filtered });
-      
-      // 更新帖子收藏计数
-      const postsData = await postsStore.load();
-      const posts = postsData?.posts || [];
-      const post = posts.find(p => p.id === postId);
-      if (post && post.favoritesCount > 0) {
-        post.favoritesCount -= 1;
-        post.updatedAt = new Date().toISOString();
-        await postsStore.save({ posts });
-        return { favorited: false, count: post.favoritesCount };
-      }
-      return { favorited: false, count: 0 };
+      await tx.save("community-favorites", { favorites: filtered });
+      return { favorited: false, count: await adjustPostCount(tx, postId, "favoritesCount", -1) };
     } else {
       // 添加收藏
       const newFavorite: CommunityFavorite = {
@@ -431,19 +427,8 @@ export async function toggleFavorite(postId: string, userId: string): Promise<{ 
         createdAt: new Date().toISOString(),
       };
       favorites.push(newFavorite);
-      await tx.save({ favorites });
-      
-      // 更新帖子收藏计数
-      const postsData = await postsStore.load();
-      const posts = postsData?.posts || [];
-      const post = posts.find(p => p.id === postId);
-      if (post) {
-        post.favoritesCount = (post.favoritesCount || 0) + 1;
-        post.updatedAt = new Date().toISOString();
-        await postsStore.save({ posts });
-        return { favorited: true, count: post.favoritesCount };
-      }
-      return { favorited: true, count: 1 };
+      await tx.save("community-favorites", { favorites });
+      return { favorited: true, count: await adjustPostCount(tx, postId, "favoritesCount", 1) };
     }
   });
 }
@@ -462,7 +447,7 @@ export async function listUserFavorites(userId: string): Promise<CommunityPost[]
   const postsData = await postsStore.load();
   const posts = postsData?.posts || [];
   const favoritedPosts = posts.filter(p => 
-    userFavorites.some(f => f.postId === p.id) && p.status === "active"
+    userFavorites.some(f => f.postId === p.id) && p.status === "active" && !p.ownerDeletedAt
   );
   
   // 按收藏时间倒序

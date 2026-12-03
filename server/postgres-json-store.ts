@@ -21,6 +21,11 @@ function getPool(databaseUrl: string) {
   return pool;
 }
 
+export interface PostgresJsonTransaction {
+  load<T extends object>(key: string): Promise<Partial<T> | null>;
+  save<T extends object>(key: string, data: T): Promise<void>;
+}
+
 export class PostgresJsonDocumentStore<TData extends object> {
   private schemaReady?: Promise<void>;
 
@@ -72,20 +77,40 @@ export class PostgresJsonDocumentStore<TData extends object> {
   async transaction<R>(
     fn: (tx: { load(): Promise<Partial<TData> | null>; save(data: TData): Promise<void> }) => Promise<R>,
   ): Promise<R> {
+    return this.transactionDocuments([this.documentKey], tx => fn({
+      load: () => tx.load<TData>(this.documentKey),
+      save: data => tx.save(this.documentKey, data),
+    }));
+  }
+
+  /** 同一连接内锁定全部文档，关系与统计等跨文档变更一起提交或回滚。 */
+  async transactionDocuments<R>(
+    documentKeys: readonly string[],
+    fn: (tx: PostgresJsonTransaction) => Promise<R>,
+  ): Promise<R> {
+    const keys = Array.from(new Set(documentKeys)).sort();
+    const allowed = new Set(keys);
+    const assertAllowed = (key: string) => {
+      if (!allowed.has(key)) throw new Error(`Document is not locked by this transaction: ${key}`);
+    };
     await this.ensureSchema();
     const client = await getPool(this.databaseUrl).connect();
     try {
       await client.query("BEGIN");
-      // 防止某个持锁请求卡死后，其余请求无限等待：15 秒拿不到锁就报错。
+      // 固定排序获取全部锁，避免两个跨文档事务以相反顺序互相等待。
       await client.query("SET LOCAL lock_timeout = '15s'");
-      await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`artx_json_documents:${this.documentKey}`]);
+      for (const key of keys) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`artx_json_documents:${key}`]);
+      }
       const result = await fn({
-        load: async () => {
-          const res = await client.query("SELECT data FROM artx_json_documents WHERE key = $1", [this.documentKey]);
-          return (res.rows[0]?.data as Partial<TData> | undefined) || null;
+        load: async <T extends object>(key: string) => {
+          assertAllowed(key);
+          const res = await client.query("SELECT data FROM artx_json_documents WHERE key = $1", [key]);
+          return (res.rows[0]?.data as Partial<T> | undefined) || null;
         },
-        save: async (data: TData) => {
-          await client.query(UPSERT_SQL, [this.documentKey, JSON.stringify(data)]);
+        save: async <T extends object>(key: string, data: T) => {
+          assertAllowed(key);
+          await client.query(UPSERT_SQL, [key, JSON.stringify(data)]);
         },
       });
       await client.query("COMMIT");

@@ -6,6 +6,9 @@ import crypto from "node:crypto";
 import { getUploadsRoot } from "./local-image-storage";
 import {
   createPost,
+  updateOwnPost,
+  deleteOwnPost,
+  type PostEdit,
   getPost,
   listPosts,
   removePost,
@@ -175,6 +178,7 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
       title,
       prompt,
       description,
+      creativeProcess,
       isAiGenerated,
       isOriginal,
       isOpenSource,
@@ -191,6 +195,10 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
     }
     if (prompt !== undefined && typeof prompt !== "string") {
       return await rejectUpload(400, "提示词必须为字符串");
+    }
+
+    if (creativeProcess !== undefined && (typeof creativeProcess !== "string" || creativeProcess.length > 10000)) {
+      return await rejectUpload(400, "创作思路必须为不超过 10000 字符的字符串");
     }
 
     // 四项作品声明自愿勾选，免责声明仍必须明确同意。
@@ -225,6 +233,7 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
       title: title.trim(),
       prompt: prompt === undefined ? "" : prompt.trim(),
       description: description.trim(),
+      ...(creativeProcess === undefined ? {} : { creativeProcess: creativeProcess.trim() }),
       tags,
       isAiGenerated: isAiGenerated === true || isAiGenerated === "true",
       isOriginal: isOriginal === true || isOriginal === "true",
@@ -242,6 +251,87 @@ router.post("/posts", requireArtist, upload.single("image"), async (req, res) =>
   }
 });
 
+async function rejectPostEdit(req: express.Request, res: express.Response, status: number, error: string) {
+  if (req.file) {
+    try { await fs.unlink(req.file.path); }
+    catch (cleanupError) { console.error("清理本次编辑图片失败:", cleanupError); }
+  }
+  return res.status(status).json({ error });
+}
+
+function parsePostEdit(body: Record<string, unknown>): PostEdit {
+  const text = (key: string, label: string, max: number, required = false) => {
+    const value = body[key];
+    if (value === undefined && !required) return undefined;
+    if (typeof value !== "string" || (required && !value.trim())) throw new Error(`${label}必须为${required ? "非空" : ""}字符串`);
+    if (value.length > max) throw new Error(`${label}不能超过 ${max} 字符`);
+    return value.trim();
+  };
+  const title = text("title", "作品标题", 200, true)!;
+  const description = text("description", "作品描述", 10000, true)!;
+  const prompt = text("prompt", "提示词", 20000) ?? "";
+  const creativeProcess = text("creativeProcess", "创作思路", 10000);
+  let tags = body.tags;
+  if (typeof tags === "string") {
+    try { tags = JSON.parse(tags); } catch { throw new Error("设计标签必须为字符串数组"); }
+  }
+  if (!Array.isArray(tags) || tags.length < 1 || tags.length > 20 ||
+    tags.some(tag => typeof tag !== "string" || !tag.trim() || tag.length > 50)) {
+    throw new Error("请选择 1–20 个设计标签，每个为 1–50 字符的非空字符串");
+  }
+  const boolean = (key: string) => {
+    const value = body[key];
+    if (value !== true && value !== false && value !== "true" && value !== "false") throw new Error(`${key}必须为布尔值`);
+    return value === true || value === "true";
+  };
+  return {
+    title, description, prompt, tags: Array.from(new Set(tags.map(tag => tag.trim()))),
+    ...(creativeProcess === undefined ? {} : { creativeProcess }),
+    isAiGenerated: boolean("isAiGenerated"), isOriginal: boolean("isOriginal"),
+    isOpenSource: boolean("isOpenSource"), allowCommercialUse: boolean("allowCommercialUse"),
+  };
+}
+
+router.patch("/posts/:id", requireArtist, upload.single("image"), async (req: express.Request, res: express.Response) => {
+  let patch: PostEdit;
+  try { patch = parsePostEdit(req.body || {}); }
+  catch (error) { return rejectPostEdit(req, res, 400, (error as Error).message); }
+  try {
+    const user = (req as any).user as StoredUser;
+    const post = await updateOwnPost(req.params.id, user.id, {
+      ...patch, ...(req.file ? { imageUrl: `/uploads/community/${req.file.filename}` } : {}),
+    });
+    if (!post) return rejectPostEdit(req, res, 404, "帖子不存在或不可编辑");
+    return res.json(post);
+  } catch (error) {
+    console.error("编辑帖子失败:", error);
+    return rejectPostEdit(req, res, 500, "服务器错误");
+  }
+}, (error: Error, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  return rejectPostEdit(req, res, 400, error.message);
+});
+
+router.delete("/posts/:id", requireLogin, async (req, res) => {
+  try {
+    const user = (req as any).user as StoredUser;
+    if (!await deleteOwnPost(req.params.id, user.id)) return res.status(404).json({ error: "帖子不存在" });
+    return res.json({ success: true, message: "帖子已删除" });
+  } catch (error) {
+    console.error("本人删除帖子失败:", error);
+    return res.status(500).json({ error: "服务器错误" });
+  }
+});
+
+router.get("/my/posts", requireLogin, async (req, res) => {
+  try {
+    const user = (req as any).user as StoredUser;
+    return res.json(await listPosts({ userId: user.id }));
+  } catch (error) {
+    console.error("获取本人作品失败:", error);
+    return res.status(500).json({ error: "服务器错误" });
+  }
+});
+
 // 获取帖子列表
 router.get("/posts", async (req, res) => {
   try {
@@ -249,6 +339,14 @@ router.get("/posts", async (req, res) => {
     // 作品管理后台用 includeRemoved=true 取全量（含已下架）作品做卡片展示。
     // 旧行为默认只取 20 条 active，不能因为管理端漏传 limit 就把作品截掉。
     const allForAdmin = includeRemoved === "true";
+    if (allForAdmin || status !== "active") {
+      const user = (req as any).user as StoredUser | undefined;
+      if (!user) return res.status(401).json({ error: "未登录" });
+      if (user.status === "disabled" || effectiveUserRole(user) !== "super_admin") {
+        return res.status(403).json({ error: "需要超级管理员权限" });
+      }
+    }
+    if (!["active", "removed", "pending"].includes(status as string)) return res.status(400).json({ error: "帖子状态无效" });
     const posts = await listPosts({
       status: allForAdmin ? undefined : (status as any),
       userId: userId as string,
@@ -285,7 +383,7 @@ router.get("/posts/:id", async (req, res) => {
       return res.status(404).json({ error: "帖子不存在" });
     }
     
-    if (post.status !== "active") {
+    if (post.status !== "active" || post.ownerDeletedAt) {
       return res.status(404).json({ error: "帖子已下架" });
     }
     
