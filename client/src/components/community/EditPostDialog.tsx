@@ -170,7 +170,7 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
       <Dialog.Overlay style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", zIndex: 9999 }} />
       <Dialog.Content
         aria-busy={!!pending}
-        onOpenAutoFocus={event => { event.preventDefault(); titleInput.current?.focus(); }}
+        onOpenAutoFocus={event => { event.preventDefault(); titleInput.current?.focus({ preventScroll: true }); }}
         onCloseAutoFocus={event => { event.preventDefault(); if (returnFocus.current?.isConnected) returnFocus.current.focus({ preventScroll: true }); }}
         onEscapeKeyDown={event => {
           if (busy.current || confirmDelete || event.isComposing) event.preventDefault();
@@ -185,8 +185,11 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
           </div>
           <button type="button" aria-label="关闭编辑作品" disabled={!!pending} onClick={close} style={{ ...buttonStyle, padding: 6, border: 0 }}><X size={20} /></button>
         </header>
-        <form onSubmit={(event: FormEvent) => { event.preventDefault(); void submit(); }} style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
-          <fieldset disabled={!!pending || !canEdit} style={{ border: 0, margin: 0, minHeight: 0, overflowY: "auto", padding: "var(--space-lg, 24px)", display: "flex", flexDirection: "column", gap: "var(--space-lg, 24px)" }}>
+        <form onSubmit={(event: FormEvent) => { event.preventDefault(); void submit(); }} style={{ display: "flex", flexDirection: "column", flex: "1 1 auto", minHeight: 0, overflow: "hidden" }}>
+          {/* 普通元素承担滚动，避免 fieldset 匿名内容盒与模态滚轮锁的几何判定不一致。 */}
+          <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0, overflowY: "auto" }}>
+          <fieldset disabled={!!pending || !canEdit} style={{ border: 0, margin: 0, minWidth: 0, padding: "var(--space-lg, 24px)" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-lg, 24px)" }}>
             <div onDragOver={event => { event.preventDefault(); if (!busy.current && canEdit) setDragging(true); }}
               onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
               onDrop={event => { event.preventDefault(); setDragging(false); selectFile(event.dataTransfer.files); }}
@@ -245,7 +248,9 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
               <p className="type-caption" style={{ color: subText, marginBottom: 12 }}>删除作品后，该作品也会从社区下架。</p>
               <button type="button" onClick={() => { setError(""); setConfirmDelete(true); }} style={{ ...buttonStyle, color: "#ef4444", display: "flex", gap: 6, alignItems: "center" }}><Trash2 size={16} />删除作品</button>
             </section>
+            </div>
           </fieldset>
+          </div>
           <footer style={{ borderTop: `1px solid ${border}`, padding: "var(--space-lg, 24px)", flexShrink: 0 }}>
             {post.status && post.status !== "active" && <p className="type-caption" style={{ color: subText, marginBottom: 12 }}>此作品已下架，不能通过编辑重新上架，仍可在“删除作品”区域删除。</p>}
             {(error || !canEdit) && <p role="alert" className="type-caption" style={{ color: "#ef4444", display: "flex", alignItems: "flex-start", gap: 6, marginBottom: 12, maxHeight: 80, overflowY: "auto" }}><AlertCircle size={16} style={{ flexShrink: 0 }} />{error || "请登录作品所属账号后再编辑"}</p>}

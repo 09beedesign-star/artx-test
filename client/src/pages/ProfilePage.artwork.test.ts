@@ -296,6 +296,66 @@ describe("ProfilePage 我的作品真实浏览器行为", () => {
     expect(await mutations()).toEqual([]);
   });
 
+  for (const [width, height, theme] of [[1280, 900, "light"], [1280, 577, "light"], [390, 740, "dark"], [844, 390, "dark"]] as const) {
+    it(`编辑面板 ${width}×${height} ${theme} 标题底栏不裁切，真实滚轮只滚内容`, async () => {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(theme => { const w = window as any; w.theme = theme; w.render(); }, theme);
+      await editButton().click();
+      const measure = () => edit().evaluate(element => {
+        const rect = (node: Element) => { const r = node.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height }; };
+        const form = element.querySelector("form")!;
+        const scroll = form.firstElementChild as HTMLElement;
+        const save = form.querySelector('button[type="submit"]')!;
+        const r = save.getBoundingClientRect();
+        return { dialog: rect(element), header: rect(element.querySelector("header")!), footer: rect(form.querySelector("footer")!), scroll: rect(scroll), scrollTop: scroll.scrollTop, scrollHeight: scroll.scrollHeight, clientHeight: scroll.clientHeight, clientWidth: scroll.clientWidth, scrollWidth: scroll.scrollWidth, outerScroll: element.scrollTop, formScroll: form.scrollTop, backgroundScroll: window.scrollY, hit: save.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)), imageHeight: element.querySelector("img")!.getBoundingClientRect().height };
+      });
+      const initial = await measure();
+      expect(initial.dialog.top).toBeGreaterThanOrEqual(0);
+      expect(initial.dialog.bottom).toBeLessThanOrEqual(height);
+      expect(initial.header.top).toBeGreaterThanOrEqual(initial.dialog.top);
+      expect(initial.header.bottom).toBeLessThanOrEqual(initial.scroll.top + 1);
+      expect(initial.footer.top).toBeGreaterThanOrEqual(initial.scroll.bottom - 1);
+      expect(initial.footer.bottom).toBeCloseTo(initial.dialog.bottom - 1, 0);
+      expect(initial.scroll.height).toBeGreaterThan(30);
+      expect(initial.scrollHeight).toBeGreaterThan(initial.clientHeight + 200);
+      expect(initial.scrollWidth).toBeLessThanOrEqual(initial.clientWidth);
+      expect(initial.scrollTop).toBe(0);
+      expect(initial.outerScroll).toBe(0);
+      expect(initial.formScroll).toBe(0);
+      expect(initial.imageHeight).toBe(280);
+      expect(initial.hit).toBe(true);
+      const x = initial.scroll.left + 12, y = (initial.scroll.top + initial.scroll.bottom) / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.wheel(0, 900);
+      await expect.poll(async () => (await measure()).scrollTop).toBeGreaterThan(100);
+      const moved = await measure();
+      expect(moved.header).toEqual(initial.header);
+      expect(moved.footer).toEqual(initial.footer);
+      expect(moved.outerScroll).toBe(0);
+      expect(moved.formScroll).toBe(0);
+      expect(moved.backgroundScroll).toBe(initial.backgroundScroll);
+      expect(moved.hit).toBe(true);
+      await page.mouse.wheel(0, 10000);
+      await expect.poll(async () => { const m = await measure(); return m.scrollHeight - m.clientHeight - m.scrollTop; }).toBeLessThanOrEqual(1);
+      const remove = page.getByRole("button", { name: "删除作品", exact: true });
+      expect(await remove.evaluate(element => { const r = element.getBoundingClientRect(); return element.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); })).toBe(true);
+      await remove.click();
+      await confirmation().waitFor();
+      await page.getByRole("button", { name: "我再想想", exact: true }).click();
+      await confirmation().waitFor({ state: "detached" });
+      await page.mouse.move(x, y);
+      await page.mouse.wheel(0, -10000);
+      await expect.poll(async () => (await measure()).scrollTop).toBe(0);
+      const reset = await measure();
+      expect(reset.header).toEqual(initial.header);
+      expect(reset.footer).toEqual(initial.footer);
+      expect(reset.hit).toBe(true);
+      expect(await mutations()).toEqual([]);
+      if (process.env.ARTX_EDIT_LAYOUT_SCREENSHOT && width === 1280 && height === 577) await page.screenshot({ path: process.env.ARTX_EDIT_LAYOUT_SCREENSHOT });
+      await page.getByRole("button", { name: "取消", exact: true }).click();
+    });
+  }
+
   it("卡片删除与编辑并列，鼠标和键盘均不冒泡、不提前请求，取消及 ESC 回焦", async () => {
     const positions = await card().evaluate(element => {
       const edit = element.querySelector('button[aria-label^="编辑作品："]')!.getBoundingClientRect();
