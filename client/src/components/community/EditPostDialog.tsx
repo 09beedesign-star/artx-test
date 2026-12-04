@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { AlertCircle, Trash2, Upload, X } from "lucide-react";
+import DeletePostDialog from "./DeletePostDialog";
 import { useAuth } from "@/contexts/AuthContext";
 import { useTheme } from "@/contexts/ThemeContext";
 import { communityAuthHeaders } from "@/lib/community-client";
@@ -58,7 +59,7 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState(post.imageUrl);
   const [error, setError] = useState("");
-  const [pending, setPending] = useState<"save" | "delete" | null>(null);
+  const [pending, setPending] = useState<"save" | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [dragging, setDragging] = useState(false);
   const busy = useRef(false);
@@ -104,56 +105,45 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
     setError("");
   }
 
-  async function submit(action: "save" | "delete") {
-    if (busy.current || !active.current) return;
+  async function submit() {
+    if (busy.current || confirmDelete || !active.current) return;
     if (!canEdit || (communityAuthHeaders().Authorization ?? "") !== authorization) {
       setError("登录身份已变化，请关闭弹窗后重新打开自己的作品"); return;
     }
-    if (action === "delete" && !confirmDelete) return;
-    if (action === "save") {
-      if (post.status && post.status !== "active") { setError("此作品已下架，不能编辑重新上架；仍可删除作品"); return; }
-      if (!title.trim() || title.trim().length > 200) { setError("作品名称必填，且不能超过 200 字"); titleInput.current?.focus(); return; }
-      if (!description.trim() || description.trim().length > 10000) { setError("描述文案必填，且不能超过 10000 字"); return; }
-      if (creativeProcess.length > 10000) { setError("创作思路不能超过 10000 字"); return; }
-      if (prompt.length > 20000) { setError("提示词不能超过 20000 字"); return; }
-      if (!tags.length || tags.length > 20 || tags.some(tag => !tag.trim() || tag.length > 50)) {
-        setError("请选择 1–20 个作品标签，每个标签不能超过 50 字"); return;
-      }
+    if (post.status && post.status !== "active") { setError("此作品已下架，不能编辑重新上架；仍可删除作品"); return; }
+    if (!title.trim() || title.trim().length > 200) { setError("作品名称必填，且不能超过 200 字"); titleInput.current?.focus(); return; }
+    if (!description.trim() || description.trim().length > 10000) { setError("描述文案必填，且不能超过 10000 字"); return; }
+    if (creativeProcess.length > 10000) { setError("创作思路不能超过 10000 字"); return; }
+    if (prompt.length > 20000) { setError("提示词不能超过 20000 字"); return; }
+    if (!tags.length || tags.length > 20 || tags.some(tag => !tag.trim() || tag.length > 50)) {
+      setError("请选择 1–20 个作品标签，每个标签不能超过 50 字"); return;
     }
     busy.current = true;
-    setPending(action);
+    setPending("save");
     setError("");
     const request = new AbortController();
     controller.current = request;
     const isCurrent = () => active.current && !request.signal.aborted && (communityAuthHeaders().Authorization ?? "") === authorization;
     try {
-      let body: FormData | undefined;
-      if (action === "save") {
-        body = new FormData();
-        if (file) body.append("image", file);
-        body.append("title", title.trim());
-        body.append("description", description.trim());
-        body.append("creativeProcess", creativeProcess);
-        body.append("prompt", prompt);
-        body.append("tags", JSON.stringify(tags));
-        DECLARATIONS.forEach(([key]) => body!.append(key, String(!!declarations[key])));
-      }
+      const body = new FormData();
+      if (file) body.append("image", file);
+      body.append("title", title.trim());
+      body.append("description", description.trim());
+      body.append("creativeProcess", creativeProcess);
+      body.append("prompt", prompt);
+      body.append("tags", JSON.stringify(tags));
+      DECLARATIONS.forEach(([key]) => body.append(key, String(!!declarations[key])));
       const response = await fetch(`/api/community/posts/${encodeURIComponent(post.id)}`, {
-        method: action === "save" ? "PATCH" : "DELETE",
+        method: "PATCH",
         headers: communityAuthHeaders(),
         body,
         signal: request.signal,
       });
       const data = await response.json().catch(() => null);
       if (!isCurrent()) return;
-      if (!response.ok) throw new Error(typeof data?.error === "string" ? data.error : `${action === "save" ? "保存" : "删除"}失败（HTTP ${response.status}），请重试`);
-      if (action === "save") {
-        if (!data || data.id !== post.id) throw new Error("保存结果异常，请刷新后确认作品状态");
-        onSaved(data as CommunityPost);
-      } else {
-        if (data?.success !== true) throw new Error("删除结果异常，请刷新后确认作品状态");
-        onDeleted(post.id);
-      }
+      if (!response.ok) throw new Error(typeof data?.error === "string" ? data.error : `保存失败（HTTP ${response.status}），请重试`);
+      if (!data || data.id !== post.id) throw new Error("保存结果异常，请刷新后确认作品状态");
+      onSaved(data as CommunityPost);
       onOpenChange(false);
     } catch (err) {
       if (isCurrent()) setError(err instanceof Error ? err.message : "操作失败，请重试");
@@ -167,7 +157,7 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
   }
 
   function close() {
-    if (!busy.current) onOpenChange(false);
+    if (!busy.current && !confirmDelete) onOpenChange(false);
   }
 
   const inputStyle: CSSProperties = { width: "100%", padding: "var(--space-sm, 10px)", background: inputBg, border: `1px solid ${border}`, borderRadius: "var(--radius-md, 8px)", color: text };
@@ -175,7 +165,7 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
   const labelStyle: CSSProperties = { display: "block", marginBottom: 6, fontWeight: 600 };
   const customTags = tags.filter(tag => !DESIGN_TAGS.some(known => known.id === tag));
 
-  return <Dialog.Root open onOpenChange={value => { if (!value) close(); }}>
+  return <><Dialog.Root open onOpenChange={value => { if (!value) close(); }}>
     <Dialog.Portal container={document.body}>
       <Dialog.Overlay style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", zIndex: 9999 }} />
       <Dialog.Content
@@ -183,8 +173,7 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
         onOpenAutoFocus={event => { event.preventDefault(); titleInput.current?.focus(); }}
         onCloseAutoFocus={event => { event.preventDefault(); if (returnFocus.current?.isConnected) returnFocus.current.focus({ preventScroll: true }); }}
         onEscapeKeyDown={event => {
-          if (busy.current || event.isComposing) event.preventDefault();
-          else if (confirmDelete) { event.preventDefault(); setConfirmDelete(false); }
+          if (busy.current || confirmDelete || event.isComposing) event.preventDefault();
         }}
         onInteractOutside={event => event.preventDefault()}
         style={{ position: "fixed", left: "50%", top: "50%", transform: "translate(-50%, -50%)", zIndex: 10000, width: "min(600px, 90vw)", maxHeight: "90dvh", display: "flex", flexDirection: "column", overflow: "hidden", background: bg, color: text, border: `1px solid ${border}`, borderRadius: "var(--radius-lg, 12px)" }}
@@ -196,7 +185,7 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
           </div>
           <button type="button" aria-label="关闭编辑作品" disabled={!!pending} onClick={close} style={{ ...buttonStyle, padding: 6, border: 0 }}><X size={20} /></button>
         </header>
-        <form onSubmit={(event: FormEvent) => { event.preventDefault(); void submit("save"); }} style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
+        <form onSubmit={(event: FormEvent) => { event.preventDefault(); void submit(); }} style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
           <fieldset disabled={!!pending || !canEdit} style={{ border: 0, margin: 0, minHeight: 0, overflowY: "auto", padding: "var(--space-lg, 24px)", display: "flex", flexDirection: "column", gap: "var(--space-lg, 24px)" }}>
             <div onDragOver={event => { event.preventDefault(); if (!busy.current && canEdit) setDragging(true); }}
               onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
@@ -251,24 +240,17 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
                 <input type="checkbox" checked={!!declarations[key]} onChange={event => setDeclarations(previous => ({ ...previous, [key]: event.target.checked }))} />{label}
               </label>)}
             </fieldset>
-            <section aria-label="危险区" style={{ borderTop: `1px solid ${border}`, paddingTop: 16 }}>
-              <p className="type-body-strong" style={{ color: "#ef4444", marginBottom: 8 }}>危险区</p>
-              <p className="type-caption" style={{ color: subText, marginBottom: 12 }}>删除后作品将从社区同步下架，不会物理删除图片文件。</p>
-              {!confirmDelete ? <button type="button" onClick={() => { setError(""); setConfirmDelete(true); }} style={{ ...buttonStyle, color: "#ef4444", display: "flex", gap: 6, alignItems: "center" }}><Trash2 size={16} />删除作品</button>
-                : <div role="group" aria-label="删除作品二次确认" style={{ padding: 12, border: "1px solid #ef4444", borderRadius: 8 }}>
-                  <p style={{ marginBottom: 12 }}>确定删除此作品？作品会从个人主页与社区同步下架，图片文件不会被物理删除。</p>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                    <button type="button" onClick={() => setConfirmDelete(false)} style={buttonStyle}>保留作品</button>
-                    <button type="button" onClick={() => void submit("delete")} style={{ ...buttonStyle, background: "#b91c1c", color: "#fff", border: 0 }}>确认删除并同步下架</button>
-                  </div>
-                </div>}
+            <section aria-label="删除作品" style={{ borderTop: `1px solid ${border}`, paddingTop: 16 }}>
+              <p className="type-body-strong" style={{ color: "#ef4444", marginBottom: 8 }}>删除作品</p>
+              <p className="type-caption" style={{ color: subText, marginBottom: 12 }}>删除作品后，该作品也会从社区下架。</p>
+              <button type="button" onClick={() => { setError(""); setConfirmDelete(true); }} style={{ ...buttonStyle, color: "#ef4444", display: "flex", gap: 6, alignItems: "center" }}><Trash2 size={16} />删除作品</button>
             </section>
           </fieldset>
           <footer style={{ borderTop: `1px solid ${border}`, padding: "var(--space-lg, 24px)", flexShrink: 0 }}>
-            {post.status && post.status !== "active" && <p className="type-caption" style={{ color: subText, marginBottom: 12 }}>此作品已下架，不能通过编辑重新上架，仍可在危险区删除。</p>}
+            {post.status && post.status !== "active" && <p className="type-caption" style={{ color: subText, marginBottom: 12 }}>此作品已下架，不能通过编辑重新上架，仍可在“删除作品”区域删除。</p>}
             {(error || !canEdit) && <p role="alert" className="type-caption" style={{ color: "#ef4444", display: "flex", alignItems: "flex-start", gap: 6, marginBottom: 12, maxHeight: 80, overflowY: "auto" }}><AlertCircle size={16} style={{ flexShrink: 0 }} />{error || "请登录作品所属账号后再编辑"}</p>}
             <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
-              {pending && <span role="status" className="type-caption" style={{ color: subText, marginRight: "auto" }}>{pending === "save" ? "正在保存…" : "正在删除…"}</span>}
+              {pending && <span role="status" className="type-caption" style={{ color: subText, marginRight: "auto" }}>正在保存…</span>}
               <button type="button" disabled={!!pending} onClick={close} style={buttonStyle}>取消</button>
               <button type="submit" disabled={!!pending || !canEdit || confirmDelete || (!!post.status && post.status !== "active")} style={{ ...buttonStyle, background: isDark ? "#e5e5e5" : "#161616", color: bg, opacity: pending || !canEdit || confirmDelete ? 0.5 : 1 }}>保存修改</button>
             </div>
@@ -276,5 +258,7 @@ function EditPostSession({ post, onOpenChange, onSaved, onDeleted, userId, autho
         </form>
       </Dialog.Content>
     </Dialog.Portal>
-  </Dialog.Root>;
+  </Dialog.Root>
+    <DeletePostDialog post={post} open={confirmDelete} onOpenChange={setConfirmDelete} onDeleted={id => { onDeleted(id); onOpenChange(false); }} />
+  </>;
 }

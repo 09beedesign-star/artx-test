@@ -9,6 +9,7 @@ import { useLocation } from "wouter";
 import { InspirationCard } from "@/components/inspiration/InspirationCard";
 import UploadDialog from "@/components/community/UploadDialog";
 import EditPostDialog from "@/components/community/EditPostDialog";
+import DeletePostDialog from "@/components/community/DeletePostDialog";
 import * as ArtworkDialog from "@radix-ui/react-dialog";
 import { CommunityPromotionBadge } from "@/components/community/CommunityBadges";
 import { InspirationReactionButton } from "@/components/inspiration/InspirationReactionButton";
@@ -317,6 +318,7 @@ export default function ProfilePage() {
   const [previewPost, setPreviewPost] = useState<CommunityPost | null>(null);
   const previewOpener = useRef<HTMLElement | null>(null);
   const [editingPost, setEditingPost] = useState<CommunityPost | null>(null);
+  const [deletingPost, setDeletingPost] = useState<CommunityPost | null>(null);
   const postsToken = readCommunityToken();
   const postsSession = useMemo(() => ({ userId: user?.id, token: postsToken }), [user?.id, postsToken]);
   const currentPostsSession = useRef(postsSession);
@@ -360,6 +362,7 @@ export default function ProfilePage() {
     setMyPosts([]);
     setPreviewPost(null);
     setEditingPost(null);
+    setDeletingPost(null);
     setMyPostsError("");
     setMyPostsLoading(false);
     return () => {
@@ -388,7 +391,7 @@ export default function ProfilePage() {
     setMyPostsLoading(false);
     setMyPosts(previous => previous.filter(item => item.id !== id));
     setPreviewPost(previous => previous?.id === id ? null : previous);
-    toast.success("作品已删除，并从社区下架");
+    toast.success("该作品已删除并从社区下架");
   };
 
   // 卡片配色与灵感推荐专题页保持同源，确保「所有信息保持一致」。
@@ -819,7 +822,7 @@ export default function ProfilePage() {
                           {post.status === "removed" && <span className="ml-2">已下架</span>}
                         </div>
                       </div>
-                      <div className="mt-auto flex justify-end px-4 pb-4">
+                      <div className="mt-auto flex justify-end gap-2 px-4 pb-4">
                         <button
                           type="button"
                           aria-label={`编辑作品：${post.title || "未命名作品"}`}
@@ -829,6 +832,16 @@ export default function ProfilePage() {
                           style={{ color: textPrimary, background: inputBg, border: `1px solid ${border}` }}
                         >
                           <Pencil size={14} />编辑
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`删除作品：${post.title || "未命名作品"}`}
+                          onClick={event => { event.stopPropagation(); setDeletingPost(post); }}
+                          onKeyDown={event => event.stopPropagation()}
+                          className="inline-flex items-center gap-1.5 rounded-[var(--radius-md-design)] px-3 py-2 type-caption"
+                          style={{ color: isDark ? "#ff9090" : "#b43131", background: inputBg, border: `1px solid ${border}` }}
+                        >
+                          <Trash2 size={14} />删除
                         </button>
                       </div>
                     </div>
@@ -942,6 +955,12 @@ export default function ProfilePage() {
         open={!!editingPost && editingPost.userId === user?.id}
         onOpenChange={open => { if (!open) setEditingPost(null); }}
         onSaved={handlePostSaved}
+        onDeleted={handlePostDeleted}
+      />
+      <DeletePostDialog
+        post={deletingPost?.userId === user?.id ? deletingPost : null}
+        open={!!deletingPost && deletingPost.userId === user?.id}
+        onOpenChange={open => { if (!open) setDeletingPost(null); }}
         onDeleted={handlePostDeleted}
       />
 

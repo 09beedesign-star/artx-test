@@ -55,6 +55,7 @@ window.fetch = async (input, options = {}) => {
   const id = decodeURIComponent(url.split('/').pop());
   const finish = () => {
    if (window.mutationMode === 'fail') return response({error: '服务暂不可用'}, 500);
+   if (window.mutationMode === 'invalid') return response({success: false});
    if (options.method === 'DELETE') {window.database[owner] = window.database[owner].filter(post => post.id !== id); return response({success: true});}
    const post = {...window.database[owner].find(post => post.id === id), ...entries, tags: JSON.parse(entries.tags)};
    for (const key of ['isAiGenerated', 'isOriginal', 'isOpenSource', 'allowCommercialUse']) post[key] = entries[key] === 'true';
@@ -155,8 +156,15 @@ afterEach(() => {
 
 const card = (id = "wide") => page.locator(`[data-artx-own-post="${id}"]`);
 const preview = () => page.locator("[data-artx-artwork-fullscreen]");
-const edit = () => page.getByRole("dialog", { name: "编辑作品", exact: true });
+// 二次确认会把编辑层 aria-hidden；等待关闭必须检查真实节点，而非可访问树。
+const edit = () => page.locator('[role="dialog"]:has(#edit-post-title)');
 const editButton = (title = "宽幅作品") => page.getByRole("button", { name: `编辑作品：${title}`, exact: true });
+const deleteButton = (title = "宽幅作品") => page.getByRole("button", { name: `删除作品：${title}`, exact: true });
+const confirmation = () => page.getByRole("alertdialog", { name: "删除作品", exact: true });
+async function settleMutation() {
+  await page.waitForFunction(() => !document.querySelector('[role="dialog"][aria-busy="true"], [role="alertdialog"][aria-busy="true"]'));
+  await settleFrames();
+}
 async function requests() {
   return page.evaluate(() => (window as any).requests as Array<{ url: string; method: string; authorization: string; entries: Record<string, any> }>);
 }
@@ -270,8 +278,8 @@ describe("ProfilePage 我的作品真实浏览器行为", () => {
   it("右下角编辑点击和键盘不冒泡，不打开全屏；ESC 恢复编辑入口焦点", async () => {
     const positions = await card().evaluate(element => {
       const bounds = element.getBoundingClientRect();
-      const button = element.querySelector("button")!.getBoundingClientRect();
-      return { cardRight: bounds.right, cardBottom: bounds.bottom, buttonRight: button.right, buttonBottom: button.bottom };
+      const actions = element.querySelector('button[aria-label^="编辑作品："]')!.parentElement!.getBoundingClientRect();
+      return { cardRight: bounds.right, cardBottom: bounds.bottom, buttonRight: actions.right, buttonBottom: actions.bottom };
     });
     expect(positions.cardRight - positions.buttonRight).toBeLessThan(32);
     expect(positions.cardBottom - positions.buttonBottom).toBeLessThan(32);
@@ -286,6 +294,180 @@ describe("ProfilePage 我的作品真实浏览器行为", () => {
       await expect.poll(() => editButton().evaluate(element => document.activeElement === element)).toBe(true);
     }
     expect(await mutations()).toEqual([]);
+  });
+
+  it("卡片删除与编辑并列，鼠标和键盘均不冒泡、不提前请求，取消及 ESC 回焦", async () => {
+    const positions = await card().evaluate(element => {
+      const edit = element.querySelector('button[aria-label^="编辑作品："]')!.getBoundingClientRect();
+      const remove = element.querySelector('button[aria-label^="删除作品："]')!.getBoundingClientRect();
+      const bounds = element.getBoundingClientRect();
+      return { edit: { right: edit.right, top: edit.top, bottom: edit.bottom }, remove: { left: remove.left, right: remove.right, top: remove.top, bottom: remove.bottom }, right: bounds.right, bottom: bounds.bottom };
+    });
+    expect(Math.abs(positions.edit.top - positions.remove.top)).toBeLessThan(2);
+    expect(positions.remove.left).toBeGreaterThanOrEqual(positions.edit.right);
+    expect(positions.right - positions.remove.right).toBeLessThan(32);
+    expect(positions.bottom - positions.remove.bottom).toBeLessThan(32);
+    for (const trigger of ["click", "Enter", "Space"] as const) {
+      if (trigger === "click") await deleteButton().click();
+      else { await deleteButton().focus(); await page.keyboard.press(trigger); }
+      await confirmation().waitFor();
+      expect(await edit().count()).toBe(0);
+      expect(await preview().count()).toBe(0);
+      expect(await mutations()).toEqual([]);
+      expect(await confirmation().locator("p").innerText()).toBe("删除该作品同时也会在社区下架，你确定吗？");
+      if (trigger === "Space") await page.keyboard.press("Escape");
+      else await page.getByRole("button", { name: "我再想想", exact: true }).click();
+      await confirmation().waitFor({ state: "detached" });
+      await expect.poll(() => deleteButton().evaluate(element => element === document.activeElement)).toBe(true);
+    }
+    expect(await page.locator("[data-artx-own-post]").count()).toBe(3);
+    expect(await mutations()).toEqual([]);
+    expect(await page.evaluate(() => (window as any).toasts)).toEqual([]);
+  });
+
+  for (const entry of ["card", "edit"] as const) {
+    it(`${entry} 入口确认层的真实样式、body portal、遮挡命中、底部按钮和焦点圈定一致`, async () => {
+      if (entry === "card") await deleteButton().click();
+      else {
+        await editButton().click();
+        expect(await page.getByRole("region", { name: "删除作品", exact: true }).count()).toBe(1);
+        expect(await page.getByText("危险区", { exact: true }).count()).toBe(0);
+        await page.getByRole("button", { name: "删除作品", exact: true }).click();
+      }
+      const geometry = await confirmation().evaluate(element => {
+        const rect = element.getBoundingClientRect();
+        const footer = element.querySelector("footer")!;
+        const footerRect = footer.getBoundingClientRect();
+        const description = document.getElementById(element.getAttribute("aria-describedby")!)!;
+        return { portal: element.parentElement === document.body, background: getComputedStyle(element).backgroundColor, description: description.textContent, hit: element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)), footerBelow: footerRect.top >= description.getBoundingClientRect().bottom, footerInside: footerRect.bottom <= rect.bottom, buttons: [...footer.querySelectorAll("button")].map(button => { const css = getComputedStyle(button); const bounds = button.getBoundingClientRect(); return { text: button.textContent, background: css.backgroundColor, color: css.color, borderColor: css.borderTopColor, borderStyle: css.borderTopStyle, borderWidth: css.borderTopWidth, hit: button.contains(document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2)) }; }) };
+      });
+      expect(geometry).toMatchObject({ portal: true, background: "rgb(255, 255, 255)", description: "删除该作品同时也会在社区下架，你确定吗？", hit: true, footerBelow: true, footerInside: true });
+      expect(geometry.buttons).toEqual([
+        { text: "确定删除", background: "rgb(180, 49, 49)", color: "rgb(255, 255, 255)", borderColor: "rgb(180, 49, 49)", borderStyle: "solid", borderWidth: "1px", hit: true },
+        { text: "我再想想", background: "rgba(0, 0, 0, 0)", color: "rgb(22, 22, 22)", borderColor: "rgb(22, 22, 22)", borderStyle: "solid", borderWidth: "1px", hit: true },
+      ]);
+      expect(await page.getByRole("button", { name: "我再想想", exact: true }).evaluate(element => element === document.activeElement)).toBe(true);
+      for (const key of ["Tab", "Tab", "Shift+Tab"]) {
+        await page.keyboard.press(key);
+        expect(await confirmation().evaluate(element => element.contains(document.activeElement))).toBe(true);
+      }
+      await page.mouse.click(3, 3);
+      expect(await confirmation().count()).toBe(1);
+      expect(await mutations()).toEqual([]);
+      if (entry === "edit") expect(await page.locator('[role="dialog"]').getAttribute("aria-hidden")).toBe("true");
+      await page.getByRole("button", { name: "我再想想", exact: true }).click();
+      if (entry === "edit") await page.getByRole("button", { name: "取消", exact: true }).click();
+    });
+  }
+
+  it("小屏深色确认层仍完整可见、按钮可命中且焦点不逃逸", async () => {
+    await page.setViewportSize({ width: 390, height: 320 });
+    await page.evaluate(() => { const w = window as any; w.theme = "dark"; w.render(); });
+    const contrast = await deleteButton().evaluate(element => {
+      const css = getComputedStyle(element);
+      const luminance = (color: string) => {
+        const rgb = color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map(value => {
+          const channel = value / 255;
+          return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+        });
+        return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+      };
+      const foreground = luminance(css.color), background = luminance(css.backgroundColor);
+      return (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05);
+    });
+    expect(contrast).toBeGreaterThanOrEqual(4.5);
+    await deleteButton().click();
+    const geometry = await confirmation().evaluate(element => {
+      const bounds = element.getBoundingClientRect();
+      return { left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom, width: innerWidth, height: innerHeight, background: getComputedStyle(element).backgroundColor, color: getComputedStyle(element).color, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth };
+    });
+    expect(geometry.background).toBe("rgb(30, 30, 30)");
+    expect(geometry.color).toBe("rgb(229, 229, 229)");
+    expect(geometry.left).toBeGreaterThanOrEqual(15);
+    expect(geometry.top).toBeGreaterThanOrEqual(15);
+    expect(geometry.right).toBeLessThanOrEqual(geometry.width - 15);
+    expect(geometry.bottom).toBeLessThanOrEqual(geometry.height - 15);
+    expect(geometry.scrollWidth).toBeLessThanOrEqual(geometry.clientWidth);
+    for (const name of ["确定删除", "我再想想"]) {
+      const button = page.getByRole("button", { name, exact: true });
+      expect(await button.evaluate(element => { const bounds = element.getBoundingClientRect(); return element.contains(document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2)); })).toBe(true);
+    }
+    await page.keyboard.press("Shift+Tab");
+    expect(await confirmation().evaluate(element => element.contains(document.activeElement))).toBe(true);
+    await page.getByRole("button", { name: "我再想想", exact: true }).click();
+    await expect.poll(() => deleteButton().evaluate(element => element === document.activeElement)).toBe(true);
+  });
+
+  it("卡片确认成功只删除目标，发送认证 DELETE 并精确提示下架", async () => {
+    await deleteButton("竖幅作品").click();
+    expect(await mutations()).toEqual([]);
+    await page.getByRole("button", { name: "确定删除", exact: true }).click();
+    await confirmation().waitFor({ state: "detached" });
+    await settleMutation();
+    expect(await card("portrait").count()).toBe(0);
+    expect(await card().count()).toBe(1);
+    expect(await card("long").count()).toBe(1);
+    expect(await mutations()).toEqual([{ url: "/api/community/posts/portrait", method: "DELETE", authorization: "Bearer token-owner", entries: null }]);
+    expect(await page.getByTestId("profile-reaction-tab-myPosts").innerText()).toContain("2");
+    expect(await page.evaluate(() => (window as any).toasts)).toEqual([{ kind: "success", message: "该作品已删除并从社区下架" }]);
+  });
+
+  it("卡片删除 hold 防重入，ESC/取消禁用，失败保留列表且恢复重试", async () => {
+    await deleteButton().click();
+    await page.evaluate(() => { (window as any).mutationMode = "hold"; });
+    const confirm = page.getByRole("button", { name: "确定删除", exact: true });
+    await confirm.evaluate(element => { (element as HTMLButtonElement).click(); (element as HTMLButtonElement).click(); });
+    await page.waitForFunction(() => (window as any).heldMutations.length === 1);
+    expect(await confirmation().getAttribute("aria-busy")).toBe("true");
+    expect(await confirm.isDisabled()).toBe(true);
+    expect(await page.getByRole("button", { name: "我再想想", exact: true }).isDisabled()).toBe(true);
+    await page.keyboard.press("Escape");
+    expect(await confirmation().count()).toBe(1);
+    expect(await mutations()).toHaveLength(1);
+    await page.evaluate(() => { const w = window as any; w.mutationMode = "fail"; w.heldMutations.splice(0).forEach((release: () => void) => release()); });
+    await settleMutation();
+    expect(await page.getByRole("alert").innerText()).toBe("服务暂不可用");
+    expect(await page.locator("[data-artx-own-post]").count()).toBe(3);
+    expect(await page.evaluate(() => (window as any).toasts)).toEqual([]);
+    expect(await confirm.isEnabled()).toBe(true);
+    await page.evaluate(() => { (window as any).mutationMode = "success"; });
+    await confirm.click();
+    await confirmation().waitFor({ state: "detached" });
+    expect(await card().count()).toBe(0);
+    expect(await mutations()).toHaveLength(2);
+    expect(await page.evaluate(() => (window as any).toasts)).toEqual([{ kind: "success", message: "该作品已删除并从社区下架" }]);
+  });
+
+  for (const entry of ["card", "edit"] as const) {
+    it(`${entry} 入口异常成功响应不得删除列表或触发成功提示`, async () => {
+      if (entry === "card") await deleteButton().click();
+      else { await editButton().click(); await page.getByRole("button", { name: "删除作品", exact: true }).click(); }
+      await page.evaluate(() => { (window as any).mutationMode = "invalid"; });
+      await page.getByRole("button", { name: "确定删除", exact: true }).click();
+      await settleMutation();
+      expect(await page.getByRole("alert").innerText()).toContain("删除结果异常");
+      expect(await confirmation().count()).toBe(1);
+      expect(await page.locator("[data-artx-own-post]").count()).toBe(3);
+      expect(await page.evaluate(() => (window as any).toasts)).toEqual([]);
+      await page.getByRole("button", { name: "我再想想", exact: true }).click();
+      if (entry === "edit") await page.getByRole("button", { name: "取消", exact: true }).click();
+    });
+  }
+
+  it("卡片旧删除响应在换号后不能提示成功或污染新账号列表", async () => {
+    await deleteButton().click();
+    await page.evaluate(() => { (window as any).mutationMode = "hold"; });
+    await page.getByRole("button", { name: "确定删除", exact: true }).click();
+    await page.waitForFunction(() => (window as any).heldMutations.length === 1);
+    await page.evaluate(() => (window as any).switchAccount("other"));
+    await confirmation().waitFor({ state: "detached" });
+    await card("other-post").waitFor();
+    await page.evaluate(() => { const w = window as any; w.mutationMode = "success"; w.heldMutations.splice(0).forEach((release: () => void) => release()); });
+    await settleMutation();
+    expect(await page.locator("[data-artx-own-post]").count()).toBe(1);
+    expect(await card("other-post").innerText()).toContain("另一个账号作品");
+    expect(await page.evaluate(() => (window as any).toasts)).toEqual([]);
+    expect(await mutations()).toEqual([{ url: "/api/community/posts/wide", method: "DELETE", authorization: "Bearer token-owner", entries: null }]);
   });
 
   it("保存全部文本、标签和声明并换图后，卡片及再次编辑/全屏均使用服务端新值", async () => {
@@ -327,22 +509,23 @@ describe("ProfilePage 我的作品真实浏览器行为", () => {
   it("删除二次确认可取消，失败保留列表，成功认证删除只移除目标卡片", async () => {
     await editButton().click();
     await page.getByRole("button", { name: "删除作品", exact: true }).click();
-    await page.getByRole("button", { name: "保留作品", exact: true }).click();
+    await page.getByRole("button", { name: "我再想想", exact: true }).click();
     expect(await mutations()).toEqual([]);
     await page.getByRole("button", { name: "取消", exact: true }).click();
     expect(await card().count()).toBe(1);
     await editButton().click();
     await page.getByRole("button", { name: "删除作品", exact: true }).click();
     await page.evaluate(() => { (window as any).mutationMode = "fail"; });
-    await page.getByRole("button", { name: "确认删除并同步下架", exact: true }).click();
+    await page.getByRole("button", { name: "确定删除", exact: true }).click();
     await page.getByRole("alert").filter({ hasText: "服务暂不可用" }).waitFor();
-    expect(await page.getByLabel("作品名称", { exact: false }).inputValue()).toBe("宽幅作品");
+    expect(await page.locator("#edit-post-title").inputValue()).toBe("宽幅作品");
+    await page.getByRole("button", { name: "我再想想", exact: true }).click();
     await page.getByRole("button", { name: "关闭编辑作品" }).click();
     expect(await page.locator("[data-artx-own-post]").count()).toBe(3);
     await editButton().click();
     await page.getByRole("button", { name: "删除作品", exact: true }).click();
     await page.evaluate(() => { (window as any).mutationMode = "success"; });
-    await page.getByRole("button", { name: "确认删除并同步下架", exact: true }).click();
+    await page.getByRole("button", { name: "确定删除", exact: true }).click();
     await edit().waitFor({ state: "detached" });
     expect(await card().count()).toBe(0);
     expect(await card("portrait").count()).toBe(1);
@@ -351,6 +534,7 @@ describe("ProfilePage 我的作品真实浏览器行为", () => {
     const sent = await mutations();
     expect(sent).toHaveLength(2);
     for (const request of sent) expect(request).toEqual({ url: "/api/community/posts/wide", method: "DELETE", authorization: "Bearer token-owner", entries: null });
+    expect(await page.evaluate(() => (window as any).toasts)).toEqual([{ kind: "success", message: "该作品已删除并从社区下架" }]);
   });
 
   for (const action of ["save", "delete"] as const) {
@@ -362,7 +546,7 @@ describe("ProfilePage 我的作品真实浏览器行为", () => {
         await page.getByRole("button", { name: "保存修改", exact: true }).click();
       } else {
         await page.getByRole("button", { name: "删除作品", exact: true }).click();
-        await page.getByRole("button", { name: "确认删除并同步下架", exact: true }).click();
+        await page.getByRole("button", { name: "确定删除", exact: true }).click();
       }
       await edit().waitFor({ state: "detached" });
       await releaseLists();
@@ -394,7 +578,7 @@ describe("ProfilePage 我的作品真实浏览器行为", () => {
         await page.getByRole("button", { name: "保存修改", exact: true }).click();
       } else {
         await page.getByRole("button", { name: "删除作品", exact: true }).click();
-        await page.getByRole("button", { name: "确认删除并同步下架", exact: true }).click();
+        await page.getByRole("button", { name: "确定删除", exact: true }).click();
       }
       await page.waitForFunction(() => (window as any).heldMutations.length === 1);
       await page.evaluate(() => (window as any).switchAccount("other"));

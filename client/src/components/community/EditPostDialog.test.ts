@@ -108,7 +108,7 @@ async function state() {
   });
 }
 async function settle() {
-  await page.waitForFunction(() => !document.querySelector('[role="dialog"][aria-busy="true"]'));
+  await page.waitForFunction(() => !document.querySelector('[role="dialog"][aria-busy="true"], [role="alertdialog"][aria-busy="true"]'));
 }
 
 // 所有断言均针对真实 DOM、表单请求或回调，不读取组件源码。
@@ -228,22 +228,99 @@ describe("EditPostDialog 真实浏览器行为", () => {
   it("删除需二次确认，失败保留内容，成功发 DELETE 并通知下架", async () => {
     await page.getByRole("button", { name: "删除作品", exact: true }).click();
     expect((await state()).requests).toHaveLength(0);
-    expect(await page.getByRole("group", { name: "删除作品二次确认" }).innerText()).toContain("社区同步下架");
-    await page.getByRole("button", { name: "保留作品", exact: true }).click();
+    expect(await page.getByRole("alertdialog", { name: "删除作品", exact: true }).getAttribute("aria-describedby")).toBeTruthy();
+    expect(await page.getByRole("alertdialog").locator("p").innerText()).toBe("删除该作品同时也会在社区下架，你确定吗？");
+    await page.getByRole("button", { name: "我再想想", exact: true }).click();
     expect((await state()).requests).toHaveLength(0);
     await page.getByRole("button", { name: "删除作品", exact: true }).click();
     await page.evaluate(() => { (window as any).mode = "fail"; });
-    await page.getByRole("button", { name: "确认删除并同步下架", exact: true }).click();
+    await page.getByRole("button", { name: "确定删除", exact: true }).click();
     await settle();
     expect((await state()).deleted).toHaveLength(0);
     expect(await page.getByRole("alert").innerText()).toContain("服务暂不可用");
-    expect(await page.getByLabel("作品名称", { exact: false }).inputValue()).toBe("原作品");
+    expect(await page.locator("#edit-post-title").inputValue()).toBe("原作品");
     await page.evaluate(() => { (window as any).mode = "success"; });
-    await page.getByRole("button", { name: "确认删除并同步下架", exact: true }).click();
+    await page.getByRole("button", { name: "确定删除", exact: true }).click();
     await settle();
     expect((await state()).requests[1]).toMatchObject({ method: "DELETE", url: "/api/community/posts/post-1" });
     expect((await state()).deleted).toEqual(["post-1"]);
   });
+
+  it("删除作品区域打开独立 body 确认层，遮挡编辑内容并将焦点安全归还", async () => {
+    const section = page.getByRole("region", { name: "删除作品", exact: true });
+    expect(await section.locator("p").first().innerText()).toBe("删除作品");
+    expect(await page.getByText("危险区", { exact: true }).count()).toBe(0);
+    await page.getByLabel("作品名称", { exact: false }).fill("确认时保留的草稿");
+    const trigger = section.getByRole("button", { name: "删除作品", exact: true });
+    await trigger.click();
+    const confirmation = page.getByRole("alertdialog", { name: "删除作品", exact: true });
+    expect(await confirmation.evaluate(element => element.parentElement === document.body)).toBe(true);
+    expect(await page.locator('[role="dialog"]').getAttribute("aria-hidden")).toBe("true");
+    expect(await page.getByRole("dialog").count()).toBe(0);
+    expect(await page.locator("#edit-post-title").inputValue()).toBe("确认时保留的草稿");
+    expect(await confirmation.evaluate(element => element.contains(document.activeElement))).toBe(true);
+    await page.getByRole("button", { name: "确定删除", exact: true }).focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    expect(await confirmation.evaluate(element => element.contains(document.activeElement))).toBe(true);
+    await page.mouse.click(3, 3);
+    expect(await confirmation.count()).toBe(1);
+    await page.evaluate(() => { document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect((await state()).requests).toEqual([]);
+    await page.getByRole("button", { name: "我再想想", exact: true }).click();
+    await confirmation.waitFor({ state: "detached" });
+    await expect.poll(() => trigger.evaluate(element => element === document.activeElement)).toBe(true);
+    expect(await page.getByLabel("作品名称", { exact: false }).inputValue()).toBe("确认时保留的草稿");
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog").waitFor({ state: "detached" });
+    expect((await state()).closed).toBe(1);
+  });
+
+  it("删除等待时禁止重入、ESC 和取消，失败后恢复重试", async () => {
+    await page.getByRole("button", { name: "删除作品", exact: true }).click();
+    await page.evaluate(() => { (window as any).mode = "hold"; });
+    const confirm = page.getByRole("button", { name: "确定删除", exact: true });
+    await confirm.evaluate(element => { (element as HTMLButtonElement).click(); (element as HTMLButtonElement).click(); });
+    await page.waitForFunction(() => (window as any).requests.length === 1);
+    expect(await confirm.isDisabled()).toBe(true);
+    expect(await page.getByRole("button", { name: "我再想想", exact: true }).isDisabled()).toBe(true);
+    expect(await page.getByRole("alertdialog").getAttribute("aria-busy")).toBe("true");
+    await page.keyboard.press("Escape");
+    expect(await page.getByRole("alertdialog").count()).toBe(1);
+    expect((await state()).closed).toBe(0);
+    expect((await state()).requests).toHaveLength(1);
+    await page.evaluate(() => { const w = window as any; w.mode = "fail"; w.release(); });
+    await settle();
+    expect(await page.getByRole("alert").innerText()).toBe("服务暂不可用");
+    expect(await confirm.isEnabled()).toBe(true);
+    expect(await page.getByRole("button", { name: "我再想想", exact: true }).isEnabled()).toBe(true);
+    expect((await state()).deleted).toEqual([]);
+    await page.getByRole("button", { name: "我再想想", exact: true }).click();
+    await page.getByRole("button", { name: "取消", exact: true }).click();
+    expect((await state()).closed).toBe(1);
+  });
+
+  for (const rerender of [false, true]) {
+    it(`删除途中${rerender ? "换账号" : "仅换令牌"}后旧响应不删除也不关闭`, async () => {
+      await page.getByRole("button", { name: "删除作品", exact: true }).click();
+      await page.evaluate(() => { (window as any).mode = "hold"; });
+      await page.getByRole("button", { name: "确定删除", exact: true }).click();
+      await page.evaluate(rerender => {
+        const w = window as any;
+        localStorage.setItem("artx-auth-session", JSON.stringify({ token: "changed-token", user: { id: "other" } }));
+        if (rerender) { w.auth = { isAuthenticated: true, user: { id: "other" } }; w.render(); }
+        w.release();
+      }, rerender);
+      await settle();
+      expect((await state()).deleted).toEqual([]);
+      expect((await state()).closed).toBe(0);
+      expect(await page.getByRole("alert").innerText()).toContain(rerender ? "作品所属账号" : "登录身份已变化");
+      if (!rerender) {
+        await page.getByRole("button", { name: "确定删除", exact: true }).click();
+        expect((await state()).requests).toHaveLength(1);
+      }
+    });
+  }
 
   it("必填内容与标签上限阻止请求，输入字段具有长度限制", async () => {
     const title = page.getByLabel("作品名称", { exact: false });
@@ -276,7 +353,7 @@ describe("EditPostDialog 真实浏览器行为", () => {
     expect(await page.getByRole("alert").innerText()).toContain("已下架");
     expect((await state()).requests).toHaveLength(0);
     await page.getByRole("button", { name: "删除作品", exact: true }).click();
-    await page.getByRole("button", { name: "确认删除并同步下架", exact: true }).click();
+    await page.getByRole("button", { name: "确定删除", exact: true }).click();
     await settle();
     expect((await state()).deleted).toEqual(["post-1"]);
     expect((await state()).requests[0].method).toBe("DELETE");
@@ -313,7 +390,7 @@ describe("EditPostDialog 真实浏览器行为", () => {
   it("旧删除响应不能下架新作品，关闭重开后旧请求也不能回调", async () => {
     await page.getByRole("button", { name: "删除作品", exact: true }).click();
     await page.evaluate(() => { (window as any).mode = "hold"; });
-    await page.getByRole("button", { name: "确认删除并同步下架", exact: true }).click();
+    await page.getByRole("button", { name: "确定删除", exact: true }).click();
     await page.evaluate(() => {
       const w = window as any; w.open = false; w.render();
       w.post = { ...w.post, id: "post-2", title: "新作品" }; w.open = true; w.render(); w.release();
@@ -335,7 +412,7 @@ describe("EditPostDialog 真实浏览器行为", () => {
     expect((await state()).closed).toBe(0);
     await page.getByRole("button", { name: "删除作品", exact: true }).click();
     await page.evaluate(() => { window.fetch = async () => new Response("{}", { status: 200 }); });
-    await page.getByRole("button", { name: "确认删除并同步下架", exact: true }).click();
+    await page.getByRole("button", { name: "确定删除", exact: true }).click();
     await settle();
     expect(await page.getByRole("alert").innerText()).toContain("删除结果异常");
     expect((await state()).deleted).toHaveLength(0);
