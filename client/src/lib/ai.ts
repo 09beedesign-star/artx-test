@@ -61,10 +61,9 @@ type OrchestrateResponse = ApiErrorResponse & {
   providerTaskIds?: string[];
 };
 
-export type BackgroundImageTask = {
+export type BackgroundImageTask = ImageTaskTracking & Partial<GeneratedImagesResponse> & {
   taskId: string;
   status: "pending" | "completed" | "failed";
-  images?: GeneratedImageResult[];
   error?: string;
 };
 
@@ -148,6 +147,8 @@ export type GeneratedImagesResponse = {
   images: GeneratedImageResult[];
   providerTaskId?: string;
   providerTaskIds?: string[];
+  providerRequestId?: string;
+  providerRequestIds?: string[];
 };
 
 export type ImageTextRegion = {
@@ -214,6 +215,10 @@ function toGeneratedImagesResponse(result: Partial<GeneratedImagesResponse>): Ge
     images: (result.images || []).map(normalizeGeneratedImage),
     providerTaskId: result.providerTaskId || providerTaskIds?.[0],
     providerTaskIds,
+    providerRequestId: result.providerRequestId || result.providerRequestIds?.[0],
+    providerRequestIds: result.providerRequestIds?.length
+      ? result.providerRequestIds
+      : result.providerRequestId ? [result.providerRequestId] : undefined,
   };
 }
 
@@ -849,7 +854,7 @@ export async function waitForImageGenerationTask(
     if (signal?.aborted) throw createAiAbortError();
     try {
       const task = await getBackgroundImageGenerationTask(taskId);
-      if (task.status === "completed") return { images: task.images || [] };
+      if (task.status === "completed") return toGeneratedImagesResponse(task);
       if (task.status === "failed") throw new Error(task.error || "图像生成失败");
     } catch (error) {
       // 中止优先于一切错误分类：中止期间拿到的任何错误都不该被报给用户。

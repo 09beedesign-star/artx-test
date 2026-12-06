@@ -160,6 +160,19 @@ describe("图片请求执行链路追踪", () => {
     expect(event).not.toHaveProperty("providerTaskId");
   });
 
+  it.each([false, true])("同步和后台轮询均保留所有真实上游任务号与请求号：后台=%s", async background => {
+    const ids = {
+      providerTaskId: "upstream-task-1", providerTaskIds: ["upstream-task-1", "upstream-task-2"],
+      providerRequestId: "upstream-request-1", providerRequestIds: ["upstream-request-1", "upstream-request-2"],
+    };
+    fetchMock.mockResolvedValue(json({ status: "completed", images: [{ src: "/uploads/result.png", width: 100, height: 100 }], ...ids }));
+    const result = background
+      ? await waitForImageGenerationTask("existing")
+      : await generateImages({ prompt: "海报" });
+    expect(result).toMatchObject(ids);
+    expect(result.images[0].src).toBe("https://tracking.test/uploads/result.png");
+  });
+
   it("中止轮询不启动新请求，也不伪报供应商失败", async () => {
     const controller = new AbortController();
     controller.abort();
