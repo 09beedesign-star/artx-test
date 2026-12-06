@@ -436,7 +436,10 @@ async function fetchAiJson<T extends ApiErrorResponse>(
   allowLocalFallback = true,
   reportFailure = true,
 ): Promise<T> {
-  body = prepareImageTaskRequest(endpoint.slice(endpoint.indexOf("/api/")), body);
+  const preparedBody = prepareImageTaskRequest(endpoint.slice(endpoint.indexOf("/api/")), body);
+  // 图片追踪封装仅对图片请求返回新对象；受理结果未知时不能跨后端重发。
+  const isImageRequest = preparedBody !== body;
+  body = preparedBody;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -484,7 +487,7 @@ async function fetchAiJson<T extends ApiErrorResponse>(
       if (reportFailure) reportImageRequestFailure(endpoint, body, timeoutError, getAiAuthHeaders());
       throw timeoutError;
     }
-    const fallbackEndpoint = allowLocalFallback ? getLocalAiFallbackEndpoint(endpoint) : "";
+    const fallbackEndpoint = allowLocalFallback && !isImageRequest ? getLocalAiFallbackEndpoint(endpoint) : "";
     if (fallbackEndpoint && fallbackEndpoint !== endpoint && isAiBackendConnectionError(error)) {
       aiApiBaseOverride = ART_X_TEST_AI_API_BASE_URL;
       return fetchAiJson<T>(fallbackEndpoint, body, fallbackError, timeoutMs, false, reportFailure);
@@ -728,33 +731,27 @@ export async function generateImages({
   ].filter(Boolean).join("\n");
   if (signal?.aborted) throw createAiAbortError();
   if (generationId) {
-    try {
-      await startBackgroundImageGeneration({
-        taskId: generationId,
-        parentTaskId,
-        source,
-        prompt,
-        model,
-        ratio: resolvedRatio,
-        count,
-        style,
-        referencesEnabled,
-        referencedAssets,
-        skillId,
-        targetWidth,
-        targetHeight,
-        aspectLockWidth,
-        aspectLockHeight,
-        frameTarget,
-        deliverable,
-      });
-      return await waitForImageGenerationTask(generationId, signal);
-    } catch (error) {
-      // ⚠️ 中止必须先于「后端连接错误」判定返回，否则中止会被误当成
-      // 连不上后端，进而回落到下面的同步 orchestrate 又跑一次生成。
-      if (isAiAbortError(error)) throw error;
-      if (!isAiBackendConnectionError(error)) throw error;
-    }
+    await startBackgroundImageGeneration({
+      taskId: generationId,
+      parentTaskId,
+      source,
+      prompt,
+      model,
+      ratio: resolvedRatio,
+      count,
+      style,
+      referencesEnabled,
+      referencedAssets,
+      skillId,
+      targetWidth,
+      targetHeight,
+      aspectLockWidth,
+      aspectLockHeight,
+      frameTarget,
+      deliverable,
+    });
+    // 启动或轮询失败直接保留原错误，不能再同步提交一次生成。
+    return waitForImageGenerationTask(generationId, signal);
   }
   if (signal?.aborted) throw createAiAbortError();
   const result = await postAiOrchestrate({

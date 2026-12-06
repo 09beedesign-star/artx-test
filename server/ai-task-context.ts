@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 
 export type ProviderTrace = {
   providerTaskId?: string;
@@ -7,9 +8,19 @@ export type ProviderTrace = {
   phase?: string;
 };
 
+export type ProviderSubmission = {
+  attemptId: string;
+  provider: string;
+  phase: string;
+  state: "unknown" | "accepted" | "rejected";
+  providerTaskId?: string;
+};
+
 // 入口为每个后台任务单独创建 {}，并在成功或失败后读取同一个 context。
 export type AiTaskTraceContext = {
   providerTraces?: ProviderTrace[];
+  providerSubmissions?: ProviderSubmission[];
+  onProviderSubmission?: (submission: ProviderSubmission) => Promise<void>;
   onProviderTrace?: (trace: ProviderTrace) => Promise<void>;
   providerTracePersistenceError?: unknown;
 };
@@ -19,6 +30,7 @@ export type AiTaskTraceSnapshot = {
   providerRequestId?: string;
   providerRequestIds: string[];
   providerTraces: ProviderTrace[];
+  providerSubmissions: ProviderSubmission[];
 };
 
 const storage = new AsyncLocalStorage<AiTaskTraceContext>();
@@ -33,6 +45,7 @@ export function getAiTaskTraceSnapshot(context = storage.getStore()): AiTaskTrac
     providerRequestId: providerRequestIds[0],
     providerRequestIds,
     providerTraces,
+    providerSubmissions: (context?.providerSubmissions || []).map((submission) => ({ ...submission })),
   };
 }
 
@@ -61,13 +74,50 @@ export function recordProviderTrace(trace: ProviderTrace): Promise<void> {
   traces.push(entry);
   const persist = context.onProviderTrace;
   if (!persist) return flushAiTaskTrace(context);
-  const pending = flushAiTaskTrace(context).then(() => persist({ ...entry }));
+  // 之前写失败不应阻止本次响应后续编号独立落盘，但业务屏障必须保持失败。
+  // 这里只继续保存已经收到的证据，绝不据此允许轮询、下载或重新创建任务。
+  return queuePersistence(context, () => persist({ ...entry }));
+}
+
+function queuePersistence(context: AiTaskTraceContext, persist: () => Promise<void>): Promise<void> {
+  const previous = flushAiTaskTrace(context);
+  const pending = previous.then(
+    () => persist(),
+    async (firstError: unknown) => {
+      try { await persist(); } catch {}
+      throw firstError;
+    },
+  );
   pendingWrites.set(context, pending);
-  // 为未 await 的旧调用点登记拒绝处理，但保留原队列的拒绝供 await/flush 传播。
+  // 为未 await 的旧调用点登记拒绝处理，保留首个失败供 await/flush 传播。
   void pending.catch((error: unknown) => {
-    context.providerTracePersistenceError = error;
+    context.providerTracePersistenceError ??= error;
   });
   return pending;
+}
+
+export async function beginProviderSubmission(provider: string, phase: string): Promise<ProviderSubmission> {
+  const context = storage.getStore();
+  // 之前任意证据写失败都禁止再创建付费任务。
+  await flushAiTaskTrace(context);
+  const submission: ProviderSubmission = { attemptId: randomUUID(), provider, phase, state: "unknown" };
+  if (context) {
+    (context.providerSubmissions ||= []).push(submission);
+    const persist = context.onProviderSubmission;
+    if (persist) await queuePersistence(context, () => persist({ ...submission }));
+  }
+  return submission;
+}
+
+export async function finishProviderSubmission(submission: ProviderSubmission, state: "accepted" | "rejected", providerTaskId?: string): Promise<void> {
+  await flushAiTaskTrace();
+  if (submission.state !== "unknown") return;
+  const entry: ProviderSubmission = { ...submission, state, providerTaskId: providerTaskId?.trim() || undefined };
+  const context = storage.getStore();
+  const persist = context?.onProviderSubmission;
+  if (context && persist) await queuePersistence(context, () => persist({ ...entry }));
+  // 终态写失败时仍保留 unknown，不用内存中的成功掩盖持久化失败。
+  Object.assign(submission, entry);
 }
 
 // 降级、重试及超时出口必须先等待已捕获编号落盘；失败时保留出口收到的原始异常。

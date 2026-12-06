@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { runWithAiTaskTrace, getAiTaskTraceSnapshot, type AiTaskTraceContext } from "./ai-task-context";
 import {
   AiTaskTraceError, beginAiTaskTrace, getAiTaskTrace, listAiTaskTraces,
-  recordAiTaskClientEvent, recordAiTaskProviderTrace, finishAiTaskTrace,
+  recordAiTaskClientEvent, recordAiTaskProviderTrace, recordAiTaskProviderSubmission, finishAiTaskTrace,
   failInterruptedAiTaskTraces, sanitizeAiTaskError, aiTaskIdentifier, type AiTaskTrace,
 } from "./ai-task-trace-store";
 import { createServer } from "http";
@@ -1211,6 +1211,7 @@ async function handleTrackedAiRequest<T>(
     trace = await acceptAiTask(req, res, user);
     if (!trace) return;
     traceContext.onProviderTrace = async (entry) => { await recordAiTaskProviderTrace(trace!.taskId, user!.id, [entry]); };
+    traceContext.onProviderSubmission = async (entry) => { await recordAiTaskProviderSubmission(trace!.taskId, user!.id, entry); };
     assertUserCanUseSelectableModel(user, resolveRequestAccessModel(req.body, tracking.model, tracking.capabilityKey), tracking.capabilityKey);
     /*
      * ⚠️⚠️⚠️ 记忆注入收口在这里 —— 13 条 AI 路由共用这一个入口。
@@ -1875,6 +1876,7 @@ async function startServer() {
     const taskId = trace.taskId;
     const traceContext: AiTaskTraceContext = {
       onProviderTrace: async (entry) => { await recordAiTaskProviderTrace(taskId, user.id, [entry]); },
+      onProviderSubmission: async (entry) => { await recordAiTaskProviderSubmission(taskId, user.id, entry); },
     };
     let taskCapability;
     try {
@@ -2289,6 +2291,7 @@ async function startServer() {
       trace = await acceptAiTask(req, res, user);
       if (!trace) return;
       traceContext.onProviderTrace = async (entry) => { await recordAiTaskProviderTrace(trace!.taskId, user!.id, [entry]); };
+      traceContext.onProviderSubmission = async (entry) => { await recordAiTaskProviderSubmission(trace!.taskId, user!.id, entry); };
       const preflightCapabilityKey = requestedOrchestratorCapability(req.body);
       // 文本预检沿用原 tracking 型号；手选权限另按本次型号校验，实际执行可有序降级。
       const preflightModel = preflightCapabilityKey === "text_generation"

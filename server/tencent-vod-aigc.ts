@@ -5,7 +5,7 @@
  */
 import crypto from "crypto";
 import axios from "axios";
-import { assertAiTaskTracePersistence, recordProviderTrace } from "./ai-task-context";
+import { assertAiTaskTracePersistence, beginProviderSubmission, finishProviderSubmission, recordProviderTrace } from "./ai-task-context";
 
 import { DEFAULT_AUTO_RATIO } from "../shared/image-ratios";
 
@@ -165,14 +165,22 @@ async function callVodApi<T>(action: string, payload: Record<string, unknown>): 
 
   const { authorization } = getSignature(config.secretId, config.secretKey, timestamp, payloadStr, action);
 
+  const submission = action === "CreateAigcImageTask"
+    ? await beginProviderSubmission("tencent-vod", action)
+    : undefined;
   const capture = async (data: unknown, headers?: Record<string, unknown>) => {
-    const body = (data as { Response?: { TaskId?: string; RequestId?: string } } | undefined)?.Response;
+    const body = (data as { Response?: { TaskId?: string; RequestId?: string; Error?: { Code?: string } } } | undefined)?.Response;
     await recordProviderTrace({
       provider: "tencent-vod",
       phase: action,
       providerTaskId: body?.TaskId,
       providerRequestId: body?.RequestId || (headers?.["x-tc-requestid"] as string | undefined),
     });
+    if (submission && typeof body?.TaskId === "string" && body.TaskId.trim()) {
+      await finishProviderSubmission(submission, "accepted", body.TaskId);
+    } else if (submission && body?.Error?.Code) {
+      await finishProviderSubmission(submission, "rejected");
+    }
   };
 
   try {
@@ -192,12 +200,12 @@ async function callVodApi<T>(action: string, payload: Record<string, unknown>): 
     return response.data;
   } catch (error) {
     const response = (error as { response?: { data?: unknown; headers?: Record<string, unknown> } } | null)?.response;
-    await assertAiTaskTracePersistence(error);
+    // 错误响应也可能携带真实编号；先捕获证据，再执行失败屏障。
+    // 已失败的写队列仍会独立保存新证据，但绝不允许继续业务或创建。
     try {
       await capture(response?.data, response?.headers);
-    } catch {
-      await assertAiTaskTracePersistence(error);
-    }
+    } catch {}
+    await assertAiTaskTracePersistence(error);
     throw error;
   }
 }

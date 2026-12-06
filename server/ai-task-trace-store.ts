@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { PostgresJsonDocumentStore } from "./postgres-json-store";
-import type { ProviderTrace } from "./ai-task-context";
+import type { ProviderSubmission, ProviderTrace } from "./ai-task-context";
 
 export type AiTaskTrace = {
   taskId: string;
@@ -20,6 +20,7 @@ export type AiTaskTrace = {
   providerRequestId?: string;
   providerRequestIds: string[];
   providerTraces: ProviderTrace[];
+  providerSubmissions?: ProviderSubmission[];
   clientEvents: Array<{ phase?: string; status?: string; error?: string; createdAt: number }>;
   createdAt: number;
   updatedAt: number;
@@ -135,6 +136,7 @@ export async function listAiTaskTraces(query = ""): Promise<AiTaskTrace[]> {
   return Object.values(loaded?.tasks || {}).filter((trace) => !needle || [
     trace.taskId, trace.generationId, trace.parentTaskId, trace.source, trace.ownerUserId,
     ...trace.providerTaskIds, ...trace.providerRequestIds,
+    ...(trace.providerSubmissions || []).flatMap((submission) => [submission.attemptId, submission.providerTaskId, submission.provider, submission.phase]),
   ].some((value) => value?.toLowerCase().includes(needle))).sort((a, b) => b.createdAt - a.createdAt).slice(0, 500);
 }
 
@@ -145,7 +147,10 @@ export async function recordAiTaskProviderTrace(taskId: string, ownerUserId: str
       const clean = (value?: string) => typeof value === "string" ? value.replace(/[^a-zA-Z0-9_.:/ -]/g, "").slice(0, 180) : undefined;
       const safe = { providerTaskId: clean(entry.providerTaskId), providerRequestId: clean(entry.providerRequestId), provider: clean(entry.provider), phase: clean(entry.phase) };
       if (!safe.providerTaskId && !safe.providerRequestId) continue;
-      if (!trace.providerTraces.some((previous) => JSON.stringify(previous) === JSON.stringify(safe))) trace.providerTraces.push(safe);
+      if (!trace.providerTraces.some((previous) =>
+        previous.providerTaskId === safe.providerTaskId && previous.providerRequestId === safe.providerRequestId &&
+        previous.provider === safe.provider && previous.phase === safe.phase,
+      )) trace.providerTraces.push(safe);
       if (safe.providerTaskId && !trace.providerTaskIds.includes(safe.providerTaskId)) trace.providerTaskIds.push(safe.providerTaskId);
       if (safe.providerRequestId && !trace.providerRequestIds.includes(safe.providerRequestId)) trace.providerRequestIds.push(safe.providerRequestId);
     }
@@ -153,9 +158,30 @@ export async function recordAiTaskProviderTrace(taskId: string, ownerUserId: str
     trace.providerRequestId = trace.providerRequestIds[0];
     if (trace.providerTraces.length) {
       trace.providerStarted = true;
-      trace.providerResponseStatus = "observed";
+      trace.providerResponseStatus = trace.providerSubmissions?.some((submission) => submission.state === "unknown") ? "unknown" : "observed";
       if (trace.status === "pending") trace.phase = "provider";
     }
+    trace.updatedAt = Date.now();
+    return trace;
+  });
+}
+
+export async function recordAiTaskProviderSubmission(taskId: string, ownerUserId: string, entry: ProviderSubmission) {
+  return write((db) => {
+    const trace = own(db, taskId, ownerUserId);
+    const clean = (value: string) => value.replace(/[^a-zA-Z0-9_.:/ -]/g, "").slice(0, 180);
+    const safe: ProviderSubmission = {
+      attemptId: clean(entry.attemptId), provider: clean(entry.provider), phase: clean(entry.phase),
+      state: entry.state, providerTaskId: entry.providerTaskId ? clean(entry.providerTaskId) : undefined,
+    };
+    if (!safe.attemptId || !["unknown", "accepted", "rejected"].includes(safe.state)) throw new AiTaskTraceError("供应商提交状态无效", 400);
+    const submissions = trace.providerSubmissions ||= [];
+    const previous = submissions.find((submission) => submission.attemptId === safe.attemptId);
+    if (!previous) submissions.push(safe);
+    else if (previous.state === "unknown") Object.assign(previous, safe);
+    trace.providerStarted = true;
+    trace.providerResponseStatus = submissions.some((submission) => submission.state === "unknown") ? "unknown" : "observed";
+    if (trace.status === "pending") trace.phase = "provider";
     trace.updatedAt = Date.now();
     return trace;
   });
@@ -169,10 +195,13 @@ export async function finishAiTaskTrace(taskId: string, ownerUserId: string, inp
     if (trace.status !== "pending") return trace;
     trace.status = input.status;
     if (input.providerStarted !== undefined) {
-      trace.providerStarted = input.providerStarted || trace.providerTraces.length > 0;
-      trace.providerResponseStatus = trace.providerTraces.length ? "observed" : trace.providerStarted ? "unknown" : "not_started";
+      trace.providerStarted = input.providerStarted || trace.providerTraces.length > 0 || Boolean(trace.providerSubmissions?.length);
+      trace.providerResponseStatus = trace.providerSubmissions?.length
+        ? trace.providerSubmissions.some((submission) => submission.state === "unknown") ? "unknown" : "observed"
+        : trace.providerTraces.length ? "observed" : trace.providerStarted ? "unknown" : "not_started";
     }
-    trace.phase = input.status === "completed" ? "complete"
+    trace.phase = trace.providerSubmissions?.some((submission) => submission.state === "unknown") ? "unknown"
+      : input.status === "completed" ? "complete"
       : trace.providerResponseStatus === "not_started" ? "preflight"
       : trace.providerResponseStatus === "unknown" ? "unknown" : "failure";
     trace.error = sanitizeAiTaskError(input.error);
@@ -210,8 +239,8 @@ export async function failInterruptedAiTaskTraces(): Promise<number> {
     for (const trace of Object.values(db.tasks)) {
       if (trace.status !== "pending") continue;
       trace.status = "failed";
-      trace.phase = "interrupted";
-      trace.error = "服务重启导致任务中断，请重新生成";
+      trace.phase = trace.providerSubmissions?.some((submission) => submission.state === "unknown") ? "unknown" : "interrupted";
+      trace.error = "任务执行中断，请先核查已关联的供应商任务，避免重复提交";
       trace.httpStatus = 503;
       trace.updatedAt = Date.now();
       count++;

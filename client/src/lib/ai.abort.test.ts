@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   AI_ABORTED_ERROR_MESSAGE,
@@ -99,24 +99,27 @@ describe("A. 每条会轮询的出口都必须接上 signal", () => {
     );
   });
 
-  it("⚠️ 中止必须先于「后端连接错误」判定返回", () => {
-    // generateImages 的 catch 里有一句
-    // `if (!isAiBackendConnectionError(error)) throw error;`，
-    // 它的本意是「连不上后端就回落到同步 orchestrate 再跑一次」。
-    // 中止错误如果落进这个分支，就会**又跑一次生成** ——
-    // 用户点了停止，结果反而多扣一次费。
-    const start = aiSource.indexOf("async function generateImages");
-    // 窗口只是为了限定在 generateImages 函数体内；断言的是「先后顺序」，不是长度。
-    // 2026-11-14 加同款画幅锁两个字段后函数头变长，2200 不够 → 放宽到 3200。
-    const body = aiSource.slice(start, start + 3200);
-    const abortCheck = body.indexOf("if (isAiAbortError(error)) throw error;");
-    const connectionCheck = body.indexOf("isAiBackendConnectionError(error)");
-    expect(abortCheck, "catch 里没有中止判断").toBeGreaterThan(-1);
-    expect(connectionCheck).toBeGreaterThan(-1);
-    expect(
-      abortCheck,
-      "中止判断必须写在连接错误判定之前，否则停止会触发重跑"
-    ).toBeLessThan(connectionCheck);
+  it("后台轮询中止直接抛出原错误，不再同步重跑", async () => {
+    const error = createAiAbortError();
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ taskId: "aborted", status: "pending" }), { headers: { "content-type": "application/json" } }))
+      .mockRejectedValue(error);
+    vi.stubEnv("VITE_AI_API_BASE_URL", "http://localhost:3000");
+    vi.stubGlobal("window", {
+      location: new URL("http://localhost:3000"),
+      localStorage: { getItem: () => JSON.stringify({ token: "test-token", user: { id: "u", username: "test" } }) },
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { generateImages } = await import("./ai");
+      await expect(generateImages({ prompt: "海报", generationId: "aborted" })).rejects.toBe(error);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
+      expect(fetchMock.mock.calls[1][1]?.method).toBe("GET");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
   });
 
   it("runImageGenerationTask 也要透传 signal", () => {

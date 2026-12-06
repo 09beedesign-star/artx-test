@@ -205,6 +205,116 @@ describe("图片请求执行链路追踪", () => {
     expect(sent().every(body => body.taskId === "exhausted" && body.generationId === "exhausted")).toBe(true);
   });
 
+  it.each(["network", "html", "non-json"])("本地图片请求受理未知时两套客户端均不跨后端重发：%s", async failure => {
+    vi.stubEnv("VITE_AI_API_BASE_URL", "");
+    vi.stubEnv("VITE_API_BASE_URL", "");
+    vi.stubGlobal("window", { ...window, location: new URL("http://localhost:3000") });
+    const originalError = new TypeError("Failed to fetch");
+    fetchMock.mockImplementation(async url => {
+      if (String(url).endsWith("/api/ai/task-events")) return json({ ok: true });
+      if (failure === "network") throw originalError;
+      return new Response(failure === "html" ? "<html>网关响应丢失</html>" : "upstream disconnected");
+    });
+    const imageSrc = "https://image.test/a.png";
+    const requests = [
+      () => generateImages({ prompt: "海报" }),
+      () => editImageWithPrompt({ imageSrc, prompt: "编辑" }),
+      () => removeImageBackground({ imageSrc }),
+      () => enhanceImageToHd({ imageSrc }),
+      () => removeImageWatermark({ imageSrc }),
+      () => eraseImageObjects({ imageSrc, maskSrc: imageSrc }),
+      () => expandImageWithMask({ imageSrc }),
+      () => createProductBackground({ imageSrc }),
+      () => orchestrateAi({ capability: "image_edit", taskId: "existing-edit" }),
+      () => orchestrateAi({ intent: "text_to_image" }),
+      () => orchestrateAi({ operation: "expand" }),
+      () => expandImage({ imageSrc }),
+    ];
+    for (const request of requests) {
+      const before = posts().length;
+      if (failure === "network") await expect(request()).rejects.toBe(originalError);
+      else await expect(request()).rejects.toThrow(/网页内容|non-JSON response/);
+      expect(posts()).toHaveLength(before + 1);
+      expect(events()).toHaveLength(before + 1);
+      const body = sent().at(-1)!;
+      expect(body.taskId).toBe(body.generationId);
+      expect(JSON.parse(String(events().at(-1)![1]!.body))).toMatchObject({ taskId: body.taskId, generationId: body.taskId });
+    }
+    expect(fetchMock.mock.calls.every(([url]) => String(url).startsWith("/api/"))).toBe(true);
+    expect(sent()[8].taskId).toBe("existing-edit");
+  });
+
+  it.each(["ai", "ai-client"])("图片请求失败后用户显式再次生成仍创建新 ID：%s", async client => {
+    vi.stubEnv("VITE_AI_API_BASE_URL", "");
+    vi.stubEnv("VITE_API_BASE_URL", "");
+    vi.stubGlobal("window", { ...window, location: new URL("http://localhost:3000") });
+    const error = new TypeError("Failed to fetch");
+    let failed = false;
+    fetchMock.mockImplementation(async url => {
+      if (String(url).endsWith("/api/ai/task-events")) return json({ ok: true });
+      if (!failed) { failed = true; throw error; }
+      return json({ images: [] });
+    });
+    const request = () => client === "ai" ? generateImages({ prompt: "海报" }) : orchestrateAi({ capability: "text_to_image" });
+    await expect(request()).rejects.toBe(error);
+    await request();
+    expect(posts()).toHaveLength(2);
+    expect(sent()[1].taskId).not.toBe(sent()[0].taskId);
+    expect(posts().every(([url]) => String(url) === "/api/ai/orchestrate")).toBe(true);
+  });
+
+  it.each(["ai", "ai-client"])("文本请求保留本地失败后跨后端 fallback，即使带附件或追踪 ID：%s", async client => {
+    vi.resetModules();
+    vi.stubEnv("VITE_AI_API_BASE_URL", "");
+    vi.stubEnv("VITE_API_BASE_URL", "");
+    vi.stubGlobal("window", { ...window, location: new URL("http://localhost:3000") });
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    fetchMock.mockResolvedValueOnce(json({ text: "文本结果", model: "text-model" }));
+    const images = [{ src: "https://image.test/a.png" }];
+    const result = client === "ai"
+      ? await (await import("./ai")).callLLM({ prompt: "描述图片", module: "chat", images })
+      : await (await import("./ai-client")).orchestrateAi({ capability: "chat", images, taskId: "text-task", generationId: "text-task" });
+    expect(result.text).toBe("文本结果");
+    expect(posts()).toHaveLength(2);
+    expect(posts()[0][0]).toBe("/api/ai/orchestrate");
+    expect(posts()[1][0]).toBe("https://backstage.artxsd.com/api/ai/orchestrate");
+    expect(sent()[1]).toEqual(sent()[0]);
+  });
+
+  it("后台启动响应持续丢失仅同后端同 ID 有限重试，不转同步重发", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("VITE_AI_API_BASE_URL", "");
+    vi.stubEnv("VITE_API_BASE_URL", "");
+    vi.stubGlobal("window", { ...window, location: new URL("http://localhost:3000") });
+    const error = new TypeError("Failed to fetch");
+    fetchMock.mockImplementation(async url => {
+      if (String(url).endsWith("/api/ai/task-events")) return json({ ok: true });
+      throw error;
+    });
+    const result = expect(generateImages({ prompt: "海报", generationId: "lost-local-response" })).rejects.toBe(error);
+    await vi.runAllTimersAsync();
+    await result;
+    expect(posts()).toHaveLength(5);
+    expect(posts().every(([url]) => String(url) === "/api/images/tasks")).toBe(true);
+    expect(sent().every(body => body.taskId === "lost-local-response" && body.generationId === "lost-local-response")).toBe(true);
+    expect(events()).toHaveLength(1);
+  });
+
+  it("后台明确失败即使包含连接错误文案也不转同步重发", async () => {
+    fetchMock.mockImplementation(async (url, init) => {
+      if (init?.method === "GET") return json({ status: "failed", error: "后台图像生成启动失败：任务已失败" });
+      return json({ status: "pending", taskId: "failed-background" });
+    });
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = expect(generateImages({ prompt: "海报", generationId: "failed-background" })).rejects.toThrow();
+    await vi.runAllTimersAsync();
+    await result;
+    expect(posts()).toHaveLength(1);
+    expect(posts()[0][0]).toBe("https://tracking.test/api/images/tasks");
+  });
+
   it("共用封装不修改输入对象，已有 ID/source 不会在重试时漂移", () => {
     const original = { generationId: "existing", parentTaskId: "parent", source: "canvas:tool:erase" };
     const prepared = prepareImageTaskRequest("/api/images/erase", original);

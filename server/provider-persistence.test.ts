@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import axios from "axios";
 import { getAiTaskTraceSnapshot, runWithAiTaskTrace, type AiTaskTraceContext, type ProviderTrace } from "./ai-task-context";
 import { generateHunyuan3DWithVod, generateImageWithVod, pollVodHunyuan3DTask, pollVodTask } from "./tencent-vod-aigc";
-import { generateImages, removeImageBackground } from "./image-generation";
+import { editImageWithPrompt, enhanceImage, eraseImageObjects, expandImageWithPicWish, generateImages, removeImageBackground, removeImageWatermark } from "./image-generation";
+import sharp from "sharp";
 import { generateText } from "./text-generation";
 
 vi.mock("axios", () => ({ default: { post: vi.fn() } }));
@@ -50,7 +51,228 @@ const picwishBody = (immediate: boolean) => ({
   status: 200, data: { task_id: "real-picwish-task", ...(immediate ? { image: "https://provider.test/result.png" } : { state: 0 }) },
 });
 
+const sourceImage = "data:image/png;base64,dGVzdA==";
+const picwishCapabilities = [
+  { name: "抠图", run: () => removeImageBackground({ imageSrc: sourceImage }) },
+  { name: "高清", run: () => enhanceImage({ imageSrc: sourceImage }) },
+  { name: "水印", run: () => removeImageWatermark({ imageSrc: sourceImage }) },
+  { name: "inpaint", run: () => eraseImageObjects({ imageUrl: "https://provider.test/source.png", rectangles: [{ x: 0, y: 0, width: 10, height: 10 }] }) },
+  { name: "旧扩图", run: () => expandImageWithPicWish({ imageUrl: "https://provider.test/source.png", right: 0.2 }) },
+];
+
 describe("真实供应商函数的落盘屏障", () => {
+  it.each(picwishCapabilities)("PicWish $name 头写失败仍读取 body 并捕获所有编号，禁止轮询下载", async ({ run }) => {
+    const body = deferred<string>();
+    const response = new Response(null, { headers: { "x-request-id": "header-request", "x-trace-id": "header-trace" } });
+    const readBody = vi.spyOn(response, "text").mockReturnValue(body.promise);
+    const fetchMock = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal("fetch", fetchMock);
+    const error = new Error("头证据写失败");
+    const started = deferred<void>();
+    const writes = vi.fn().mockImplementationOnce(() => { started.resolve(); throw error; }).mockResolvedValue(undefined);
+    const context: AiTaskTraceContext = { onProviderTrace: writes };
+    const task = runWithAiTaskTrace(context, run);
+    const rejected = expect(task).rejects.toBe(error);
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readBody).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    body.resolve(JSON.stringify({ status: 200, task_id: "top-task", request_id: "body-request", data: {
+      task_id: "body-task", taskId: "body-task-alias", requestId: "nested-request", image: "https://provider.test/result.png",
+    } }));
+    await rejected;
+    expect(getAiTaskTraceSnapshot(context)).toMatchObject({
+      providerTaskIds: ["top-task", "body-task", "body-task-alias"],
+      providerRequestIds: ["header-request", "header-trace", "body-request", "nested-request"],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("PicWish body 读取失败保留头证据并传播原始错误，即使头写入也失败", async () => {
+    const response = new Response(null, { headers: { "x-request-id": "header-before-body-failure" } });
+    const error = new TypeError("body 连接中断");
+    vi.spyOn(response, "text").mockRejectedValue(error);
+    const fetchMock = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal("fetch", fetchMock);
+    const context: AiTaskTraceContext = { onProviderTrace: vi.fn().mockRejectedValue(new Error("头写失败")) };
+    await expect(runWithAiTaskTrace(context, picwishCapabilities[0].run)).rejects.toBe(error);
+    expect(getAiTaskTraceSnapshot(context).providerRequestIds).toEqual(["header-before-body-failure"]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(picwishCapabilities)("PicWish $name 创建失败响应仍保留真实编号", async ({ run }) => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      status: 500, message: "供应商创建失败", request_id: "failed-body-request", data: { task_id: "failed-real-task" },
+    }), { status: 500, headers: { "x-request-id": "failed-header-request" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const context: AiTaskTraceContext = { onProviderTrace: vi.fn().mockResolvedValue(undefined) };
+    await expect(runWithAiTaskTrace(context, run)).rejects.toThrow("供应商创建失败");
+    expect(getAiTaskTraceSnapshot(context)).toMatchObject({ providerTaskIds: ["failed-real-task"], providerRequestIds: ["failed-header-request", "failed-body-request"] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(picwishCapabilities)("PicWish $name 即时成功缺少真实 task_id 必须报协议异常，不下载", async ({ run }) => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ status: 200, data: { task_id: "  ", image: "https://provider.test/result.png" } })));
+    vi.stubGlobal("fetch", fetchMock);
+    const context: AiTaskTraceContext = {};
+    await expect(runWithAiTaskTrace(context, run)).rejects.toThrow("协议异常：创建成功但未返回真实 task_id");
+    expect(getAiTaskTraceSnapshot(context).providerTaskIds).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["网络失败", "结果无变化"])("真实纹理擦字 VOD %s后停止，不 POST PicWish 或继续叠字", async (kind) => {
+    vi.stubEnv("TEXT_ENGINE_BASE_URL", "");
+    const width = 128;
+    const height = 128;
+    const pixels = Buffer.alloc(width * height * 4);
+    const maskPixels = Buffer.alloc(width * height * 4, 255);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const offset = (y * width + x) * 4;
+        const value = (Math.floor(x / 4) + Math.floor(y / 4)) % 2 ? 220 : 30;
+        pixels.set([value, value, value, 255], offset);
+        if (x >= 40 && x < 88 && y >= 48 && y < 72) maskPixels[offset + 3] = 0;
+      }
+    }
+    const png = await sharp(pixels, { raw: { width, height, channels: 4 } }).png().toBuffer();
+    const mask = await sharp(maskPixels, { raw: { width, height, channels: 4 } }).png().toBuffer();
+    const error = new TypeError("VOD 创建响应丢失，受理未知");
+    if (kind === "网络失败") post.mockRejectedValue(error);
+    else post.mockResolvedValueOnce(vodResponse()).mockResolvedValueOnce({ data: { Response: {
+      TaskId: "real-vod-task", RequestId: "erase-poll-request", Status: "FINISH",
+      AigcImageTask: { Status: "FINISH", Output: { FileInfos: [{ FileUrl: "https://provider.test/result.png" }] } },
+    } }, headers: {} });
+    const fetchMock = vi.fn().mockImplementation((_url, init) => {
+      if (init?.method === "POST") throw new Error("不允许新建 PicWish 或叠字任务");
+      return Promise.resolve(new Response(png));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const context: AiTaskTraceContext = {};
+    const task = runWithAiTaskTrace(context, () => editImageWithPrompt({
+      imageSrc: `data:image/png;base64,${png.toString("base64")}`,
+      maskSrc: `data:image/png;base64,${mask.toString("base64")}`,
+      prompt: "替换文字", model: "vod-jimeng", operation: "text_edit", textApplyMode: "ai",
+      editedText: "新文字", textRegions: [{ x: 40, y: 48, width: 48, height: 24, text: "旧文字" }],
+    }));
+    if (kind === "网络失败") await expect(task).rejects.toBe(error);
+    else await expect(task).rejects.toThrow("完成但 mask 区域无明显变化");
+    expect(post.mock.calls.filter(([, , config]) => config?.headers?.["X-TC-Action"] === "CreateAigcImageTask")).toHaveLength(1);
+    expect(post).toHaveBeenCalledTimes(kind === "网络失败" ? 1 : 2);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+    expect(fetchMock).toHaveBeenCalledTimes(kind === "网络失败" ? 0 : 1);
+    if (kind !== "网络失败") expect(getAiTaskTraceSnapshot(context).providerTaskIds).toEqual(["real-vod-task"]);
+  });
+
+  it.each([false, true])("纯 PicWish 创建超过120秒仍由原任务交付同一编号，POST 一次，即时结果=%s", async (immediate) => {
+    const png = await sharp({ create: { width: 32, height: 32, channels: 4, background: { r: 120, g: 80, b: 40, alpha: 0.5 } } }).png().toBuffer();
+    const creation = deferred<Response>();
+    const started = deferred<void>();
+    const fetchMock = vi.fn().mockImplementationOnce(() => { started.resolve(); return creation.promise; });
+    if (!immediate) fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+      status: 200, data: { task_id: "real-picwish-task", state: 1, image: "https://provider.test/result.png" },
+    })));
+    fetchMock.mockResolvedValueOnce(new Response(png));
+    vi.stubGlobal("fetch", fetchMock);
+    const writes = vi.fn().mockResolvedValue(undefined);
+    const context: AiTaskTraceContext = { onProviderTrace: writes };
+    let settled = false;
+    const task = runWithAiTaskTrace(context, () => removeImageBackground({ imageSrc: sourceImage }));
+    void task.then(() => { settled = true; }, () => { settled = true; });
+    const delivered = expect(task).resolves.toMatchObject({
+      providerTaskId: "real-picwish-task", providerTaskIds: ["real-picwish-task"],
+      images: [{ src: expect.stringMatching(/^data:image\/png;base64,/), width: 32, height: 32 }],
+    });
+    await started.promise;
+    await vi.advanceTimersByTimeAsync(120001);
+    expect(settled).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    creation.resolve(new Response(JSON.stringify(picwishBody(immediate))));
+    await vi.advanceTimersByTimeAsync(1000);
+    await delivered;
+    expect(settled).toBe(true);
+    expect(writes).toHaveBeenCalledWith(expect.objectContaining({ provider: "picwish", providerTaskId: "real-picwish-task" }));
+    expect(getAiTaskTraceSnapshot(context).providerTaskIds).toEqual(["real-picwish-task"]);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(immediate ? 2 : 3);
+    if (!immediate) expect(fetchMock.mock.calls[1]).toEqual([
+      expect.stringMatching(/\/real-picwish-task$/), expect.objectContaining({ method: "GET" }),
+    ]);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("VOD auto 网络丢响应只调用一次 POST，原样抛出网络异常", async () => {
+    const error = new TypeError("响应丢失，受理未知");
+    post.mockRejectedValue(error);
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(runWithAiTaskTrace({}, () => generateImages({ prompt: "物体", model: "auto" }))).rejects.toBe(error);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("VOD auto 已有 taskId 轮询超时保留原号，不再创建其他模型任务", async () => {
+    post.mockResolvedValueOnce(vodResponse()).mockResolvedValue({ data: { Response: { TaskId: "real-vod-task", Status: "PROCESSING" } }, headers: {} });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const context: AiTaskTraceContext = {};
+    const task = runWithAiTaskTrace(context, () => generateImages({ prompt: "物体", model: "auto" }));
+    const rejected = expect(task).rejects.toThrow("Polling timeout");
+    await vi.advanceTimersByTimeAsync(365000);
+    await rejected;
+    expect(post.mock.calls.filter(([, , config]) => config?.headers?.["X-TC-Action"] === "CreateAigcImageTask")).toHaveLength(1);
+    expect(post).toHaveBeenCalledTimes(121);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(getAiTaskTraceSnapshot(context).providerTaskIds).toEqual(["real-vod-task"]);
+  });
+
+  it.each(["网络", "5xx", "不兼容", "chat 网络", "chat 5xx"])("图片中转创建%s失败不重试、不改参数或改走 chat", async (kind) => {
+    const error = new TypeError("fetch failed");
+    const fetchMock = kind.includes("网络") ? vi.fn().mockRejectedValue(error) : vi.fn().mockImplementation(() => Promise.resolve(new Response(JSON.stringify({
+      error: { message: "images api is not supported; response_format; no available channel" }, task_id: "failed-relay-task",
+    }), { status: kind.includes("5xx") ? 503 : 400 })));
+    vi.stubGlobal("fetch", fetchMock);
+    const context: AiTaskTraceContext = {};
+    const task = runWithAiTaskTrace(context, () => generateImages({ prompt: "物体", model: "test-relay-model", images: [{ src: sourceImage }], preferImageApiForReferences: !kind.startsWith("chat") }));
+    if (kind.includes("网络")) await expect(task).rejects.toBe(error);
+    else await expect(task).rejects.toThrow("images api is not supported");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST" });
+    if (!kind.includes("网络")) expect(getAiTaskTraceSnapshot(context).providerTaskIds).toEqual(["failed-relay-task"]);
+  });
+
+  it("已有中转 taskId 轮询到超时保留原号，GET 继续但不重新 POST", async () => {
+    const fetchMock = vi.fn().mockImplementation((_url, init) => Promise.resolve(new Response(JSON.stringify(
+      init?.method === "POST" ? { task_id: "accepted-relay-task" } : { status: "processing" },
+    ))));
+    vi.stubGlobal("fetch", fetchMock);
+    const context: AiTaskTraceContext = {};
+    const task = runWithAiTaskTrace(context, () => generateImages({ prompt: "物体", model: "test-relay-model" }));
+    const rejected = expect(task).rejects.toThrow("Image generation timed out");
+    await vi.advanceTimersByTimeAsync(310000);
+    await rejected;
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "GET")).toHaveLength(150);
+    expect(getAiTaskTraceSnapshot(context).providerTaskIds).toEqual(["accepted-relay-task"]);
+  });
+
+  it.each(["VOD 智能注释", "中转智能注释", "中转普通编辑"])("%s 创建网络失败不得 fallback 重开", async (kind) => {
+    const png = await sharp({ create: { width: 64, height: 64, channels: 4, background: { r: 120, g: 80, b: 40, alpha: 1 } } }).png().toBuffer();
+    const imageSrc = `data:image/png;base64,${png.toString("base64")}`;
+    const mask = await sharp({ create: { width: 64, height: 64, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } }).png().toBuffer();
+    const maskSrc = `data:image/png;base64,${mask.toString("base64")}`;
+    const error = new TypeError("fetch failed; images/edits; response_format");
+    post.mockRejectedValue(error);
+    const fetchMock = vi.fn().mockRejectedValue(error);
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(runWithAiTaskTrace({}, () => editImageWithPrompt({
+      imageSrc, maskSrc, prompt: "添加帽子", model: kind.startsWith("VOD") ? "vod-jimeng" : "test-relay-model",
+      operation: kind.includes("智能注释") ? "annotation_edit" : "edit",
+    }))).rejects.toBe(error);
+    expect(post).toHaveBeenCalledTimes(kind.startsWith("VOD") ? 1 : 0);
+    expect(fetchMock).toHaveBeenCalledTimes(kind.startsWith("VOD") ? 0 : 1);
+  });
+
   it.each(["VOD 图片", "VOD 自动降级", "VOD 3D"])("%s 创建写入未完成时轮询零次，拒绝后不产生第二次付费调用", async (kind) => {
     post.mockResolvedValue(vodResponse());
     const fetchMock = vi.fn();

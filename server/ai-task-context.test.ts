@@ -165,18 +165,27 @@ describe("追踪即时串行持久化", () => {
     expect(error).toMatchObject({ providerTaskIds: ["real-task"] });
   });
 
-  it("首笔持久化失败后不继续串行队列", async () => {
+  it("首笔写失败仍保存已收到的后续编号，但屏障保持首错且禁止继续业务", async () => {
     const error = new Error("首笔写入失败");
-    const writes = vi.fn().mockRejectedValue(error);
+    const writes = vi.fn().mockRejectedValueOnce(error).mockResolvedValue(undefined);
+    const nextStage = vi.fn();
     const context: AiTaskTraceContext = { onProviderTrace: writes };
     await expect(runWithAiTaskTrace(context, async () => {
-      await Promise.all([
-        recordProviderTrace({ providerTaskId: "task-1" }),
-        recordProviderTrace({ providerRequestId: "request-2" }),
+      const results = await Promise.allSettled([
+        recordProviderTrace({ providerRequestId: "header-request" }),
+        recordProviderTrace({ providerTaskId: "body-task" }),
+        recordProviderTrace({ providerRequestId: "body-request" }),
       ]);
+      expect(results.every((result) => result.status === "rejected" && result.reason === error)).toBe(true);
+      await flushAiTaskTrace();
+      nextStage();
     })).rejects.toBe(error);
-    expect(writes).toHaveBeenCalledOnce();
-    expect(getAiTaskTraceSnapshot(context).providerRequestIds).toEqual(["request-2"]);
+    expect(writes.mock.calls.map(([entry]) => entry)).toMatchObject([
+      { providerRequestId: "header-request" }, { providerTaskId: "body-task" }, { providerRequestId: "body-request" },
+    ]);
+    expect(nextStage).not.toHaveBeenCalled();
+    await expect(flushAiTaskTrace(context)).rejects.toBe(error);
+    expect(getAiTaskTraceSnapshot(context).providerTaskIds).toEqual(["body-task"]);
   });
 
   it("未 await 的旧调用也必须在任务返回前 flush，失败不能静默成功", async () => {

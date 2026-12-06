@@ -6,7 +6,8 @@ import { join, resolve } from "node:path";
 import sharp from "sharp";
 import { DEFAULT_IMAGE_MODEL_ID, getImageModelFallbackAttempts } from "../shared/image-models";
 import * as tencentVodAigc from "./tencent-vod-aigc";
-import { __testAssertSourcePreservingMask, __testBuildSmartProductPrompt, __testCompositeSourcePreservingImageEdit, __testCreatePicWishForegroundRemovalMask, __testHasPicWishExpansionMargins, __testNormalizeGeneratedImageSrc, __testNormalizeGeneratedImagesToTargetAspect, __testNormalizePicWishExpansionRatio, __testParseStructuredImageText, __testPreparePicWishEraseSourceImage, __testPreparePicWishExpansionSourceImage, __testResolveHighDefinitionTargetSize, __testResolveReferenceImageRoute, __testResolveSmartProductLayout, editImageWithPrompt, extractImageText, generateImages } from "./image-generation";
+import { getAiTaskTraceSnapshot, recordProviderTrace, runWithAiTaskTrace, type AiTaskTraceContext } from "./ai-task-context";
+import { __testAssertSourcePreservingMask, __testBuildSmartProductPrompt, __testCompositeSourcePreservingImageEdit, __testCreatePicWishForegroundRemovalMask, __testHasPicWishExpansionMargins, __testNormalizeGeneratedImageSrc, __testNormalizeGeneratedImagesToTargetAspect, __testNormalizePicWishExpansionRatio, __testParseStructuredImageText, __testPreparePicWishEraseSourceImage, __testPreparePicWishExpansionSourceImage, __testResolveHighDefinitionTargetSize, __testResolveReferenceImageRoute, __testResolveSmartProductLayout, editImageWithPrompt, extractImageText, generateImages, removeImageBackground } from "./image-generation";
 
 const ONE_PIXEL_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
 
@@ -38,6 +39,38 @@ afterEach(() => {
 });
 
 describe("generated image source normalization", () => {
+  it("纯 PicWish 抠图超过 120 秒仍等待原请求，不提前结束或重建", async () => {
+    vi.stubEnv("PICWISH_API_KEY", "test-picwish-key");
+    vi.stubEnv("PICWISH_BASE_URL", "https://picwish.example");
+    vi.useFakeTimers();
+    try {
+      const source = await sharp({
+        create: { width: 16, height: 16, channels: 3, background: "#ffffff" },
+      }).png().toBuffer();
+      let rejectRequest!: (error: Error) => void;
+      const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<Response>((_resolve, reject) => {
+        rejectRequest = reject;
+      }));
+      let settled = false;
+      const operation = removeImageBackground({ imageSrc: `data:image/png;base64,${source.toString("base64")}` });
+      const outcome = operation.then(
+        () => { settled = true; return undefined; },
+        (error: unknown) => { settled = true; return error; },
+      );
+      await vi.advanceTimersByTimeAsync(120_001);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
+      expect(settled).toBe(false);
+      const originalError = new TypeError("原 PicWish 请求失败");
+      rejectRequest(originalError);
+      expect(await outcome).toBe(originalError);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(vodGenerateSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("allows the image provider 90 seconds to return an asynchronous task ID by default", async () => {
     const source = await readFile(resolve(__dirname, "image-generation.ts"), "utf8");
 
@@ -193,95 +226,62 @@ describe("generated image source normalization", () => {
     expect(emitted).not.toMatch(/enhancePrompt:[^\n]*undefined/);
   });
 
-  it("keeps alternate image models available for provider gateway retries", () => {
+  it("保留候选模型列表供创建前选择，而非失败后重建", () => {
     expect(getImageModelFallbackAttempts("auto").length).toBeGreaterThan(1);
   });
 
-  it("retries a provider gateway failure with the next compatible image model", async () => {
-    /**
-     * 2026-09-12 中转站图片模型下线后，auto 链上**全是 vod-\* 模型**，
-     * 这条用例改为在 VOD 链路上验证同一个语义：
-     * 第一个模型网关失败后，必须继续试链上的下一个而不是整体放弃。
-     */
+  it("auto 网关失败只调用一次并保留原始错误和已受理编号", async () => {
+    // 策略变更：网关失败不再换模型；创建可能已受理，重发会重复计费。
     stubVodCredentials();
-    const requestedModels: string[] = [];
-    vodGenerateSpy.mockImplementation(async (input: { model: string }) => {
-      requestedModels.push(input.model);
-      if (input.model === DEFAULT_IMAGE_MODEL_ID) {
-        throw new Error("openai_error: bad_response_status_code");
-      }
-      return { images: [{ src: `data:image/png;base64,${ONE_PIXEL_PNG_BASE64}` }] };
+    const error = new Error("openai_error: bad_response_status_code");
+    const context: AiTaskTraceContext = {};
+    vodGenerateSpy.mockImplementation(async () => {
+      await recordProviderTrace({ provider: "vod-aigc", providerTaskId: "gateway-task", providerRequestId: "gateway-request" });
+      throw error;
     });
 
-    const result = await generateImages({
+    await expect(runWithAiTaskTrace(context, () => generateImages({
       prompt: "一只小白兔",
       model: "auto",
       ratio: "1:1",
-    });
+    }))).rejects.toBe(error);
 
-    expect(result.images).toHaveLength(1);
-    expect(requestedModels[0]).toBe(DEFAULT_IMAGE_MODEL_ID);
-    expect(requestedModels.length).toBeGreaterThan(1);
+    expect(vodGenerateSpy).toHaveBeenCalledTimes(1);
+    expect(vodGenerateSpy).toHaveBeenCalledWith(expect.objectContaining({ model: DEFAULT_IMAGE_MODEL_ID }));
+    expect(getAiTaskTraceSnapshot(context)).toMatchObject({ providerTaskIds: ["gateway-task"], providerRequestIds: ["gateway-request"] });
+    expect(error).toMatchObject({ providerTaskIds: ["gateway-task"], providerRequestIds: ["gateway-request"] });
   });
 
-  it("treats provider fetch failures as retryable image gateway failures", async () => {
+  it("auto 网络丢响应只调用一次并原样抛出 TypeError", async () => {
+    // 策略变更：网络错误不再被当成重建许可；丢响应不等于创建未受理。
     stubVodCredentials();
-    const requestedModels: string[] = [];
-    vodGenerateSpy.mockImplementation(async (input: { model: string }) => {
-      requestedModels.push(input.model);
-      if (input.model === DEFAULT_IMAGE_MODEL_ID) {
-        throw new TypeError("fetch failed");
-      }
-      return { images: [{ src: `data:image/png;base64,${ONE_PIXEL_PNG_BASE64}` }] };
-    });
+    const error = new TypeError("fetch failed");
+    vodGenerateSpy.mockRejectedValue(error);
 
-    const result = await generateImages({
+    await expect(generateImages({
       prompt: "一只小白兔",
       model: "auto",
       ratio: "1:1",
-    });
+    })).rejects.toBe(error);
 
-    expect(result.images).toHaveLength(1);
-    expect(requestedModels[0]).toBe(DEFAULT_IMAGE_MODEL_ID);
-    expect(requestedModels.some(model => model !== DEFAULT_IMAGE_MODEL_ID)).toBe(true);
+    expect(vodGenerateSpy).toHaveBeenCalledTimes(1);
+    expect(vodGenerateSpy).toHaveBeenCalledWith(expect.objectContaining({ model: DEFAULT_IMAGE_MODEL_ID }));
   });
 
-  it("继续尝试下一个模型：上游返回「账号已耗尽」属临时容量问题", async () => {
-    /**
-     * 回归：2026-09-11 用户用 skill 生图报
-     *   「图片模型未返回可用图片，系统已按默认优先级重试」
-     *
-     * 实测中转站对 gemini-3.5-flash-preview（auto 链上的**第 2 个**模型）返回
-     *   503 {"error":{"message":"All available accounts exhausted",...}}
-     *
-     * 而 isProviderCapacityError 当时只认 "no available compatible accounts"，
-     * 匹配不到 "All available accounts exhausted"，
-     * 于是这个本该重试的错误走进了「图片生成接口暂不可用」的 throw ——
-     * **整条 fallback 链在第 2 个模型上就断了**，后面 6 个可用模型一个没试。
-     */
+  it("账号耗尽只调用一次并保留容量原错", async () => {
+    // 策略变更：容量错误分类仍保留，但它不能证明创建未受理，禁止换模型再付费。
     stubVodCredentials();
-    const requestedModels: string[] = [];
-    vodGenerateSpy.mockImplementation(async (input: { model: string }) => {
-      requestedModels.push(input.model);
-      // 前两个模型都返回「账号耗尽」，必须继续往后走而不是直接失败。
-      if (requestedModels.length <= 2) {
-        throw new Error("All available accounts exhausted");
-      }
-      return { images: [{ src: `data:image/png;base64,${ONE_PIXEL_PNG_BASE64}` }] };
-    });
+    const error = new Error("All available accounts exhausted");
+    vodGenerateSpy.mockRejectedValue(error);
 
-    const result = await generateImages({
+    await expect(generateImages({
       prompt: "一只小白兔",
       model: "auto",
       ratio: "1:1",
-    });
+    })).rejects.toBe(error);
 
-    expect(result.images).toHaveLength(1);
-    // 关键断言：撞上「账号耗尽」后没有中断，而是继续试到了能出图的模型。
-    expect(
-      requestedModels.length,
-      "遇到账号耗尽就停了，fallback 链被提前中断",
-    ).toBeGreaterThan(2);
+    expect(vodGenerateSpy).toHaveBeenCalledTimes(1);
+    expect(vodGenerateSpy).toHaveBeenCalledWith(expect.objectContaining({ model: DEFAULT_IMAGE_MODEL_ID }));
   });
 
   it("「账号已耗尽」被归类为可重试的容量错误", async () => {
@@ -317,21 +317,26 @@ describe("generated image source normalization", () => {
      * 这里同时覆盖了下线模型的迁移：传入旧 id `jimeng-4.0`，
      * 它会被归一化成 `vod-jimeng`，但仍然只尝试这一个模型。
      */
+    // 策略变更：指定模型失败也不包装成新错误，避免丢失原错类型、cause 和编号。
     stubVodCredentials();
-    const requestedModels: string[] = [];
-    vodGenerateSpy.mockImplementation(async (input: { model: string }) => {
-      requestedModels.push(input.model);
-      throw new Error("openai_error: bad_response_status_code");
+    const context: AiTaskTraceContext = {};
+    const cause = new Error("网关连接中断");
+    const error = new Error("openai_error: bad_response_status_code", { cause });
+    vodGenerateSpy.mockImplementation(async () => {
+      await recordProviderTrace({ provider: "vod-aigc", providerTaskId: "selected-task", providerRequestId: "selected-request" });
+      throw error;
     });
 
-    await expect(generateImages({
+    await expect(runWithAiTaskTrace(context, () => generateImages({
       prompt: "一只小白兔",
       model: "jimeng-4.0",
       ratio: "1:1",
-    })).rejects.toThrow("VOD AIGC image generation failed");
+    }))).rejects.toBe(error);
 
-    expect(requestedModels).not.toHaveLength(0);
-    expect(new Set(requestedModels)).toEqual(new Set(["vod-jimeng"]));
+    expect(vodGenerateSpy).toHaveBeenCalledTimes(1);
+    expect(vodGenerateSpy).toHaveBeenCalledWith(expect.objectContaining({ model: "vod-jimeng" }));
+    expect(error.cause).toBe(cause);
+    expect(error).toMatchObject({ providerTaskIds: ["selected-task"], providerRequestIds: ["selected-request"] });
   });
 
   /**
@@ -343,33 +348,47 @@ describe("generated image source normalization", () => {
    * 因此这些用例改用 gpt-image-2 打桩：它不在 IMAGE_MODEL_PRIORITY_IDS 里，
    * 会走 `[requestedModel]` 单模型分支直达中转站，语义与原先完全一致。
    */
-  it("turns a stalled image-provider request into a model failure instead of leaving it pending", async () => {
+  it("请求超时只创建一次并保留超时类型和请求编号", async () => {
+    // 策略变更：不再吞掉超时后返回通用失败；受理状态未知，保留超时原错且禁止重建。
     vi.stubEnv("AI_IMAGE_API_KEY", "test-image-key");
     vi.stubEnv("AI_IMAGE_BASE_URL", "https://image.example/v1");
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
     const signals: AbortSignal[] = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       signals.push(init?.signal as AbortSignal);
       const error = new Error("request aborted");
       error.name = "AbortError";
       throw error;
     });
 
-    await expect(generateImages({
+    const error = await generateImages({
       prompt: "一只小白兔",
       model: "gpt-image-2",
       ratio: "1:1",
-    })).rejects.toThrow("图片模型未返回可用图片");
+    }).then(() => { throw new Error("预期超时失败"); }, (error: unknown) => error);
+    const start = info.mock.calls.find(([label, value]) =>
+      label === "[image-provider]" && value?.event === "request-start"
+    )?.[1];
 
+    expect(start?.requestId).toEqual(expect.any(String));
+    expect(error).toMatchObject({
+      name: "ImageProviderRequestError",
+      message: "Image provider model gpt-image-2 timed out after 90 seconds",
+      status: 504,
+      requestId: start?.requestId,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(signals).toHaveLength(1);
     expect(signals[0]).toBeInstanceOf(AbortSignal);
   });
 
   it("records request lifecycle metadata without including the prompt when the provider has no response", async () => {
+    // 策略变更：无响应时只发一次并传播超时详情；保留同一请求日志和提示词脱敏覆盖。
     vi.stubEnv("AI_IMAGE_API_KEY", "test-image-key");
     vi.stubEnv("AI_IMAGE_BASE_URL", "https://image.example/v1");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
       const error = new Error("request aborted");
       error.name = "AbortError";
       throw error;
@@ -379,8 +398,9 @@ describe("generated image source normalization", () => {
       prompt: "不应写进日志的用户提示词",
       model: "gpt-image-2",
       ratio: "1:1",
-    })).rejects.toThrow("图片模型未返回可用图片");
+    })).rejects.toMatchObject({ name: "ImageProviderRequestError", status: 504, message: "Image provider model gpt-image-2 timed out after 90 seconds" });
 
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     const start = info.mock.calls.find(([label, value]) =>
       label === "[image-provider]" && value?.event === "request-start"
     )?.[1];
@@ -393,20 +413,31 @@ describe("generated image source normalization", () => {
   });
 
   it("keeps the request ID on an upstream HTTP failure", async () => {
+    // 策略变更：HTTP 5xx 不再重发或换模型；原请求可能已创建任务，必须保留错误与全部真实编号。
     vi.stubEnv("AI_IMAGE_API_KEY", "test-image-key");
     vi.stubEnv("AI_IMAGE_BASE_URL", "https://image.example/v1");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
-    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(
-      { error: { message: "openai_error: bad_response_status_code" } },
-      { status: 502 },
+    const context: AiTaskTraceContext = {};
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(
+      { task_id: "failed-http-task", request_id: "failed-body-request", error: { message: "openai_error: bad_response_status_code" } },
+      { status: 502, headers: { "x-request-id": "failed-header-request" } },
     ));
 
-    await expect(generateImages({
+    const error = await runWithAiTaskTrace(context, () => generateImages({
       prompt: "一只小白兔",
       model: "gpt-image-2",
       ratio: "1:1",
-    })).rejects.toThrow("图片模型未返回可用图片");
+    })).then(() => { throw new Error("预期 HTTP 失败"); }, (error: unknown) => error);
+    expect(error).toMatchObject({
+      name: "ImageProviderRequestError",
+      status: 502,
+      message: "图片生成服务暂时没有返回可用结果，已停止自动重建任务，请核查原任务后重试。",
+      providerTaskIds: ["failed-http-task"],
+      providerRequestIds: ["failed-header-request", "failed-body-request"],
+    });
+    expect(getAiTaskTraceSnapshot(context)).toMatchObject({ providerTaskIds: ["failed-http-task"], providerRequestIds: ["failed-header-request", "failed-body-request"] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
 
     const start = info.mock.calls
       .filter(([label, value]) => label === "[image-provider]" && value?.event === "request-start")
@@ -813,7 +844,8 @@ describe("generated image source normalization", () => {
     expect(__testNormalizePicWishExpansionRatio("bad")).toBeUndefined();
   });
 
-  it("falls back to reference-image generation when the image edit endpoint is unavailable", async () => {
+  it("编辑端点 404 只调用一次并保留原始 HTTP 错误和编号", async () => {
+    // 策略变更：已调用编辑创建后，即使 404 也不切参考图链路，避免以新任务掩盖原请求。
     vi.stubEnv("AI_IMAGE_API_KEY", "test-image-key");
     vi.stubEnv("AI_IMAGE_BASE_URL", "https://image.example/v1");
     vi.stubEnv("AI_IMAGE_MODEL", "gpt-image-2");
@@ -843,12 +875,13 @@ describe("generated image source normalization", () => {
       },
     }).png().toBuffer();
 
+    const context: AiTaskTraceContext = {};
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
       const endpoint = String(url);
       if (endpoint.endsWith("/images/edits")) {
-        return new Response(JSON.stringify({ error: { message: "Not Found" } }), {
+        return new Response(JSON.stringify({ request_id: "edit-body-request", error: { message: "Not Found" } }), {
           status: 404,
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "x-request-id": "edit-header-request" },
         });
       }
       if (endpoint.endsWith("/chat/completions")) {
@@ -863,25 +896,23 @@ describe("generated image source normalization", () => {
       throw new Error(`Unexpected fetch ${endpoint}`);
     });
 
-    const result = await editImageWithPrompt({
+    await expect(runWithAiTaskTrace(context, () => editImageWithPrompt({
       imageSrc: `data:image/png;base64,${source.toString("base64")}`,
       prompt: "Add a green marker",
       targetWidth: 96,
       targetHeight: 64,
+    }))).rejects.toMatchObject({
+      name: "ImageProviderRequestError",
+      status: 404,
+      message: "Not Found",
+      providerRequestIds: ["edit-header-request", "edit-body-request"],
     });
 
-    expect(result.images).toHaveLength(1);
-    /*
-     * 【2026-09-22 更新】原先断言 1536x1024 —— 那是「长边不足 1536 就放大」
-     * 的旧行为。用户明确要求：原图是什么尺寸，生成的就是什么尺寸，
-     * 除非他在提示词或分辨率选择器里主动改。所以 96x64 的源图
-     * 现在必须原样输出 96x64，不再被拉到 1536。
-     * ⚠️ 这条不是回归，是这条断言本身在守护已被推翻的行为。
-     */
-    expect(result.images[0].width).toBe(96);
-    expect(result.images[0].height).toBe(64);
-    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/images/edits"))).toBe(true);
-    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/chat/completions"))).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toBe("https://image.example/v1/images/edits");
+    expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
+    expect(vodGenerateSpy).not.toHaveBeenCalled();
+    expect(getAiTaskTraceSnapshot(context).providerRequestIds).toEqual(["edit-header-request", "edit-body-request"]);
   });
 
   it("sends VOD smart annotation models straight to the reference path without touching the transfer station", async () => {
@@ -1038,7 +1069,7 @@ describe("generated image source normalization", () => {
      */
   });
 
-  it("continues smart annotation reference fallback after a chat fetch failure", async () => {
+  it("智能注释首选失败只调用一次并保留原错和任务编号", async () => {
     vi.stubEnv("AI_IMAGE_API_KEY", "test-image-key");
     vi.stubEnv("AI_IMAGE_BASE_URL", "https://image.example/v1");
     vi.stubEnv("AI_IMAGE_MODEL", "gpt-image-2");
@@ -1070,29 +1101,20 @@ describe("generated image source normalization", () => {
       raw: { width: 96, height: 64, channels: 4 },
     }).png().toBuffer();
 
-    /**
-     * ⚠️⚠️ 2026-09-23 夹具校正：本例整体语义已迁移。
-     *
-     * 原用例验证「chat 请求失败后继续沿中转站模型链回退」，断言里还写着
-     * gemini-3.5-flash-preview / og-image2-medium 这两个**中转站模型名**。
-     * 这条链路在 2026-09-12 已整体下线（全站图片模型切 VOD 直连），
-     * 中转站模型名不再出现在任何回退序列里。
-     *
-     * 迁移后的语义：**参考图链路里首选模型失败时，必须继续尝试后续 VOD 候选，
-     * 不能一失败就整体放弃**（这是本用例真正想守住的"继续回退"行为）。
-     */
+    // 策略变更：注释参考图首选失败不再沿 VOD 候选重建；已捕获的原任务编号必须保留。
+    const context: AiTaskTraceContext = {};
+    const error = new Error("jimeng temporarily unavailable");
     const requestedModels: string[] = [];
     vodGenerateSpy.mockImplementation(async (input: { model: string }) => {
       requestedModels.push(input.model);
-      // 首选即梦模拟失败，验证链路会继续往后试
-      if (input.model === "vod-jimeng") throw new Error("jimeng temporarily unavailable");
-      return { images: [{ src: `data:image/png;base64,${edited.toString("base64")}` }] };
+      await recordProviderTrace({ provider: "vod-aigc", providerTaskId: "annotation-task", providerRequestId: "annotation-request" });
+      throw error;
     });
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
       throw new Error(`Unexpected fetch ${String(url)}`);
     });
 
-    const result = await editImageWithPrompt({
+    await expect(runWithAiTaskTrace(context, () => editImageWithPrompt({
       imageSrc: `data:image/png;base64,${source.toString("base64")}`,
       maskSrc: `data:image/png;base64,${mask.toString("base64")}`,
       prompt: "给人物戴上一副眼镜",
@@ -1101,13 +1123,12 @@ describe("generated image source normalization", () => {
       targetWidth: 96,
       targetHeight: 64,
       model: "auto",
-    });
+    }))).rejects.toBe(error);
 
-    expect(result.images).toHaveLength(1);
-    // 首选即梦失败后必须继续尝试后续候选，而不是直接放弃
-    expect(requestedModels[0]).toBe("vod-jimeng");
-    expect(requestedModels.length).toBeGreaterThan(1);
-    // 全程不碰中转站
+    expect(vodGenerateSpy).toHaveBeenCalledTimes(1);
+    expect(requestedModels).toEqual(["vod-jimeng"]);
+    expect(error).toMatchObject({ providerTaskIds: ["annotation-task"], providerRequestIds: ["annotation-request"] });
+    expect(getAiTaskTraceSnapshot(context)).toMatchObject({ providerTaskIds: ["annotation-task"], providerRequestIds: ["annotation-request"] });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -1174,7 +1195,7 @@ describe("generated image source normalization", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("falls back when smart annotation native editing returns a model compatibility error", async () => {
+  it("智能注释兼容性失败只调用一次并保留原错", async () => {
     vi.stubEnv("AI_IMAGE_API_KEY", "test-image-key");
     vi.stubEnv("AI_IMAGE_BASE_URL", "https://image.example/v1");
     vi.stubEnv("AI_IMAGE_MODEL", "gpt-image-2");
@@ -1188,14 +1209,6 @@ describe("generated image source normalization", () => {
         background: "#ff0000",
       },
     }).png().toBuffer();
-    const edited = await sharp({
-      create: {
-        width: 96,
-        height: 64,
-        channels: 3,
-        background: "#00ff00",
-      },
-    }).png().toBuffer();
     const maskPixels = Buffer.alloc(96 * 64 * 4, 255);
     for (let y = 0; y < 64; y += 1) {
       for (let x = 0; x < 48; x += 1) {
@@ -1206,22 +1219,18 @@ describe("generated image source normalization", () => {
       raw: { width: 96, height: 64, channels: 4 },
     }).png().toBuffer();
 
-    /**
-     * ⚠️ 2026-09-23 夹具校正（与上例同因）：原用例靠 /images/edits 返回
-     * 「model not found」来触发回退，但 VOD 默认模型下该端点已不可达。
-     * 迁移为：参考图链路里首选模型抛出模型兼容性错误时，必须继续往后兜底。
-     */
+    // 兼容性错误也不能证明创建未受理，禁止切换候选模型重建。
+    const error = new Error("model vod-jimeng not found");
     const requestedModels: string[] = [];
     vodGenerateSpy.mockImplementation(async (input: { model: string }) => {
       requestedModels.push(input.model);
-      if (input.model === "vod-jimeng") throw new Error("model vod-jimeng not found");
-      return { images: [{ src: `data:image/png;base64,${edited.toString("base64")}` }] };
+      throw error;
     });
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
       throw new Error(`Unexpected fetch ${String(url)}`);
     });
 
-    const result = await editImageWithPrompt({
+    await expect(editImageWithPrompt({
       imageSrc: `data:image/png;base64,${source.toString("base64")}`,
       maskSrc: `data:image/png;base64,${mask.toString("base64")}`,
       prompt: "给人物戴上一副眼镜",
@@ -1230,12 +1239,10 @@ describe("generated image source normalization", () => {
       targetWidth: 96,
       targetHeight: 64,
       model: "auto",
-    });
+    })).rejects.toBe(error);
 
-    expect(result.images).toHaveLength(1);
-    // 模型兼容性错误不得让整条链路失败，必须继续尝试后续候选
-    expect(requestedModels[0]).toBe("vod-jimeng");
-    expect(requestedModels.length).toBeGreaterThan(1);
+    expect(vodGenerateSpy).toHaveBeenCalledTimes(1);
+    expect(requestedModels).toEqual(["vod-jimeng"]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -1353,7 +1360,7 @@ describe("generated image source normalization", () => {
     expect(editSource).toContain("do not translate, paraphrase, reorder, or add any extra words");
   });
 
-  it("retries automatic smart copy edits when the first model returns the unchanged source", async () => {
+  it("智能文案首个付费模型返回原图时明确失败且不重建", async () => {
     vi.stubEnv("AI_IMAGE_API_KEY", "test-image-key");
     vi.stubEnv("AI_IMAGE_BASE_URL", "https://image.example/v1");
     vi.stubEnv("AI_IMAGE_MODEL", "gpt-image-2");
@@ -1367,14 +1374,6 @@ describe("generated image source normalization", () => {
         background: "#ffffff",
       },
     }).png().toBuffer();
-    const edited = await sharp({
-      create: {
-        width: 96,
-        height: 64,
-        channels: 3,
-        background: "#00ff00",
-      },
-    }).png().toBuffer();
     const mask = await sharp({
       create: {
         width: 96,
@@ -1383,28 +1382,17 @@ describe("generated image source normalization", () => {
         background: { r: 255, g: 255, b: 255, alpha: 0 },
       },
     }).png().toBuffer();
-    /**
-     * ⚠️⚠️ 2026-09-23 夹具校正：断言里的 gpt-image-2 / og-image2-medium 都是
-     * **中转站模型名**，该链路 2026-09-12 已整体下线。
-     *
-     * 但本例守的行为本身依然重要且仍然存在：**首个模型把原图原样退回来时，
-     * 不能当成功交付，必须继续试下一个候选**（否则用户拿到一张没改过的图，
-     * 而且零报错）。因此只把夹具迁到 VOD 链，行为断言保持不变。
-     */
-    const attemptedModels: string[] = [];
-    vodGenerateSpy.mockImplementation(async (input: { model: string }) => {
-      attemptedModels.push(input.model);
-      // 第一个候选原样退回原图 —— 必须触发重试而不是直接返回
-      if (attemptedModels.length === 1) {
-        return { images: [{ src: `data:image/png;base64,${source.toString("base64")}` }] };
-      }
-      return { images: [{ src: `data:image/png;base64,${edited.toString("base64")}` }] };
+    // 无可见修改仍须报错，但已付费的结果校验失败不能触发另一笔创建。
+    const context: AiTaskTraceContext = {};
+    vodGenerateSpy.mockImplementation(async () => {
+      await recordProviderTrace({ provider: "vod-aigc", providerTaskId: "unchanged-task", providerRequestId: "unchanged-request" });
+      return { images: [{ src: `data:image/png;base64,${source.toString("base64")}` }] };
     });
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
       throw new Error(`Unexpected fetch ${String(url)}`);
     });
 
-    const result = await editImageWithPrompt({
+    await expect(runWithAiTaskTrace(context, () => editImageWithPrompt({
       imageSrc: `data:image/png;base64,${source.toString("base64")}`,
       maskSrc: `data:image/png;base64,${mask.toString("base64")}`,
       prompt: "把原图中的 SALE 替换成 NEW ARRIVAL",
@@ -1413,13 +1401,11 @@ describe("generated image source normalization", () => {
       textApplyMode: "ai",
       targetWidth: 96,
       targetHeight: 64,
-    });
+    }))).rejects.toThrow("图片模型没有在指定区域做出可见修改");
 
-    expect(result.images).toHaveLength(1);
-    // 核心行为：原图被原样退回后必须继续尝试后续候选
-    expect(attemptedModels.length).toBeGreaterThan(1);
-    expect(attemptedModels.every(model => model.startsWith("vod-"))).toBe(true);
-    expect(fetchMock.mock.calls.every(([url]) => !String(url).includes("/images/"))).toBe(true);
+    expect(vodGenerateSpy).toHaveBeenCalledTimes(1);
+    expect(getAiTaskTraceSnapshot(context)).toMatchObject({ providerTaskIds: ["unchanged-task"], providerRequestIds: ["unchanged-request"] });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("uses only the locked Claude model for OCR even with legacy overrides", async () => {
@@ -1691,6 +1677,79 @@ describe("generated image source normalization", () => {
  *   3. 蒙版外回贴：VOD 是参考图生成，不回贴会把「整图重绘」当成擦除结果。
  */
 describe("text_edit 擦除通道：即梦背景修复", () => {
+  it.each(["即梦", "佐糖"] as const)("%s 付费擦字失败或无变化后不切通道、不进入叠字", async (provider) => {
+    vi.stubEnv("AI_IMAGE_API_KEY", "test-image-key");
+    vi.stubEnv("AI_IMAGE_BASE_URL", "https://image.example/v1");
+    vi.stubEnv("AI_IMAGE_MODEL", "gpt-image-2");
+    vi.stubEnv("TEXT_ENGINE_BASE_URL", "");
+    vi.stubEnv("PICWISH_API_KEY", "test-picwish-key");
+    vi.stubEnv("PICWISH_BASE_URL", "https://picwish.example");
+    vi.stubEnv("PICWISH_OBJECTS_REMOVAL_BASE_URL", "https://picwish.example");
+    vi.spyOn(tencentVodAigc, "isVodAigcConfigured").mockReturnValue(provider === "即梦");
+    const width = 160;
+    const height = 120;
+    let seed = 20260913;
+    const noise = Buffer.alloc(width * height * 3);
+    for (let index = 0; index < noise.length; index += 1) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      noise[index] = (seed >>> 16) & 0xff;
+    }
+    const source = await sharp(noise, { raw: { width, height, channels: 3 } }).png().toBuffer();
+    const mask = await sharp({
+      create: { width, height, channels: 4, background: { r: 255, g: 255, b: 255, alpha: 0 } },
+    }).png().toBuffer();
+    const imageSrc = `data:image/png;base64,${source.toString("base64")}`;
+    const originalError = new TypeError("付费创建响应丢失");
+    let mode: "失败" | "无变化" = "失败";
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/inpaint") && init?.method === "POST") {
+        if (mode === "失败") throw originalError;
+        return Response.json({ status: 200, data: { task_id: "erase-task", image: "https://picwish.example/unchanged.png" } });
+      }
+      if (String(url) === "https://picwish.example/unchanged.png") {
+        return new Response(source, { headers: { "Content-Type": "image/png" } });
+      }
+      throw new Error(`不应调用后续通道 ${String(url)}`);
+    });
+    vodGenerateSpy.mockImplementation(async () => {
+      await recordProviderTrace({ provider: "vod-aigc", providerTaskId: "erase-task", providerRequestId: "erase-request" });
+      if (mode === "失败") throw originalError;
+      return { images: [{ src: imageSrc }] };
+    });
+
+    for (const nextMode of ["失败", "无变化"] as const) {
+      mode = nextMode;
+      fetchMock.mockClear();
+      vodGenerateSpy.mockClear();
+      const context: AiTaskTraceContext = {};
+      const operation = runWithAiTaskTrace(context, () => editImageWithPrompt({
+        imageSrc,
+        maskSrc: `data:image/png;base64,${mask.toString("base64")}`,
+        prompt: "把 SALE 替换成 NEW ARRIVAL",
+        model: "auto",
+        operation: "text_edit",
+        textApplyMode: "ai",
+        preserveSource: true,
+        textRegions: [{ text: "SALE", x: 0.04, y: 0.3, width: 0.42, height: 0.18 }],
+        editedText: "NEW ARRIVAL",
+        targetWidth: width,
+        targetHeight: height,
+      }));
+      if (mode === "失败") await expect(operation).rejects.toBe(originalError);
+      else await expect(operation).rejects.toThrow("无明显变化，已停止自动切换付费通道");
+      if (provider === "即梦") {
+        expect(vodGenerateSpy).toHaveBeenCalledTimes(1);
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(getAiTaskTraceSnapshot(context).providerTaskIds).toEqual(["erase-task"]);
+      } else {
+        expect(vodGenerateSpy).not.toHaveBeenCalled();
+        expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+        expect(fetchMock).toHaveBeenCalledTimes(mode === "失败" ? 1 : 2);
+        if (mode === "无变化") expect(getAiTaskTraceSnapshot(context).providerTaskIds).toEqual(["erase-task"]);
+      }
+    }
+  });
+
   const readEraseSource = () => readFile(resolve(__dirname, "image-generation.ts"), "utf8");
 
   const jimengChannelBlock = async () => {
