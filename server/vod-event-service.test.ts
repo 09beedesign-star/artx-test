@@ -61,13 +61,15 @@ describe("VOD HTTP 路由小正文隔离", () => {
     try {
       const post = (body: string | Buffer, headers = {}) => fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: body as BodyInit });
       expect((await post(JSON.stringify(signed()))).status).toBe(200);
+      const { AigcImageCompleteEvent, ...auth } = signed();
+      expect((await post(JSON.stringify({ ...auth, AigcImageCompleteEvent: null, AigcImageTaskCompleteEvent: AigcImageCompleteEvent }))).status).toBe(200);
       const invalid = await post("{\"private\":");
       expect(invalid.status).toBe(400);
       expect(await invalid.text()).not.toContain("private");
       expect((await post(JSON.stringify({ extra: "x".repeat(256 * 1024) }))).status).toBe(413);
       expect((await post(gzipSync(JSON.stringify(signed())), { "content-encoding": "gzip" })).status).toBe(415);
-      expect(transport).toHaveBeenCalledTimes(1);
-      expect(save).toHaveBeenCalledTimes(1);
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(save).toHaveBeenCalledTimes(2);
     } finally {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
@@ -81,6 +83,41 @@ describe("VOD PUSH 可信回查", () => {
     expect(await invoke(handler, signed())).toEqual({ status: 200, json: { code: 0 } });
     expect(transport).toHaveBeenCalledWith("DescribeTaskDetail", { SubAppId: 251007502, TaskId: taskId });
     expect(save).toHaveBeenCalledWith({ taskId, sessionContext: task.SessionContext, status: "FINISH", errCode: 0, errCodeExt: "", message: "" }, "push");
+  });
+  it.each([undefined, null])("真实PUSH字段 AigcImageTaskCompleteEvent 经可信回查持久化，旧字段占位 %s", async placeholder => {
+    const { handler, transport, save } = setup();
+    const { AigcImageCompleteEvent, ...auth } = signed();
+    const body = { ...auth, AigcImageCompleteEvent: placeholder, AigcImageTaskCompleteEvent: AigcImageCompleteEvent };
+    expect((await invoke(handler, body)).status).toBe(200);
+    expect(transport).toHaveBeenCalledWith("DescribeTaskDetail", { SubAppId: 251007502, TaskId: taskId });
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ taskId, sessionContext: task.SessionContext }), "push");
+  });
+  it("PUSH两份非空载荷即使相同也拒绝，不任选一份查询或入库", async () => {
+    const { handler, transport, save } = setup();
+    expect(await invoke(handler, { ...signed(), AigcImageTaskCompleteEvent: { ...task } })).toEqual({ status: 400, json: { code: "ambiguous_image_event" } });
+    expect(transport).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+  it("真实PUSH字段仍需签名，并且拒绝不一致的SessionContext", async () => {
+    const { handler, transport, save } = setup();
+    const { AigcImageCompleteEvent, ...auth } = signed();
+    const body = { ...auth, AigcImageTaskCompleteEvent: { ...AigcImageCompleteEvent, SessionContext: "forged" } };
+    expect((await invoke(handler, { ...body, Sign: "0".repeat(32) })).status).toBe(401);
+    expect(transport).not.toHaveBeenCalled();
+    expect((await invoke(handler, body)).status).toBe(409);
+    expect(save).not.toHaveBeenCalled();
+  });
+  it("异常结构日志只含非空字段名和类型，不泄漏值或被截断的后置字段", async () => {
+    const log = vi.fn();
+    const { handler, transport, save } = setup({ warn: log });
+    const { AigcImageCompleteEvent: _unused, ...auth } = signed();
+    const body = { ...auth, ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`UnusedEvent${i}`, null])), UnknownImageEvent: { TaskId: taskId, privateText: "private-body-value" }, "private/path?token=secret": "hidden" };
+    expect((await invoke(handler, body)).status).toBe(400);
+    const text = log.mock.calls[0][0];
+    expect(text).toContain("UnknownImageEvent");
+    for (const hidden of ["private-body-value", "hidden", "private/path", taskId, auth.Sign, "UnusedEvent"]) expect(text).not.toContain(hidden);
+    expect(transport).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
   });
   it("URL 查询参数签名可用，冲突或数组参数拒绝", async () => {
     const { handler, transport } = setup();

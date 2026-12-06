@@ -122,7 +122,11 @@ export function createVodCallbackHandler(deps: VodEventDependencies = {}): Reque
       if (!verifySignature(auth, env.TENCENT_VOD_CALLBACK_SIGN_KEY, time)) return reply(401, "invalid_signature");
       if (typeof body.EventType !== "string" || !/^[A-Za-z][A-Za-z0-9]{0,79}$/.test(body.EventType)) return reply(400, "invalid_event_type");
       if (body.EventType !== EVENT_TYPE) return reply(422, "event_not_consumed");
-      const event = body.AigcImageCompleteEvent;
+      // 腾讯实际 PUSH 使用 AigcImageTaskCompleteEvent，PULL/SDK 使用 AigcImageCompleteEvent。
+      // 允许 SDK 的 null 占位，但不能从两份载荷中任择其一，防止歧义与任务错绑。
+      const payloads = [body.AigcImageCompleteEvent, body.AigcImageTaskCompleteEvent].filter(value => value !== null && value !== undefined);
+      if (payloads.length > 1) return reply(400, "ambiguous_image_event");
+      const event = payloads[0];
       if (!record(event) || typeof event.TaskId !== "string" || !TASK_ID.test(event.TaskId)) {
         // 仅记录结构，不记签名、正文、提示词或图片，便于发现供应商实际投递与SDK差异。
         const keys = (value: JsonRecord) => Object.keys(value).filter(key => value[key] !== null && value[key] !== undefined && /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(key)).slice(0, 80);
