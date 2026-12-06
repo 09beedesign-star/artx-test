@@ -125,7 +125,7 @@ export function createVodCallbackHandler(deps: VodEventDependencies = {}): Reque
       const event = body.AigcImageCompleteEvent;
       if (!record(event) || typeof event.TaskId !== "string" || !TASK_ID.test(event.TaskId)) {
         // 仅记录结构，不记签名、正文、提示词或图片，便于发现供应商实际投递与SDK差异。
-        const keys = (value: JsonRecord) => Object.keys(value).filter(key => /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(key)).slice(0, 20);
+        const keys = (value: JsonRecord) => Object.keys(value).filter(key => value[key] !== null && value[key] !== undefined && /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(key)).slice(0, 80);
         (deps.warn || defaultWarn)(`invalid image event shape ${JSON.stringify({ keys: keys(body), eventKeys: record(event) ? keys(event) : [], taskIdType: record(event) ? typeof event.TaskId : "missing" })}`);
         return reply(400, "invalid_task_id");
       }
