@@ -11,6 +11,7 @@ import type { AiBillingErrorCode } from "./ai-credit-gate";
 import { emitInsufficientCredits } from "./ai-credit-gate";
 import { compressAiRequestBody } from "./ai-payload-image";
 import { withCurrentMemoryScope } from "./user-memory-client";
+import { prepareImageTaskRequest, reportImageRequestFailure, type ImageTaskTracking } from "./image-task-tracking";
 
 type LLMRole = "system" | "user" | "assistant";
 
@@ -67,7 +68,7 @@ export type BackgroundImageTask = {
   error?: string;
 };
 
-export type ImageGenerationTaskInput = Record<string, unknown> & {
+export type ImageGenerationTaskInput = Record<string, unknown> & ImageTaskTracking & {
   taskId: string;
   frameTarget?: FrameGenerationTarget;
   capability?: string;
@@ -428,7 +429,9 @@ async function fetchAiJson<T extends ApiErrorResponse>(
   fallbackError: string,
   timeoutMs = AI_REQUEST_TIMEOUT_MS,
   allowLocalFallback = true,
+  reportFailure = true,
 ): Promise<T> {
+  body = prepareImageTaskRequest(endpoint.slice(endpoint.indexOf("/api/")), body);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -472,13 +475,16 @@ async function fetchAiJson<T extends ApiErrorResponse>(
     return result;
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") {
-      throw new Error(AI_TIMEOUT_ERROR_MESSAGE);
+      const timeoutError = new Error(AI_TIMEOUT_ERROR_MESSAGE);
+      if (reportFailure) reportImageRequestFailure(endpoint, body, timeoutError, getAiAuthHeaders());
+      throw timeoutError;
     }
     const fallbackEndpoint = allowLocalFallback ? getLocalAiFallbackEndpoint(endpoint) : "";
     if (fallbackEndpoint && fallbackEndpoint !== endpoint && isAiBackendConnectionError(error)) {
       aiApiBaseOverride = ART_X_TEST_AI_API_BASE_URL;
-      return fetchAiJson<T>(fallbackEndpoint, body, fallbackError, timeoutMs, false);
+      return fetchAiJson<T>(fallbackEndpoint, body, fallbackError, timeoutMs, false, reportFailure);
     }
+    if (reportFailure) reportImageRequestFailure(endpoint, body, error, getAiAuthHeaders());
     throw error;
   } finally {
     clearTimeout(timeoutId);
@@ -653,6 +659,8 @@ export async function generateImages({
   referencedAssets = [],
   skillId,
   generationId,
+  parentTaskId,
+  source,
   targetWidth,
   targetHeight,
   aspectLockWidth,
@@ -670,6 +678,8 @@ export async function generateImages({
   referencedAssets?: Array<{ src: string; title?: string }>;
   skillId?: string;
   generationId?: string;
+  parentTaskId?: string;
+  source?: string;
   /**
    * 提示词尺寸意图解析出的目标像素（见 shared/prompt-size-intent.ts）。
    *
@@ -716,6 +726,8 @@ export async function generateImages({
     try {
       await startBackgroundImageGeneration({
         taskId: generationId,
+        parentTaskId,
+        source,
         prompt,
         model,
         ratio: resolvedRatio,
@@ -741,6 +753,9 @@ export async function generateImages({
   }
   if (signal?.aborted) throw createAiAbortError();
   const result = await postAiOrchestrate({
+    taskId: generationId,
+    parentTaskId,
+    source,
     capability: "text_to_image",
     intent: "text_to_image",
     operation: "generate",
@@ -776,6 +791,7 @@ export async function startImageGenerationTask(
       targetHeight: frameTarget.height,
     };
   }
+  input = prepareImageTaskRequest("/api/images/tasks", input);
   let lastError: unknown = null;
   for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
@@ -783,16 +799,22 @@ export async function startImageGenerationTask(
         `${getAiApiBaseUrl()}/api/images/tasks`,
         input,
         "后台图像生成启动失败",
-        20000
+        20000,
+        true,
+        false,
       );
       return normalizeBackgroundImageTask(result);
     } catch (error) {
-      if (!isTransientBackgroundTaskStartError(error)) throw error;
+      if (!isTransientBackgroundTaskStartError(error)) {
+        reportImageRequestFailure(`${getAiApiBaseUrl()}/api/images/tasks`, input, error, getAiAuthHeaders());
+        throw error;
+      }
       lastError = error;
       console.warn("Background image generation start temporarily failed", error);
       await new Promise(resolve => setTimeout(resolve, 3000));
     }
   }
+  reportImageRequestFailure(`${getAiApiBaseUrl()}/api/images/tasks`, input, lastError, getAiAuthHeaders());
   throw lastError instanceof Error ? lastError : new Error("后台图像生成启动失败");
 }
 
@@ -866,6 +888,8 @@ export async function runImageGenerationTask(
 
 export async function startBackgroundImageGeneration({
   taskId,
+  parentTaskId,
+  source,
   prompt,
   model = DEFAULT_IMAGE_MODEL_ID,
   ratio = AUTO_RATIO_VALUE,
@@ -880,7 +904,7 @@ export async function startBackgroundImageGeneration({
   aspectLockHeight,
   frameTarget,
   deliverable,
-}: {
+}: ImageTaskTracking & {
   taskId: string;
   prompt: string;
   model?: string;
@@ -911,6 +935,8 @@ export async function startBackgroundImageGeneration({
   ].filter(Boolean).join("\n");
   return startImageGenerationTask({
     taskId,
+    parentTaskId,
+    source,
     capability: "text_to_image",
     intent: "text_to_image",
     operation: "generate",
@@ -1001,6 +1027,8 @@ export async function createProductBackground({
   skillId,
   model = DEFAULT_IMAGE_MODEL_ID,
   generationId,
+  parentTaskId,
+  source,
 }: {
   imageSrc: string;
   backgroundReferenceSrc?: string;
@@ -1017,12 +1045,16 @@ export async function createProductBackground({
   skillId?: string;
   model?: string;
   generationId?: string;
+  parentTaskId?: string;
+  source?: string;
 }) {
   requireAiAuth();
   
   if (generationId) {
     return runImageGenerationTask({
       taskId: generationId,
+      parentTaskId,
+      source,
       capability: "smart_background",
       operation: "create-background",
       imageSrc,
@@ -1043,6 +1075,9 @@ export async function createProductBackground({
   }
   
   const result = await postProductBackground({
+    taskId: generationId,
+    parentTaskId,
+    source,
     imageSrc,
     backgroundReferenceSrc,
     backgroundReferenceName,
@@ -1091,6 +1126,8 @@ export async function editImageWithPrompt({
   cameraView,
   skillId,
   generationId,
+  parentTaskId,
+  source,
   textRegions,
   editedText,
   textApplyMode,
@@ -1125,6 +1162,8 @@ export async function editImageWithPrompt({
   };
   skillId?: string;
   generationId?: string;
+  parentTaskId?: string;
+  source?: string;
   /** 智能文案编辑：原图 OCR 识别的文字区域（x/y/width/height/text/rotate/fontColor/fontFamily），用于确定性文字绘制 */
   textRegions?: ImageTextRegion[];
   /** 智能文案编辑：修改后的完整文案（多行用 \n 分隔），用于确定性文字绘制 */
@@ -1141,6 +1180,8 @@ export async function editImageWithPrompt({
   if (generationId) {
     return runImageGenerationTask({
       taskId: generationId,
+      parentTaskId,
+      source,
       capability: "image_edit",
       intent: "image_edit",
       operation: operation || "edit",
@@ -1162,6 +1203,9 @@ export async function editImageWithPrompt({
     });
   }
   const result = await postAiOrchestrate({
+    taskId: generationId,
+    parentTaskId,
+    source,
     capability: "image_edit",
     intent: "image_edit",
     operation: operation || "edit",

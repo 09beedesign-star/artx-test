@@ -1,6 +1,7 @@
 import { ART_X_TEST_API_BASE_URL, normalizeApiBaseUrl } from "./api-base-url";
 import type { AiBillingErrorCode } from "./ai-credit-gate";
 import { emitInsufficientCredits } from "./ai-credit-gate";
+import { prepareImageTaskRequest, reportImageRequestFailure, type ImageTaskTracking } from "./image-task-tracking";
 
 type ApiErrorResponse = {
   error?: string;
@@ -40,7 +41,7 @@ export type BrandKit = {
   updatedAt: string;
 };
 
-export type OrchestrateRequest = {
+export type OrchestrateRequest = ImageTaskTracking & {
   intent?: string;
   capability?: AiCapability;
   operation?: string;
@@ -135,6 +136,7 @@ async function readJsonResponse<T extends ApiErrorResponse>(response: Response, 
 
 async function postJson<T extends ApiErrorResponse>(path: string, body: unknown, fallbackError: string, allowLocalFallback = true): Promise<T> {
   const endpoint = `${getBackendApiBaseUrl()}${path}`;
+  body = prepareImageTaskRequest(path, body as Record<string, unknown>);
   try {
     const response = await fetch(endpoint, {
       method: "POST",
@@ -159,6 +161,7 @@ async function postJson<T extends ApiErrorResponse>(path: string, body: unknown,
       backendApiBaseOverride = ART_X_TEST_API_BASE_URL;
       return postJson<T>(path, body, fallbackError, false);
     }
+    reportImageRequestFailure(endpoint, body as Record<string, unknown>, error, getAuthHeaders());
     throw error;
   }
 }

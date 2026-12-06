@@ -722,6 +722,7 @@ import {
   notifyAiFailure,
 } from "@/lib/ai-credit-gate";
 import { computeAiProcessingOverlayMetrics } from "@/lib/ai-processing-overlay";
+import { createImageRegenerationTaskInput } from "@/lib/image-regeneration";
 import { getCanvasNodeAbsolutePosition, getFrameGenerationLayout, removeCanvasNodesWithFrameDetach, removeGenerationPlaceholders } from "@/lib/canvas-generation-nodes";
 import {
   ImageDeliverableActions,
@@ -14384,6 +14385,8 @@ type ImageGeneratorPayload = {
   referencesEnabled: boolean;
   deliverable?: "svg" | "gif";
   generationId?: string;
+  parentTaskId?: string;
+  source?: string;
   status?: "pending" | "completed" | "failed";
   error?: string;
   images?: Array<{ src: string; width: number; height: number }>;
@@ -19869,6 +19872,9 @@ function ImageGeneratorPopover({
         const images = await Promise.all(
           Array.from({ length: count }, async (_, index) => {
             const editResult = await editImageWithPrompt({
+              generationId: `${generationId}-${index + 1}`,
+              parentTaskId: generationId,
+              source: "canvas:variants",
               imageSrc: canvasReferences[0].src,
               prompt: [
                 finalPrompt,
@@ -19895,6 +19901,8 @@ function ImageGeneratorPopover({
               ].join("\n"),
               count: 1,
               generationId: `${generationId}-${index + 1}`,
+              parentTaskId: generationId,
+              source: "canvas:variants",
             });
             return variantResult.images[0];
           })
@@ -25417,6 +25425,8 @@ function CanvasAssistantPanel({
       style: message.imageBackup?.style || "聊天气泡",
       referencesEnabled: false,
       generationId,
+      parentTaskId: message.imageBackup?.generationId,
+      source: "canvas:chat-regenerate",
     };
     setRegeneratingMessageId(message.id);
     dispatchImageGenerationTask(
@@ -29365,6 +29375,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             } else {
               await startBackgroundImageGeneration({
                 taskId: generationId,
+                parentTaskId: task.parentTaskId,
+                source: task.source,
                 prompt: task.prompt,
                 model: task.model,
                 ratio: task.ratio,
@@ -29937,7 +29949,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
        *    并且**必须自带 try/catch**。
        */
       throwOnFailure?: boolean;
-      run: () => Promise<GeneratedImagesResponse>;
+      run: (generationId: string) => Promise<GeneratedImagesResponse>;
     }) => {
       const latestSourceNode =
         sourceNode.type === "asset"
@@ -29962,7 +29974,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       );
       const generationId =
         providedGenerationId ||
-        `${style}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        `image-tool-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const transparentLayerStyles = new Set([
         "去背景结果",
         "主体层",
@@ -30013,6 +30025,11 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           ? {
               ...backgroundTaskInput,
               taskId: generationId,
+              generationId,
+              source: String(backgroundTaskInput.source || `canvas:tool:${backgroundTaskInput.operation || style}`),
+              parentTaskId: typeof backgroundTaskInput.parentTaskId === "string"
+                ? backgroundTaskInput.parentTaskId
+                : typeof latestSourceNode.data.generationId === "string" ? latestSourceNode.data.generationId : undefined,
             }
           : undefined,
         subTaskIds: subTaskIds?.length ? subTaskIds : undefined,
@@ -30021,11 +30038,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       dispatchImageGenerationTask({ ...payload, status: "pending" }, projectId);
       try {
         const result = backgroundTaskInput
-          ? await runImageGenerationTask({
-              ...backgroundTaskInput,
-              taskId: generationId,
-            })
-          : await run();
+          ? await runImageGenerationTask(payload.backgroundTaskInput!)
+          : await run(generationId);
         const providerTaskIds = result.providerTaskIds?.length
           ? result.providerTaskIds
           : result.providerTaskId
@@ -30609,7 +30623,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       ].filter(Boolean).join("\n");
       const runAnnotationEdit = async (
         maskSrc: string,
-        editPrompt: string
+        editPrompt: string,
+        parentTaskId: string,
       ) => {
         console.log(
           "[智能注释] 发起 AI 修改请求（前端）",
@@ -30622,6 +30637,9 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           })
         );
         return editImageWithPrompt({
+          generationId: `${parentTaskId}-${crypto.randomUUID()}`,
+          parentTaskId,
+          source: "canvas:tool:annotation-edit",
           imageSrc: latestImageSrc,
           maskSrc,
           model: annotationImageEditModel,
@@ -30641,9 +30659,9 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           nextW: sourceSize.width,
           nextH: sourceSize.height,
           model: annotationImageEditModel,
-          run: async () => {
+          run: async generationId => {
             try {
-              return await runAnnotationEdit(maskSrc, prompt);
+              return await runAnnotationEdit(maskSrc, prompt, generationId);
             } catch (error) {
               if (!isSmartAnnotationNoVisibleChangeError(error)) throw error;
               const retryMask = await createAnnotationEditMask(
@@ -30660,7 +30678,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                   "第二次局部编辑尝试：编辑区域已扩大。",
                   "必须在扩大后的透明蒙版区域内清晰完成用户要求，尤其是帽子、眼镜、墨镜等需要贴合原人物头部或面部的内容。",
                   "仍然禁止替换人物、重画整张图或改变未提及内容。",
-                ].join("\n")
+                ].join("\n"),
+                generationId,
               );
             }
           },
@@ -33713,9 +33732,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       const startedAt = Date.now();
       if (detail.status === "failed") {
         const generationId = `image-regenerate-${startedAt}-${Math.random().toString(36).slice(2, 7)}`;
-        const backgroundTaskInput = detail.backgroundTaskInput
-          ? { ...detail.backgroundTaskInput, taskId: generationId }
-          : undefined;
+        const backgroundTaskInput = createImageRegenerationTaskInput(detail, generationId);
         const payload: ImageGeneratorPayload = {
           projectId,
           prompt: detail.prompt,
@@ -33741,6 +33758,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           frameTarget: detail.frameTarget,
           aspectLockWidth: detail.aspectLockWidth,
           aspectLockHeight: detail.aspectLockHeight,
+          deliverable: detail.deliverable,
         };
         setNodes(nds =>
           nds.map(node => {
@@ -33778,17 +33796,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             { ...payload, status: "pending" },
             projectId
           );
-          void (backgroundTaskInput
-            ? runImageGenerationTask(backgroundTaskInput)
-            : editImageWithPrompt({
-                imageSrc: detail.imageSrc,
-                model: detail.model,
-                prompt: detail.prompt,
-                referencedAssets: detail.referencedAssets,
-                targetWidth: detail.displaySize.w,
-                targetHeight: detail.displaySize.h,
-                generationId,
-              }))
+          void runImageGenerationTask(backgroundTaskInput)
             .then(result =>
               dispatchImageGenerationTask(
                 {
@@ -33829,9 +33837,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           }
         : undefined;
       const generationId = `regenerate-${startedAt}-${Math.random().toString(36).slice(2, 7)}`;
-      const backgroundTaskInput = detail.backgroundTaskInput
-        ? { ...detail.backgroundTaskInput, taskId: generationId }
-        : undefined;
+      const backgroundTaskInput = createImageRegenerationTaskInput(detail, generationId);
       const payload: ImageGeneratorPayload = {
         projectId,
         prompt: detail.prompt,
@@ -33861,17 +33867,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       };
       dispatchImageGenerationTask({ ...payload, status: "pending" }, projectId);
       if (detail.editMode && detail.imageSrc) {
-        void (backgroundTaskInput
-          ? runImageGenerationTask(backgroundTaskInput)
-          : editImageWithPrompt({
-              imageSrc: detail.imageSrc,
-              model: detail.model,
-              prompt: detail.prompt,
-              referencedAssets: detail.referencedAssets,
-              targetWidth: detail.displaySize.w,
-              targetHeight: detail.displaySize.h,
-              generationId,
-            }))
+        void runImageGenerationTask(backgroundTaskInput)
           .then(result =>
             dispatchImageGenerationTask(
               {
@@ -33893,6 +33889,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             );
             notifyAiFailure("再次生成失败", message);
           });
+      } else {
+        ensureBackgroundImageGeneration({ ...payload, status: "pending" });
       }
     };
     window.addEventListener(
@@ -39296,7 +39294,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         Math.min(Number(payload.count) || 1, 4)
       );
       const skillContext = skill ? buildSkillPromptContext(skill) : "";
-      const generationId = `快捷编辑结果-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const generationId = `image-quick-edit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const placeholderPrompt =
         payload.prompt || `基于原图优化：${target.title}`;
       const sourceBackgroundSrc = latestImageSrc;
@@ -39433,8 +39431,11 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           ...(regionRect ? [buildRegionEditPromptPrefix(regionRect)] : []),
           `具体修改要求：${optimizedText}`,
         ].join("\n");
-        const runSingleEdit = async () =>
+        const runSingleEdit = async (index: number) =>
           editImageWithPrompt({
+            generationId: `${generationId}-img${index}`,
+            parentTaskId: generationId,
+            source: "canvas:quick-edit",
             imageSrc: latestImageSrc,
             prompt: finalPrompt,
             // 修复：此前前台/后台两条链路都写死 DEFAULT_IMAGE_AI_MODEL_ID，
@@ -39497,7 +39498,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               : undefined,
           run: async () => {
             const settled = await Promise.allSettled(
-              Array.from({ length: requestedCount }, () => runSingleEdit())
+              Array.from({ length: requestedCount }, (_, index) => runSingleEdit(index))
             );
             const fulfilled = settled.filter(
               (item): item is PromiseFulfilledResult<Awaited<ReturnType<typeof editImageWithPrompt>>> =>
@@ -39721,7 +39722,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       const displayH = Math.max(1, Math.round(displayW / ratioValue));
       const requestedCount = Math.max(1, Math.min(Number(payload.count) || 1, 4));
       const skillContext = skill ? buildSkillPromptContext(skill) : "";
-      const generationId = `3D渲染结果-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const generationId = `image-3d-render-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const style = skill?.name || "3D渲染结果";
       const modelId = payload.model || DEFAULT_IMAGE_AI_MODEL_ID;
       const placeholderPrompt = promptText || "基于 3D 模型当前视角渲染";
@@ -39787,8 +39788,11 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           VIEWPOINT_LOCK_PROMPT_ZH,
           `具体要求：${optimizedText}`,
         ].join("\n");
-        const runSingleEdit = async () =>
+        const runSingleEdit = async (index: number) =>
           editImageWithPrompt({
+            generationId: `${generationId}-img${index}`,
+            parentTaskId: generationId,
+            source: "canvas:3d-render",
             imageSrc: sourceSrc,
             prompt: finalPrompt,
             model: modelId,
@@ -39826,7 +39830,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               : undefined,
           run: async () => {
             const settled = await Promise.allSettled(
-              Array.from({ length: requestedCount }, () => runSingleEdit())
+              Array.from({ length: requestedCount }, (_, index) => runSingleEdit(index))
             );
             const fulfilled = settled.filter(
               (item): item is PromiseFulfilledResult<Awaited<ReturnType<typeof editImageWithPrompt>>> =>
@@ -40642,6 +40646,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             editMode: true,
             backgroundTaskInput: {
               taskId: foregroundGenerationId,
+              source: "canvas:tool:element-foreground",
+              parentTaskId: typeof data.generationId === "string" ? data.generationId : undefined,
               capability: "background_removal",
               operation: "remove-background",
               imageSrc,
@@ -40692,6 +40698,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             editMode: true,
             backgroundTaskInput: {
               taskId: backgroundGenerationId,
+              source: "canvas:tool:element-background",
+              parentTaskId: foregroundGenerationId,
               capability: "element_background",
               operation: "create-background-layer",
               imageSrc,

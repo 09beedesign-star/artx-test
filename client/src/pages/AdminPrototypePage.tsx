@@ -297,6 +297,121 @@ type AiTask = {
   createdAt: string;
 };
 
+export type AiTaskTrace = {
+  taskId: string;
+  generationId: string;
+  ownerUserId: string;
+  parentTaskId?: string;
+  source?: string;
+  route: string;
+  status: string;
+  phase: string;
+  providerStarted?: boolean;
+  providerResponseStatus?: "not_started" | "unknown" | "observed";
+  error?: string;
+  providerTaskIds: string[];
+  providerRequestIds: string[];
+  clientEvents: Array<{ phase?: string; status?: string; error?: string; createdAt: number }>;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export async function fetchAiTaskTraces(query: string, signal?: AbortSignal): Promise<AiTaskTrace[]> {
+  const token = readAdminToken();
+  if (!token) throw new Error("未找到后台登录令牌，请重新登录后再检索任务。");
+  const response = await fetch(`/api/admin/ai-task-traces?query=${encodeURIComponent(query.trim())}`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal,
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.error || "全流程任务检索失败");
+  if (!Array.isArray(payload.traces)) throw new Error("全流程任务接口返回格式无效");
+  return payload.traces;
+}
+
+export function buildAiTaskTraceRows(traces: AiTaskTrace[]) {
+  const label = (value?: string) => value === "unknown" ? "响应未知 (unknown)" : value || "未记录";
+  const formatTime = (value: number) => Number.isFinite(value) ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "未记录";
+  return traces.map((trace) => {
+    const unverified = trace.route === "client-event";
+    const ids = (values: string[], name: string) => values.length
+      ? values.map((value, index) => ({ label: `${name} ${index + 1}`, value }))
+      : [{ label: name, value: "未记录", missing: true }];
+    const status = label(trace.status);
+    return {
+      title: `${trace.source || "来源未记录"} · ${trace.taskId || "未创建"}`,
+      meta: `用户 ${trace.ownerUserId || "未记录"} · 来源 source: ${trace.source || "未记录"} · ${unverified ? "客户端自报 · 未核验" : "服务端记录"}`,
+      submeta: `创建 createdAt: ${formatTime(trace.createdAt)} · 更新 updatedAt: ${formatTime(trace.updatedAt)}`,
+      ids: [
+        { label: "站内 taskId", value: trace.taskId || "未创建", missing: !trace.taskId },
+        { label: "父任务 parentTaskId", value: trace.parentTaskId || "未创建", missing: !trace.parentTaskId },
+        ...ids(trace.providerTaskIds, "上游任务 providerTaskIds"),
+        ...ids(trace.providerRequestIds, "上游请求 providerRequestIds"),
+      ],
+      value: status,
+      valueLabel: unverified ? "客户端自报 · 未核验" : status,
+      detail: [
+        `状态 status: ${status} · 阶段 phase: ${label(trace.phase)} · 入口: ${trace.route}`,
+        `上游响应: ${trace.providerResponseStatus === "not_started" ? "未开始调用" : trace.providerResponseStatus === "observed" ? "已收到响应标识" : "响应未知，不能据此判断上游未受理"}`,
+        `错误 error: ${trace.error || "无"}`,
+        ...trace.clientEvents.map((event) => `客户端自报（未核验）: ${label(event.status)} · ${label(event.phase)}${event.error ? ` · ${event.error}` : ""}`),
+      ].join("\n"),
+      icon: trace.status === "completed" && !unverified ? BadgeCheck : AlertTriangle,
+    };
+  });
+}
+
+function AiTaskTraceList() {
+  const [query, setQuery] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const [traces, setTraces] = useState<AiTaskTrace[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    setTraces([]);
+    const timer = window.setTimeout(() => {
+      fetchAiTaskTraces(query, controller.signal).then((result) => {
+        if (!controller.signal.aborted) setTraces(result);
+      }).catch((reason) => {
+        if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "全流程任务检索失败");
+      }).finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query, refresh]);
+
+  return (
+    <div className="min-w-0 space-y-3">
+      <form className="flex flex-col gap-2 sm:flex-row" onSubmit={(event) => { event.preventDefault(); setRefresh((value) => value + 1); }}>
+        <Input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="搜索站内 / 父任务 / 上游任务或请求 ID / 来源 / 用户"
+          aria-label="全流程任务检索"
+          className="border-white/12 bg-white/5"
+        />
+        <Button type="submit" variant="outline" className="shrink-0 border-white/12 bg-white/5 text-slate-100 hover:bg-white/10">检索 / 刷新</Button>
+      </form>
+      <div role="status" aria-live="polite" className="text-xs text-slate-400">
+        {loading ? "正在检索全流程任务…" : error || `已返回 ${traces.length} 条任务（最多 500 条，请用 ID 缩小范围）。`}
+      </div>
+      <DataList
+        title="全流程图片任务检索"
+        description="独立检索服务端 trace，包含成功、失败及未进入计费的任务，不限于下方计费记录。上游任务与请求 ID 可复制提工单；未记录不能据此断言上游未受理，须结合阶段和上游响应判断。客户端自报未经核验。"
+        rows={buildAiTaskTraceRows(traces)}
+      />
+    </div>
+  );
+}
+
 type RiskEvent = {
   id: string;
   title: string;
@@ -2279,6 +2394,7 @@ function AdminPrototypePage() {
         <div className="min-w-0 space-y-5">
           {secretCheck && <ProductionCheckPanel check={secretCheck} title="密钥治理状态" />}
           <ProviderHealthPanel providers={adminData.providers} />
+          <AiTaskTraceList />
           <DataList
             title="AI 任务追踪"
             description="记录每个任务的三层任务号与发起/回传时间。上游任务号用于向供应商提工单核查；标注「未返回」表示该厂商本次未下发可追溯的任务号。"

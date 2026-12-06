@@ -128,11 +128,11 @@ describe("background image task store", () => {
       expect(source).not.toContain("new Map<string, BackgroundImageTask>");
     });
 
-    it("两个任务路由都走 store 的读写 API", () => {
-      // 4 个写入点：创建 pending / 写回 completed / 写回 failed / 轮询时回写超时判定
-      expect(source.split("saveBackgroundImageTask(").length - 1).toBe(4);
-      // 2 个读取点：POST 查重入 / GET 轮询
-      expect(source.split("await getBackgroundImageTask(").length - 1).toBe(2);
+    it("任务创建与结果保存走 store，轮询不再回写超时状态", () => {
+      // 2 个写入点：创建 pending / 有限重试的结果保存；GET 只读。
+      expect(source.split("saveBackgroundImageTask(").length - 1).toBe(2);
+      // 3 个读取点：升级前旧 ID 归属校验 / trace 幂等重入 / GET 轮询。
+      expect(source.split("await getBackgroundImageTask(").length - 1).toBe(3);
     });
 
     it("启动时调用了遗留任务清理", () => {

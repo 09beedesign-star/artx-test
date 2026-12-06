@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import ts from "typescript";
 
 const root = process.cwd();
 const storePath = path.join(root, "client/src/lib/skill-store.ts");
@@ -195,19 +196,82 @@ for (const snippet of requiredCanvasSnippets) {
 }
 
 const serverIndex = read(serverIndexPath);
-const requiredServerIndexSnippets = [
-  "async function runBackgroundImageTask",
-  "const { result, tracking } = await runBackgroundImageTask(req.body, user)",
-  "orchestrator.run({",
-  "capability: \"text_to_image\"",
-  "intent: \"text_to_image\"",
-  "operation: \"generate\"",
-  "providerTaskId: result.providerTaskId",
-  "capabilityKey: capabilityFromOrchestrator(result.capability)",
-];
-for (const snippet of requiredServerIndexSnippets) {
-  if (!serverIndex.includes(snippet)) fail(`background image task route is missing required task routing snippet: ${snippet}`);
+const serverAst = ts.createSourceFile(serverIndexPath, serverIndex, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+function nodesWithin(node, predicate) {
+  const matches = [];
+  function visit(current) {
+    if (predicate(current)) matches.push(current);
+    ts.forEachChild(current, visit);
+  }
+  if (node) visit(node);
+  return matches;
 }
+function code(node) {
+  return node?.getText(serverAst).replace(/\s+/g, "");
+}
+function isCall(node, name, args) {
+  return Boolean(node && ts.isCallExpression(node) && code(node.expression) === name
+    && (!args || (node.arguments.length === args.length
+      && node.arguments.every((arg, index) => code(arg) === args[index]))));
+}
+function uniqueNode(scope, predicate, label) {
+  const matches = nodesWithin(scope, predicate);
+  if (matches.length !== 1) fail(`后台图片任务路由：${label} 必须唯一，实际 ${matches.length} 处`);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+function requireProperty(scope, name, value) {
+  uniqueNode(scope, (node) => ts.isPropertyAssignment(node)
+    && code(node.name) === name && code(node.initializer) === value, `${name}: ${value}`);
+}
+
+const taskRunner = uniqueNode(serverAst, (node) => ts.isFunctionDeclaration(node)
+  && node.name?.text === "runBackgroundImageTask", "runBackgroundImageTask 函数声明");
+uniqueNode(taskRunner, (node) => ts.isVariableDeclaration(node)
+  && code(node.name) === "capability"
+  && isCall(node.initializer, "resolveBackgroundImageTaskCapability", ["input"]), "输入能力解析");
+const capabilitySwitch = uniqueNode(taskRunner, (node) => ts.isSwitchStatement(node)
+  && code(node.expression) === "capability", "能力分支路由");
+const clauses = capabilitySwitch?.caseBlock.clauses ?? [];
+const generationBranches = clauses.filter((clause, index) => ts.isDefaultClause(clause)
+  && index > 0 && ts.isCaseClause(clauses[index - 1])
+  && ts.isStringLiteral(clauses[index - 1].expression)
+  && clauses[index - 1].expression.text === "text_to_image"
+  && clauses[index - 1].statements.length === 0);
+if (generationBranches.length !== 1) fail("后台图片任务路由：缺少 text_to_image/default 生成分支");
+const generationBranch = generationBranches[0];
+const generationCall = uniqueNode(generationBranch, (node) => isCall(node, "orchestrator.run")
+  && node.arguments.length === 1 && ts.isObjectLiteralExpression(node.arguments[0]), "文生图 orchestrator.run 调用");
+const generationInput = generationCall?.arguments[0];
+requireProperty(generationInput, "capability", '"text_to_image"');
+requireProperty(generationInput, "intent", '"text_to_image"');
+requireProperty(generationInput, "operation", '"generate"');
+const imageStorage = uniqueNode(generationBranch, (node) => isCall(node, "storeGeneratedImagesForUser")
+  && node.arguments.length === 3 && code(node.arguments[0]) === "result.images||[]"
+  && code(node.arguments[1]) === "user.username"
+  && ts.isObjectLiteralExpression(node.arguments[2]), "生成结果存储调用");
+requireProperty(imageStorage?.arguments[2], "providerTaskId", "result.providerTaskId");
+requireProperty(generationBranch, "capabilityKey", "capabilityFromOrchestrator(result.capability)");
+const capabilityMapping = uniqueNode(serverAst, (node) => ts.isFunctionDeclaration(node)
+  && node.name?.text === "capabilityFromOrchestrator", "计费能力映射函数");
+uniqueNode(capabilityMapping, (node) => ts.isIfStatement(node)
+  && code(node.expression) === 'capability==="text_to_image"'
+  && ts.isReturnStatement(node.thenStatement)
+  && code(node.thenStatement.expression) === '"text_to_image"', "text_to_image 计费能力映射");
+
+const taskRoute = uniqueNode(serverAst, (node) => isCall(node, "app.post")
+  && node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+  && node.arguments[0].text === "/api/images/tasks", "POST /api/images/tasks 注册");
+uniqueNode(taskRoute?.arguments[1], (node) => {
+  if (!ts.isVariableDeclaration(node) || code(node.name) !== "{result,tracking}"
+    || !node.initializer || !ts.isAwaitExpression(node.initializer)) return false;
+  const awaited = node.initializer.expression;
+  if (isCall(awaited, "runBackgroundImageTask", ["req.body", "user"])) return true;
+  if (!isCall(awaited, "runWithAiTaskTrace") || awaited.arguments.length !== 2
+    || code(awaited.arguments[0]) !== "traceContext") return false;
+  const callback = awaited.arguments[1];
+  return ts.isArrowFunction(callback) && callback.parameters.length === 0
+    && isCall(callback.body, "runBackgroundImageTask", ["req.body", "user"]);
+}, "await 后台任务真实调用及 result/tracking 消费（允许追踪包装）");
 
 const validation = read(validationPath);
 for (const id of expectedIds) {

@@ -78,7 +78,8 @@ describe("后台任务启动失败分类与重试", () => {
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({ status, message });
     expect(isDefinitiveImageTaskStartError(error)).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.filter(([url]) => !String(url).endsWith("/api/ai/task-events"))).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/ai/task-events"))).toHaveLength(1);
     expect(Date.now()).toBe(startedAt);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -115,7 +116,8 @@ describe("后台任务启动失败分类与重试", () => {
 
     await vi.runAllTimersAsync();
     await outcome;
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock.mock.calls.filter(([url]) => !String(url).endsWith("/api/ai/task-events"))).toHaveLength(5);
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/ai/task-events"))).toHaveLength(1);
     for (let index = 0; index < 5; index += 1) {
       expect(sentBody(index)).toMatchObject({ taskId: "network-retry", frameTarget: expectedFrame, targetWidth: 100, targetHeight: 50 });
     }

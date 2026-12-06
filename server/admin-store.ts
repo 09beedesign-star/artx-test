@@ -316,6 +316,10 @@ type AiTaskRecord = {
    * 恒为空。grep 到同名字段时务必确认是哪个类型。
    */
   providerTaskIds?: string[];
+  providerRequestId?: string;
+  providerRequestIds?: string[];
+  parentTaskId?: string;
+  source?: string;
   userId: string;
   user: string;
   capability: string;
@@ -377,6 +381,10 @@ type AiUsageRecordInput = {
   backendTaskId?: string;
   providerTaskId?: string;
   providerTaskIds?: string[];
+  providerRequestId?: string;
+  providerRequestIds?: string[];
+  parentTaskId?: string;
+  source?: string;
   status: AiTaskStatus;
   latencyMs?: number;
   /**
@@ -6306,7 +6314,7 @@ export async function recordAiUsage(input: AiUsageRecordInput) {
   const chargedCredits = input.status === "success"
     ? quote?.chargedCredits || Math.max(1, Math.round(input.chargedCredits || 0))
     : 0;
-  const estimatedCost = quote?.estimatedCost ?? input.estimatedCost ?? 0;
+  const estimatedCost = input.status === "success" ? quote?.estimatedCost ?? input.estimatedCost ?? 0 : 0;
   const hasProviderTokenUsage = Number.isFinite(input.inputTokens) || Number.isFinite(input.outputTokens);
   const usage: AiTaskUsage | undefined = hasProviderTokenUsage
     ? {
@@ -6323,6 +6331,10 @@ export async function recordAiUsage(input: AiUsageRecordInput) {
     id: `task_${Date.now().toString(36)}`,
     generationId: input.generationId || `gen_${Date.now().toString(36)}`,
     backendTaskId: input.backendTaskId || `backend_${Date.now().toString(36)}`,
+    providerRequestId: input.providerRequestId,
+    providerRequestIds: input.providerRequestIds,
+    parentTaskId: input.parentTaskId,
+    source: input.source,
     providerTaskId: getProviderTaskId(input),
     // ⚠️ 数组也要落库。此前 AiTaskRecord 只有单数的 providerTaskId，
     // 复数字段仅存在于入参类型 AiUsageRecordInput —— 于是一次任务调用多次上游

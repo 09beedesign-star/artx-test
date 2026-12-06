@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { assertUserCanUseSelectableModel, resolveRequestAccessModel } from "./user-model-access";
 import { DEFAULT_TEXT_MODEL } from "../shared/text-models";
 import { DEFAULT_IMAGE_MODEL_ID } from "../shared/image-models";
+import { getAiTaskTraceSnapshot, runWithAiTaskTrace } from "./ai-task-context";
 
 describe("user selectable model access", () => {
   it("rejects a disabled frontend-selectable model", () => {
@@ -123,6 +124,7 @@ describe("本次请求的鉴权型号", () => {
 
 const indexSource = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
 const orchestratorSource = readFileSync(new URL("./ai-orchestrator.ts", import.meta.url), "utf8");
+const traceStoreSource = readFileSync(new URL("./ai-task-trace-store.ts", import.meta.url), "utf8");
 
 function parseSource(source: string) {
   return ts.createSourceFile("production.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -131,7 +133,7 @@ function parseSource(source: string) {
 function productionDeclaration(source: string, name: string) {
   const file = parseSource(source);
   const matches = file.statements.filter((node) =>
-    (ts.isFunctionDeclaration(node) && node.name?.text === name)
+    ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && node.name?.text === name)
     || (ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration =>
       ts.isIdentifier(declaration.name) && declaration.name.text === name)),
   );
@@ -160,8 +162,13 @@ function createProductionAccessHarness(route: string, allowedAiModels: string[],
   const functions = [
     "handleTrackedAiRequest", "getRouteModel", "capabilityFromOrchestrator",
     "requestedOrchestratorCapability", "resolveProviderByCapability", "aiRequestErrorStatus", "aiBillingErrorBody",
+    "acceptAiTask", "tracedAiResponse", "completeAiTrace",
   ].map(name => productionDeclaration(source, name));
   const auth = vi.fn(assertUserCanUseSelectableModel);
+  const trace = { taskId: "mock-task", generationId: "mock-generation", ownerUserId: "mock-user", status: "pending" };
+  // 仅替换追踪存储 IO；接单、错误分类、响应包装与模型权限均执行生产逻辑。
+  const beginTrace = vi.fn(async () => ({ created: true, trace }));
+  const finishTrace = vi.fn(async () => undefined);
   const reserve = vi.fn(async (_input: Record<string, unknown>) => ({ taskId: "mock-reservation", active: true }));
   const record = vi.fn(async (_input: Record<string, unknown>) => undefined);
   const release = vi.fn(async () => undefined);
@@ -174,6 +181,9 @@ function createProductionAccessHarness(route: string, allowedAiModels: string[],
     ...functions,
     productionDeclaration(orchestratorSource, "AI_CAPABILITIES"),
     productionDeclaration(orchestratorSource, "inferAiCapability"),
+    productionDeclaration(traceStoreSource, "sanitizeAiTaskError"),
+    productionDeclaration(traceStoreSource, "AiTaskTraceError"),
+    productionDeclaration(traceStoreSource, "aiTaskIdentifier"),
     productionRoute(source, route),
   ].join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
   runInNewContext(code, {
@@ -183,6 +193,11 @@ function createProductionAccessHarness(route: string, allowedAiModels: string[],
     TEXT_PROVIDER_BKEEL: "BKEEL",
     resolveRequestAccessModel,
     assertUserCanUseSelectableModel: auth,
+    beginAiTaskTrace: beginTrace,
+    finishAiTaskTrace: finishTrace,
+    recordAiTaskProviderTrace: vi.fn(async () => undefined),
+    getAiTaskTraceSnapshot,
+    runWithAiTaskTrace,
     requireSessionUser: async () => user,
     resolveClientIp: () => "127.0.0.1",
     trustProxyHeaders: false,
@@ -198,7 +213,7 @@ function createProductionAccessHarness(route: string, allowedAiModels: string[],
     AiBillingError: class extends Error {},
   });
   return {
-    auth, reserve, record, release, execute,
+    auth, reserve, record, release, execute, beginTrace, finishTrace, trace,
     async request(body: Record<string, unknown>) {
       const res = {
         statusCode: 200, headersSent: false, body: undefined as unknown,
@@ -206,10 +221,20 @@ function createProductionAccessHarness(route: string, allowedAiModels: string[],
         status(status: number) { this.statusCode = status; return this; },
         json(payload: unknown) { this.body = payload; this.headersSent = true; return this; },
       };
-      await handler({ body, headers: {}, socket: { remoteAddress: "127.0.0.1" } }, res);
+      await handler({ body, path: route, headers: {}, socket: { remoteAddress: "127.0.0.1" } }, res);
       return res;
     },
   };
+}
+
+function assertDeniedBeforeProvider(
+  harness: ReturnType<typeof createProductionAccessHarness>,
+  response: { statusCode: number },
+) {
+  expect(response.statusCode, "未授权模型必须返回 403").toBe(403);
+  expect(harness.auth).toHaveBeenCalledOnce();
+  expect(harness.reserve).not.toHaveBeenCalled();
+  expect(harness.execute).not.toHaveBeenCalled();
 }
 
 const productionExits = [
@@ -223,7 +248,7 @@ describe.each(productionExits)("真实生产出口 %s %j 的请求鉴权", (rout
     const harness = createProductionAccessHarness(route, [model]);
     const body = { ...capabilityBody, prompt: "测试", model: ` ${model} `, modelSelection: "manual" };
     const res = await harness.request(body);
-    expect(res.statusCode).toBe(200);
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
     expect(harness.auth).toHaveBeenCalledOnce();
     expect(harness.auth).toHaveBeenCalledWith(expect.anything(), model, "text_generation");
     expect(harness.execute).toHaveBeenCalledOnce();
@@ -245,14 +270,22 @@ describe.each(productionExits)("真实生产出口 %s %j 的请求鉴权", (rout
   it.each(exactTextModels)("无授权时手选 %s 返回 403，不能进入预留或上游", async (model) => {
     const harness = createProductionAccessHarness(route, []);
     const res = await harness.request({ ...capabilityBody, model, modelSelection: "manual" });
-    expect(res.statusCode).toBe(403);
-    expect(res.body).toEqual({ error: "当前账号无权使用该模型" });
+    assertDeniedBeforeProvider(harness, res);
+    expect(res.body).toEqual({
+      error: "当前账号无权使用该模型",
+      taskId: harness.trace.taskId,
+      generationId: harness.trace.generationId,
+    });
     expect(harness.auth).toHaveBeenCalledOnce();
     expect(harness.auth).toHaveBeenCalledWith(expect.anything(), model, "text_generation");
     expect(harness.reserve).not.toHaveBeenCalled();
     expect(harness.execute).not.toHaveBeenCalled();
-    expect(harness.record).toHaveBeenCalledOnce();
-    expect(harness.record.mock.calls[0][0]).toMatchObject({ status: "failed", tracking: { model: DEFAULT_TEXT_MODEL } });
+    expect(harness.record).not.toHaveBeenCalled();
+    expect(harness.beginTrace).toHaveBeenCalledOnce();
+    expect(harness.finishTrace).toHaveBeenCalledOnce();
+    expect(harness.finishTrace).toHaveBeenCalledWith(harness.trace.taskId, harness.trace.ownerUserId, {
+      status: "failed", error: "当前账号无权使用该模型", httpStatus: 403, providerStarted: false,
+    });
   });
 
   it.each(exactTextModels)("只有其他非历史型号授权不能手选 %s", async (model) => {
@@ -288,10 +321,26 @@ describe.each(productionExits)("真实生产出口 %s %j 的请求鉴权", (rout
     }
   });
 
+  it("反向变异能抓到删除生产鉴权造成的越权调用", async () => {
+    const before = route === "/api/llm"
+      ? "assertUserCanUseSelectableModel(user, resolveRequestAccessModel(req.body, tracking.model, tracking.capabilityKey), tracking.capabilityKey);"
+      : "assertUserCanUseSelectableModel(user, resolveRequestAccessModel(req.body, preflightTracking.model, preflightTracking.capabilityKey), preflightTracking.capabilityKey);";
+    expect(indexSource.split(before), "变异锚点必须唯一").toHaveLength(2);
+    const source = indexSource.replace(before, "");
+    expect(source).not.toBe(indexSource);
+    const harness = createProductionAccessHarness(route, [], source);
+    const res = await harness.request({ ...capabilityBody, model: "claude-opus-5-5", modelSelection: "manual" });
+    // 必须真的越过预留并执行，不能把缺符号或编译失败当成有效变异。
+    expect(res.statusCode).toBe(200);
+    expect(harness.reserve).toHaveBeenCalledOnce();
+    expect(harness.execute).toHaveBeenCalledOnce();
+    expect(() => assertDeniedBeforeProvider(harness, res)).toThrow("未授权模型必须返回 403");
+  });
+
   it("保留 DeepSeek 历史授权对自动 Luna 的互认", async () => {
     const harness = createProductionAccessHarness(route, ["deepseek-v4-flash"]);
     const res = await harness.request({ ...capabilityBody, model: "auto" });
-    expect(res.statusCode).toBe(200);
+    expect(res.statusCode, JSON.stringify(res.body)).toBe(200);
     expect(harness.auth).toHaveBeenCalledOnce();
     expect(harness.auth).toHaveBeenCalledWith(expect.anything(), DEFAULT_TEXT_MODEL, "text_generation");
   });

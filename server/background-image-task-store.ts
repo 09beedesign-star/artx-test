@@ -4,10 +4,17 @@ const DOCUMENT_KEY = "background-image-tasks";
 
 export type PersistedBackgroundImageTask = {
   taskId: string;
+  generationId?: string;
+  parentTaskId?: string;
+  source?: string;
   status: "pending" | "completed" | "failed";
   input: Record<string, unknown>;
   ownerUserId: string;
   images?: Array<{ src: string; width: number; height: number }>;
+  providerTaskId?: string;
+  providerTaskIds?: string[];
+  providerRequestId?: string;
+  providerRequestIds?: string[];
   error?: string;
   createdAt: number;
   updatedAt: number;

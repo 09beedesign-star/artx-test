@@ -1,4 +1,5 @@
 import fs from "fs";
+import { assertAiTaskTracePersistence, recordProviderTrace } from "./ai-task-context";
 import { getUploadsRoot } from "./local-image-storage";
 import {
   DEFAULT_IMAGE_MODEL_ID,
@@ -1192,29 +1193,38 @@ function isRetryableProviderError(status: number | undefined, raw: string) {
  * 那是本机自增串，供应商日志里根本查不到，写进 providerTaskId 等于制造
  * 「看起来有号、实际对不上账」的假数据。
  *
- * 中转站是 OpenAI 兼容网关，真实标识可能出现在响应头（多数网关）或响应体，
- * 这里按「响应头优先、其次响应体」的顺序探测常见键名，一个都没有就返回
- * undefined，让上层如实记为缺失。
+ * 任务号从响应体提取；响应头里的请求号单独保存为 providerRequestId，
+ * 不能把请求号塞进 task_id，否则同步接口可能被误当成异步任务轮询。
+ * 一个都没有就返回 undefined，让上层如实记为缺失。
  */
 function extractRelayProviderTaskId(
   response: Response,
   data: ImageGenerationResponse,
 ): string | undefined {
-  const headerKeys = ["x-request-id", "x-trace-id", "request-id", "cf-ray", "x-amzn-requestid"];
-  for (const key of headerKeys) {
-    const value = response.headers.get(key);
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  const bodyCandidates = [
-    data.task_id,
-    data.taskId,
-    (data as { id?: unknown }).id,
-    (data as { request_id?: unknown }).request_id,
-  ];
+  const bodyCandidates = [data.task_id, data.taskId];
   for (const candidate of bodyCandidates) {
     if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
   }
   return undefined;
+}
+
+async function recordImageResponseTrace(response: Response, body: unknown, provider: string, phase: string): Promise<void> {
+  const data = body && typeof body === "object" ? body as Record<string, unknown> : {};
+  const nested = data.data && !Array.isArray(data.data) && typeof data.data === "object"
+    ? data.data as Record<string, unknown> : {};
+  const error = data.error && typeof data.error === "object" ? data.error as Record<string, unknown> : {};
+  const ids = (...values: unknown[]) => Array.from(new Set(values.filter((value): value is string => typeof value === "string" && Boolean(value.trim()))));
+  for (const providerTaskId of ids(data.task_id, data.taskId, nested.task_id, nested.taskId)) {
+    await recordProviderTrace({ provider, phase, providerTaskId });
+  }
+  for (const providerRequestId of ids(
+    response.headers.get("x-request-id"), response.headers.get("x-trace-id"),
+    response.headers.get("request-id"), response.headers.get("x-amzn-requestid"),
+    response.headers.get("cf-ray"), data.request_id, data.requestId, data.id,
+    nested.request_id, nested.requestId, error.request_id, error.requestId,
+  )) {
+    await recordProviderTrace({ provider, phase, providerRequestId });
+  }
 }
 
 async function readImageProviderResponse(
@@ -1222,8 +1232,10 @@ async function readImageProviderResponse(
   baseUrl: string,
   context: string,
 ): Promise<ImageGenerationResponse> {
+  await recordImageResponseTrace(response, undefined, getProviderHost(baseUrl), context);
   const text = await response.text();
   const data = safeParseJson<ImageGenerationResponse>(text) || {};
+  await recordImageResponseTrace(response, data, getProviderHost(baseUrl), context);
 
   if (!response.ok) {
     throw new ImageProviderRequestError(
@@ -1250,6 +1262,7 @@ async function withImageProviderRetry<T>(operation: () => Promise<T>) {
   try {
     return await operation();
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     const shouldRetry = error instanceof ImageProviderRequestError
       ? error.retryable
       : error instanceof TypeError;
@@ -1283,6 +1296,7 @@ async function fetchImageProvider(
   });
   try {
     const response = await fetch(endpoint, { ...init, signal: controller.signal });
+    await recordImageResponseTrace(response, undefined, getProviderHost(endpoint), details.operation);
     console.info("[image-provider]", {
       event: "response",
       ...logBase,
@@ -1291,6 +1305,7 @@ async function fetchImageProvider(
     });
     return { response, requestId };
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     if (error instanceof Error && error.name === "AbortError") {
       console.warn("[image-provider]", {
         event: "timeout",
@@ -1495,6 +1510,7 @@ async function callImageProvider(body: Record<string, unknown>, apiKey: string, 
     try {
       return await readImageProviderResponse(response, baseUrl, "Image provider");
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       if (error instanceof ImageProviderRequestError) {
         await recordImageProviderFailure({
           requestId,
@@ -1556,6 +1572,7 @@ async function callImageChatProvider(body: Record<string, unknown>, apiKey: stri
     try {
       return await readImageProviderResponse(response, baseUrl, "Image chat provider");
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       if (error instanceof ImageProviderRequestError) {
         await recordImageProviderFailure({
           requestId,
@@ -1589,6 +1606,7 @@ async function callImageEditProvider(
     try {
       return await readImageProviderResponse(response, baseUrl, "Image edit provider");
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       if (error instanceof ImageProviderRequestError) {
         await recordImageProviderFailure({
           requestId,
@@ -1736,8 +1754,10 @@ function getPicWishErrorMessage(data: PicWishSegmentationResponse | null, fallba
 }
 
 async function readPicWishJson(response: Response, context: string): Promise<PicWishSegmentationResponse> {
+  await recordImageResponseTrace(response, undefined, "picwish", context);
   const text = await response.text();
   const data = safeParseJson<PicWishSegmentationResponse>(text);
+  await recordImageResponseTrace(response, data, "picwish", context);
   if (!response.ok || !data) {
     throw new Error(getPicWishErrorMessage(data, `${context} returned ${response.status}${text ? `: ${text.slice(0, 180)}` : ""}`));
   }
@@ -1783,6 +1803,7 @@ async function pollPicWishTask(taskType: PicWishVisualTaskType, taskId: string, 
         },
       }), `PicWish ${taskType} polling`);
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       const message = error instanceof Error ? error.message : String(error);
       logPicWishEvent("failure", { taskType, endpoint, taskId, attempt: attempt + 1, durationMs: Date.now() - startedAt, error: message });
       throw error;
@@ -1835,6 +1856,7 @@ async function pollPicWishWatermarkRemovalTask(taskId: string, apiKey: string, b
         },
       }), "PicWish watermark removal polling");
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       const message = error instanceof Error ? error.message : String(error);
       logPicWishEvent("failure", { taskType: "watermark", endpoint, taskId, attempt: attempt + 1, durationMs: Date.now() - startedAt, error: message });
       throw error;
@@ -1909,6 +1931,7 @@ async function runPicWishImageTask(
       body,
     }), `PicWish ${taskType}`);
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     const message = error instanceof Error ? error.message : String(error);
     logPicWishEvent("failure", { taskType, endpoint, durationMs: Date.now() - startedAt, error: message, hasMask: Boolean(options?.maskBuffer) });
     throw error;
@@ -2025,6 +2048,7 @@ async function createPicWishInpaintTask(
       body,
     }), "PicWish inpaint");
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     const message = error instanceof Error ? error.message : String(error);
     logPicWishEvent("failure", { taskType: "inpaint", endpoint, durationMs: Date.now() - startedAt, error: message, hasMask: Boolean(input.maskBuffer || input.maskUrl) });
     throw error;
@@ -2070,6 +2094,7 @@ async function pollPicWishInpaintTask(taskId: string, apiKey: string, baseUrl: s
         },
       }), "PicWish inpaint polling");
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       const message = error instanceof Error ? error.message : String(error);
       logPicWishEvent("failure", { taskType: "inpaint", endpoint, taskId, attempt: attempt + 1, durationMs: Date.now() - startedAt, error: message });
       throw error;
@@ -2221,6 +2246,7 @@ async function createPicWishImageExpansionTask(
       body,
     }), "PicWish advanced-image-expand");
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     const message = error instanceof Error ? error.message : String(error);
     logPicWishEvent("failure", { taskType: "advanced-image-expand", endpoint, durationMs: Date.now() - startedAt, error: message, hasMask: Boolean(input.maskBuffer || input.maskUrl) });
     throw error;
@@ -2268,6 +2294,7 @@ async function pollPicWishImageExpansionTask(taskId: string, apiKey: string, bas
         },
       }), "PicWish advanced-image-expand polling");
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       const message = error instanceof Error ? error.message : String(error);
       logPicWishEvent("failure", { taskType: "advanced-image-expand", endpoint, taskId, attempt: attempt + 1, durationMs: Date.now() - startedAt, error: message });
       throw error;
@@ -2459,6 +2486,7 @@ async function erasePreferUpstream(args: {
     );
     return composited;
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     // 保护 3：绝不阻断主流程
     console.log(
       `[text_edit] 佐糖 inpaint 失败，回落本地扩散填充: ${
@@ -2632,6 +2660,7 @@ async function removeWatermarkWithPicWish(src: string): Promise<GeneratedImageRe
       body,
     }), "PicWish watermark removal");
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     const message = error instanceof Error ? error.message : String(error);
     logPicWishEvent("failure", { taskType: "watermark", endpoint, durationMs: Date.now() - startedAt, error: message, hasMask: false });
     throw error;
@@ -4517,6 +4546,7 @@ async function removeBackgroundWithQualityCutout(buffer: Buffer, mimeType: strin
     const faceSrc = faceCutout.images[0]?.src;
     if (faceSrc) cutoutBuffers.push((await imageSrcToBuffer(faceSrc)).buffer);
   } catch (faceError) {
+    await assertAiTaskTracePersistence(faceError);
     console.warn("PicWish face cutout enhancement failed; using segmentation cutout only", faceError);
   }
 
@@ -4602,10 +4632,12 @@ async function removeBackgroundPreservingForegroundPixels(src: string): Promise<
       "PicWish quality background removal timed out",
     );
   } catch (picWishError) {
+    await assertAiTaskTracePersistence(picWishError);
     console.warn("PicWish quality background removal failed, using edge-color fallback", picWishError);
     try {
       return await removeBackgroundByConservativeEdgeColor(buffer);
     } catch (fallbackError) {
+      await assertAiTaskTracePersistence(fallbackError);
       console.warn("Edge-color background removal failed, preserving original image", fallbackError);
       return returnOriginalImageAsTransparentPng(buffer);
     }
@@ -4651,8 +4683,10 @@ async function pollAsyncImageTask(
         headers: getImageProviderJsonHeaders(apiKey),
       });
 
+      await recordImageResponseTrace(response, undefined, getProviderHost(baseUrl), "poll");
       const text = await response.text();
       const data = safeParseJson<AsyncImageTaskResponse>(text) || {};
+      await recordImageResponseTrace(response, data, getProviderHost(baseUrl), "poll");
       const normalizedTask = normalizeAsyncTaskResult(data);
       const status = (normalizedTask.status || "").toLowerCase();
 
@@ -5062,6 +5096,7 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
           input.regionSelectEdit === true ? maskImageData.buffer : ogCompositeMaskBuffer,
         );
       } catch (error) {
+        await assertAiTaskTracePersistence(error);
         lastError = error;
         console.log("[智能注释] model FAIL:", fallbackModel, "->", error instanceof Error ? error.message : String(error));
       }
@@ -5086,6 +5121,7 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
   try {
     providerData = await callImageEditProvider(createBody(true), apiKey, baseUrl);
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     const message = error instanceof Error ? error.message : String(error);
     if (shouldFallbackSmartAnnotationEdit(error)) {
       return editAnnotationViaReferenceGeneration();
@@ -5094,6 +5130,7 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
     try {
       providerData = await callImageEditProvider(createBody(false), apiKey, baseUrl);
     } catch (fallbackError) {
+      await assertAiTaskTracePersistence(fallbackError);
       if (shouldFallbackSmartAnnotationEdit(fallbackError)) {
         return editAnnotationViaReferenceGeneration();
       }
@@ -5106,6 +5143,7 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
     try {
       providerData = await pollAsyncImageTask(asyncTaskId, apiKey, baseUrl);
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       if (shouldFallbackSmartAnnotationEdit(error)) {
         return editAnnotationViaReferenceGeneration();
       }
@@ -5121,6 +5159,7 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
   try {
     return await finalizeAnnotationImages(rawImages);
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     if (isSmartAnnotationNoVisibleChangeError(error)) {
       return editAnnotationViaReferenceGeneration();
     }
@@ -5296,6 +5335,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
     try {
       return await tryVodGeneration(requestedModel);
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       const message = error instanceof Error ? error.message : String(error);
       console.warn("[image-provider]", {
         event: "generation-attempt-failed",
@@ -5347,6 +5387,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
       try {
         return await tryVodGeneration(attemptModel);
       } catch (error) {
+        await assertAiTaskTracePersistence(error);
         const message = error instanceof Error ? error.message : String(error);
         lastError = message;
         console.warn("[image-provider]", {
@@ -5386,6 +5427,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
           ? await callImageChatProvider(requestBody, apiKey, baseUrl)
           : await callImageProvider(requestBody, apiKey, baseUrl);
       } catch (error) {
+        await assertAiTaskTracePersistence(error);
         const message = error instanceof Error ? error.message : String(error);
         if (referenceRoute.fallbackModel !== requestBody.model) {
           providerData = await callImageChatProvider({
@@ -5414,6 +5456,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
         try {
           providerData = await pollAsyncImageTask(asyncTaskId, apiKey, baseUrl);
         } catch (error) {
+          await assertAiTaskTracePersistence(error);
           const message = error instanceof Error ? error.message : String(error);
           if (!/timed out/i.test(message) || referenceRoute.usesChatPath) {
             throw error;
@@ -5469,6 +5512,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
       }
       lastError = `${providerModel} returned no usable images`;
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       lastError = error instanceof Error ? error.message : String(error);
       const status = error instanceof ImageProviderRequestError ? error.status : undefined;
       console.warn("[image-provider]", {
@@ -5548,6 +5592,7 @@ export async function extractImageText(input: ExtractImageTextInput): Promise<{
     }
     return { ...result, regions: calibrated };
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     // 校正是增强步骤，失败时退回未校正结果，绝不阻断 OCR
     console.warn(`[ocr] bbox 像素校正失败，使用原始坐标: ${String(error)}`);
     return result;
@@ -5872,6 +5917,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
           );
         }
       } catch (protectError) {
+        await assertAiTaskTracePersistence(protectError);
         console.log(
           `[text_edit] 邻行保护失败，降级为未保护膨胀蒙版: ${
             protectError instanceof Error ? protectError.message : String(protectError)
@@ -5951,6 +5997,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
             }`,
           );
         } catch (error) {
+          await assertAiTaskTracePersistence(error);
           console.log(
             `[text_edit] 背景复杂度检测失败，按复杂纹理处理: ${
               error instanceof Error ? error.message : String(error)
@@ -6195,6 +6242,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
           usedChannel = channel.name;
           break;
         } catch (error) {
+          await assertAiTaskTracePersistence(error);
           console.log(
             `[text_edit] ${channel.name} 失败: ${
               error instanceof Error ? error.message : String(error)
@@ -6216,6 +6264,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
           );
           usedChannel = "本地像素擦除";
         } catch (error) {
+          await assertAiTaskTracePersistence(error);
           console.log(
             `[text_edit] 本地擦除失败: ${error instanceof Error ? error.message : String(error)}`,
           );
@@ -6257,6 +6306,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
           );
           cleanedBuffer = pastedBuffer;
         } catch (pasteError) {
+          await assertAiTaskTracePersistence(pasteError);
           console.log(
             `[text_edit] 擦字小蒙版贴回失败，降级为整图替换: ${
               pasteError instanceof Error ? pasteError.message : String(pasteError)
@@ -6376,6 +6426,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
         console.log(`[text_edit] 所有擦除通道均失败，降级为直接编辑`);
       }
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       console.log(
         `[text_edit] 擦字阶段异常，降级为直接编辑: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -6481,6 +6532,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
             if (upstream) localCleaned = upstream;
           }
         } catch (error) {
+          await assertAiTaskTracePersistence(error);
           // 分流判定失败绝不阻断主流程：保持已算好的本地结果。
           console.log(
             `[text_edit] local 擦除分流判定失败，沿用本地扩散填充: ${
@@ -6556,6 +6608,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
         ],
       };
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       // 局部确定性绘制失败时**不再**静默降级到 AI 兜底：
       // 即梦 4.0 在 text_edit 链路里会无视 mask 整图重绘（出现"CADPA"等版署字符、
       // 背景扭曲、人物变形），对原图的破坏比"绘制失败"本身更严重。
@@ -6720,6 +6773,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
               );
               return buffer ? `data:image/png;base64,${buffer.toString("base64")}` : "";
             } catch (error) {
+              await assertAiTaskTracePersistence(error);
               // 样本图只是增强项，失败不能拖垮整条叠字链路。
               // 但必须打日志：静默失败会让「效果又变差了」无从归因。
               console.log(
@@ -6954,6 +7008,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
               }
             }
           } catch (ocrError) {
+            await assertAiTaskTracePersistence(ocrError);
             console.log(
               `[text_edit] 位置验收 OCR 失败，放行当前结果: ${
                 ocrError instanceof Error ? ocrError.message : String(ocrError)
@@ -6974,6 +7029,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
         }
         return { images };
       } catch (error) {
+        await assertAiTaskTracePersistence(error);
         lastError = error;
         if (!usesAutoModel || !(requiresVisibleLocalChange || usesCameraViewAutoModel)) throw error;
       }
@@ -7051,6 +7107,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
   try {
     providerData = await callImageEditProvider(await createBody(true), apiKey, baseUrl);
   } catch (error) {
+    await assertAiTaskTracePersistence(error);
     const message = error instanceof Error ? error.message : String(error);
     if (isTextEditOperation && isProviderGatewayError(message)) {
       let fallbackError: unknown = error;
@@ -7065,6 +7122,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
           fallbackError = null;
           break;
         } catch (candidateError) {
+          await assertAiTaskTracePersistence(candidateError);
           fallbackError = candidateError;
         }
       }
@@ -7081,6 +7139,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
     try {
       providerData = await callImageEditProvider(await createBody(false), apiKey, baseUrl);
     } catch (fallbackError) {
+      await assertAiTaskTracePersistence(fallbackError);
       if (isImageEditEndpointUnavailable(fallbackError)) {
         return editViaReferenceGeneration();
       }

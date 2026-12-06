@@ -5,6 +5,7 @@
  */
 import crypto from "crypto";
 import axios from "axios";
+import { assertAiTaskTracePersistence, recordProviderTrace } from "./ai-task-context";
 
 import { DEFAULT_AUTO_RATIO } from "../shared/image-ratios";
 
@@ -164,19 +165,41 @@ async function callVodApi<T>(action: string, payload: Record<string, unknown>): 
 
   const { authorization } = getSignature(config.secretId, config.secretKey, timestamp, payloadStr, action);
 
-  const response = await axios.post<T>(VOD_AIGC_ENDPOINT, payloadStr, {
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: authorization,
-      "X-TC-Action": action,
-      "X-TC-Version": VERSION,
-      "X-TC-Timestamp": timestamp.toString(),
-      "X-TC-Region": "ap-guangzhou",
-    },
-    timeout: 30000,
-  });
+  const capture = async (data: unknown, headers?: Record<string, unknown>) => {
+    const body = (data as { Response?: { TaskId?: string; RequestId?: string } } | undefined)?.Response;
+    await recordProviderTrace({
+      provider: "tencent-vod",
+      phase: action,
+      providerTaskId: body?.TaskId,
+      providerRequestId: body?.RequestId || (headers?.["x-tc-requestid"] as string | undefined),
+    });
+  };
 
-  return response.data;
+  try {
+    const response = await axios.post<T>(VOD_AIGC_ENDPOINT, payloadStr, {
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: authorization,
+        "X-TC-Action": action,
+        "X-TC-Version": VERSION,
+        "X-TC-Timestamp": timestamp.toString(),
+        "X-TC-Region": "ap-guangzhou",
+      },
+      timeout: 30000,
+    });
+    // 创建响应到达即记录，不等轮询、下载或落图成功。
+    await capture(response.data, response.headers);
+    return response.data;
+  } catch (error) {
+    const response = (error as { response?: { data?: unknown; headers?: Record<string, unknown> } } | null)?.response;
+    await assertAiTaskTracePersistence(error);
+    try {
+      await capture(response?.data, response?.headers);
+    } catch {
+      await assertAiTaskTracePersistence(error);
+    }
+    throw error;
+  }
 }
 
 export type VodImageGenerationInput = {
@@ -739,6 +762,7 @@ export async function pollVodTask(taskId: string, maxAttempts = 120, intervalMs 
         return { status: "failed", error: imageTask?.Message || "Task failed" };
       }
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       console.warn("[vod-aigc] poll error, taskId:", taskId, "attempt:", attempt + 1, "error:", error);
       if (attempt === maxAttempts - 1) {
         return { status: "failed", error: String(error) };
@@ -922,6 +946,7 @@ export async function pollVodHunyuan3DTask(
         console.log(`[vod-aigc-3d] ${taskId} progress ${t.Progress}%`);
       }
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       consecutiveErrors += 1;
       console.warn(`[vod-aigc-3d] poll error (${consecutiveErrors}):`, error instanceof Error ? error.message : error);
       if (consecutiveErrors >= 5) return { status: "failed", error: `查询混元 3D 任务连续失败：${String(error)}` };

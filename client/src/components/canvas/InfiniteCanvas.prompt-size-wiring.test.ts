@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -46,6 +47,48 @@ const AI_LIB = resolve(__dirname, "../../lib/ai.ts");
 const ORCHESTRATOR = resolve(__dirname, "../../../../server/ai-orchestrator.ts");
 const IMAGE_GEN = resolve(__dirname, "../../../../server/image-generation.ts");
 const SERVER_INDEX = resolve(__dirname, "../../../../server/index.ts");
+
+function assertBackgroundTaskInputForwarding(source: string) {
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const routes: ts.CallExpression[] = [];
+  const dispatchers: ts.FunctionDeclaration[] = [];
+  function visit(node: ts.Node) {
+    if (ts.isCallExpression(node) && node.expression.getText(file) === "app.post"
+      && node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+      && node.arguments[0].text === "/api/images/tasks") routes.push(node);
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "runBackgroundImageTask") dispatchers.push(node);
+    ts.forEachChild(node, visit);
+  }
+  visit(file);
+  expect(routes, "后台任务端点必须唯一").toHaveLength(1);
+  expect(dispatchers, "后台任务分发函数必须唯一").toHaveLength(1);
+
+  function callsWithin(node: ts.Node, callee: string) {
+    const calls: ts.CallExpression[] = [];
+    function collect(child: ts.Node) {
+      if (ts.isCallExpression(child) && child.expression.getText(file) === callee) calls.push(child);
+      ts.forEachChild(child, collect);
+    }
+    collect(node);
+    return calls;
+  }
+
+  // 追踪包装不改变约束：验证回调里真正执行的调用，而非要求 await 紧邻分发函数。
+  const endpointCalls = callsWithin(routes[0], "runBackgroundImageTask");
+  expect(endpointCalls, "端点必须实际分发一次后台任务").toHaveLength(1);
+  expect(endpointCalls[0].arguments.map(argument => argument.getText(file)), "端点不能重组字段白名单")
+    .toEqual(["req.body", "user"]);
+
+  const orchestratorCalls = callsWithin(dispatchers[0], "orchestrator.run");
+  expect(orchestratorCalls, "分发函数必须实际调用一次编排器").toHaveLength(1);
+  const input = orchestratorCalls[0].arguments[0];
+  expect(input && ts.isObjectLiteralExpression(input), "编排器必须收到完整输入对象").toBe(true);
+  if (!input || !ts.isObjectLiteralExpression(input)) throw new Error("编排输入对象缺失");
+  const spreads = input.properties.filter(ts.isSpreadAssignment);
+  expect(spreads.map(spread => spread.expression.getText(file)), "文生图分支不能丢弃 input 字段")
+    .toContain("input");
+  expect(input.getText(file)).toContain('capability: "text_to_image"');
+}
 
 describe("prompt size intent wiring", () => {
   it("strips comments before scanning source (self-check)", () => {
@@ -233,20 +276,19 @@ describe("prompt size intent wiring", () => {
    * 这条断言把「整体透传」这件事本身钉死。
    */
   it("keeps the background task endpoint free of a field allowlist", () => {
-    const source = readSource(SERVER_INDEX);
+    // AST 本身忽略注释；保留原始正则和字符串，避免文本剥离改变语法树。
+    assertBackgroundTaskInputForwarding(readFileSync(SERVER_INDEX, "utf8"));
+  });
 
-    // 端点必须把整个 req.body 交给分发函数，不能改成挑字段重组。
-    expect(source).toContain("await runBackgroundImageTask(req.body, user)");
-
-    // 文生图分支必须把 input 整体展开给 orchestrator，
-    // 只有这样新增的尺寸字段才能自动走通。
-    const textToImageCase = source.match(
-      /case "text_to_image":[\s\S]*?const result = await orchestrator\.run\(\{[\s\S]{0,200}?\}\);/
-    )?.[0];
-    expect(textToImageCase).toBeTruthy();
-    // 长度自检：正则没匹配到一个空壳（空壳会让下面的 toContain 失去意义）。
-    expect(textToImageCase!.length).toBeGreaterThan(120);
-    expect(textToImageCase).toContain("...input,");
+  it.each([
+    ["端点字段白名单", "runBackgroundImageTask(req.body, user)", "runBackgroundImageTask({ prompt: req.body.prompt, model: req.body.model }, user)", "端点不能重组字段白名单"],
+    ["分发字段白名单", "...input,\n          capability: \"text_to_image\"", "prompt: input.prompt,\n          capability: \"text_to_image\"", "文生图分支不能丢弃 input 字段"],
+  ])("反向变异能拦截%s造成的尺寸丢失", (_name, before, after, failure) => {
+    const source = readFileSync(SERVER_INDEX, "utf8");
+    expect(source.split(before), "变异锚点必须唯一").toHaveLength(2);
+    const mutated = source.replace(before, after);
+    expect(mutated).not.toBe(source);
+    expect(() => assertBackgroundTaskInputForwarding(mutated)).toThrow(failure);
   });
 
   it("passes the size intent into generateImages from the orchestrator", () => {

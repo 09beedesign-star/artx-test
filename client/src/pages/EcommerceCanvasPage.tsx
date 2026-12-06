@@ -605,6 +605,8 @@ export default function EcommerceCanvasPage() {
         // 先持久化任务（含 backgroundTaskInput，以便断点恢复）
         const backgroundTaskInput = {
           taskId: generationId,
+          generationId,
+          source: "ecommerce:product",
           capability: "smart_background" as const,
           operation: "create-background" as const,
           imageSrc: draft.uploads[0],
@@ -635,6 +637,7 @@ export default function EcommerceCanvasPage() {
         try {
           response = await createProductBackground({
             generationId, // 传 generationId 走异步路径
+            source: "ecommerce:product",
             imageSrc: draft.uploads[0],
             prompt: startedPrompt,
             style: draft.bgTemplate?.name || "默认电商背景模板",
@@ -693,6 +696,8 @@ export default function EcommerceCanvasPage() {
           
           return editImageWithPrompt({
             generationId: imageTaskId, // 每张图传独立的 taskId
+            parentTaskId: generationId,
+            source: "ecommerce:post",
             imageSrc: draft.uploads[0],
             model: draft.model,
             prompt: [

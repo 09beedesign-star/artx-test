@@ -1,4 +1,11 @@
 import express from "express";
+import { randomUUID } from "node:crypto";
+import { runWithAiTaskTrace, getAiTaskTraceSnapshot, type AiTaskTraceContext } from "./ai-task-context";
+import {
+  AiTaskTraceError, beginAiTaskTrace, getAiTaskTrace, listAiTaskTraces,
+  recordAiTaskClientEvent, recordAiTaskProviderTrace, finishAiTaskTrace,
+  failInterruptedAiTaskTraces, sanitizeAiTaskError, aiTaskIdentifier, type AiTaskTrace,
+} from "./ai-task-trace-store";
 import { createServer } from "http";
 import fs from "fs";
 import path from "path";
@@ -443,6 +450,21 @@ function resolveBackgroundImageTask(task: BackgroundImageTask) {
     error: "图片生成任务超时，请稍后重试",
     updatedAt: Date.now(),
   };
+}
+
+async function persistBackgroundImageTaskResult(task: BackgroundImageTask): Promise<void> {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      await saveBackgroundImageTask(task);
+      return;
+    } catch (error) {
+      console.warn("[background-image-task] 结果持久化失败", {
+        taskId: task.taskId, status: task.status, attempt,
+        error: sanitizeAiTaskError(error instanceof Error ? error.message : "未知错误"),
+      });
+      if (attempt === 3) throw error;
+    }
+  }
 }
 
 async function requireSessionUser(req: express.Request, res: express.Response): Promise<SessionUser | null> {
@@ -963,6 +985,7 @@ function aiRequestErrorStatus(error: unknown) {
    * 余额不足是**业务分支**，不是服务器故障。
    * 返回 500 会让前端把它当成系统错误去重试，也会触发本不该有的告警。
    */
+  if (error instanceof AiTaskTraceError) return error.status;
   if (error instanceof AiBillingError) return 402;
   const message = error instanceof Error ? error.message : String(error ?? "");
   if (message.includes("无权使用该模型")) return 403;
@@ -991,11 +1014,21 @@ async function recordAiRouteUsage(input: {
   result?: unknown;
   error?: string;
   request?: unknown;
+  trace?: AiTaskTrace;
+  traceContext?: AiTaskTraceContext;
 }) {
+  const snapshot = getAiTaskTraceSnapshot(input.traceContext);
+  if (input.trace) await recordAiTaskProviderTrace(input.trace.taskId, input.user.id, snapshot.providerTraces);
   const outputUnits = input.status === "success"
     ? input.tracking.outputUnits?.(input.result) || getImageOutputUnits(input.result)
     : 0;
-  const providerTaskIds = input.tracking.providerTaskIds?.(input.result) || getProviderTaskIds(input.result);
+  const providerTaskIds = Array.from(new Set([
+    ...(input.tracking.providerTaskIds?.(input.result) || getProviderTaskIds(input.result) || []),
+    ...snapshot.providerTaskIds,
+  ]));
+  if (input.trace && providerTaskIds.length) await recordAiTaskProviderTrace(input.trace.taskId, input.user.id,
+    providerTaskIds.map((providerTaskId) => ({ providerTaskId, provider: input.tracking.provider })));
+
   const tokenUsage = providerTokenUsage(input.result);
   const userMemoryContext = requestedUserMemoryContext(input.request);
   const record = await recordAiUsage({
@@ -1010,7 +1043,13 @@ async function recordAiRouteUsage(input: {
     // 把指令下发时刻透传下去，让任务追踪能展示真实的开始时间，
     // 而不是靠 createdAt 减 latencyMs 反推。
     startedAtMs: input.startedAt,
-    failureReason: input.error,
+    failureReason: sanitizeAiTaskError(input.error),
+    generationId: input.trace?.generationId,
+    backendTaskId: input.trace?.taskId,
+    parentTaskId: input.trace?.parentTaskId,
+    source: input.trace?.source,
+    providerRequestId: snapshot.providerRequestId,
+    providerRequestIds: snapshot.providerRequestIds,
     outputUnits,
     // 按实际交付像素落档计费。失败的任务不计费，也就无需判定档位。
     resolutionTier: input.status === "success"
@@ -1066,6 +1105,62 @@ const aiRateLimiter = new InMemoryRateLimiter(readRuleFromEnv(process.env));
 const trustProxyHeaders = process.env.TRUST_PROXY_HEADERS === "1"
   || process.env.NODE_ENV === "production";
 
+async function acceptAiTask(req: express.Request, res: express.Response, user: SessionUser) {
+  // 升级前已有的 24 小时结果任务仍可读取，不能借 trace 文档切换重跑或抢占旧 ID。
+  const requestedId = aiTaskIdentifier(req.body?.taskId);
+  if (requestedId) {
+    const legacy = await getBackgroundImageTask(requestedId);
+    if (legacy && legacy.ownerUserId !== user.id) throw new AiTaskTraceError("任务不存在", 404);
+    if (legacy && !await getAiTaskTrace(requestedId)) {
+      const { trace } = await beginAiTaskTrace({ ownerUserId: user.id, taskId: requestedId,
+        generationId: legacy.generationId, parentTaskId: legacy.parentTaskId, source: legacy.source, route: req.path });
+      if (legacy.status !== "pending") await finishAiTaskTrace(trace.taskId, user.id, {
+        status: legacy.status, error: legacy.error, httpStatus: legacy.status === "failed" ? 500 : 200,
+      });
+      res.setHeader("X-Task-Id", encodeURIComponent(requestedId));
+      res.status(legacy.status === "pending" ? 202 : legacy.status === "completed" && legacy.images?.length ? 200 : 409)
+        .json({ ...legacy, generationId: trace.generationId, duplicate: true, code: legacy.status === "pending" ? "TASK_PENDING" : "TASK_ALREADY_PROCESSED" });
+      return undefined;
+    }
+  }
+  const accepted = await beginAiTaskTrace({
+    ownerUserId: user.id, taskId: req.body?.taskId, generationId: req.body?.generationId,
+    parentTaskId: req.body?.parentTaskId, source: req.body?.source, route: req.path,
+  });
+  res.setHeader("X-Task-Id", encodeURIComponent(accepted.trace.taskId));
+  if (!accepted.created) {
+    const background = await getBackgroundImageTask(accepted.trace.taskId);
+    const hasResult = background?.ownerUserId === user.id && background.status === "completed" && !!background.images?.length;
+    res.status(accepted.trace.status === "pending" ? 202 : hasResult ? 200 : 409).json({
+      ...(background?.ownerUserId === user.id ? background : accepted.trace),
+      taskId: accepted.trace.taskId, generationId: accepted.trace.generationId, duplicate: true,
+      code: accepted.trace.status === "pending" ? "TASK_PENDING" : "TASK_ALREADY_PROCESSED",
+      ...(!hasResult && accepted.trace.status !== "pending" ? { error: accepted.trace.error || "该任务已处理，请使用原结果或新任务 ID" } : {}),
+    });
+    return undefined;
+  }
+  return accepted.trace;
+}
+
+function tracedAiResponse(trace: AiTaskTrace | undefined, result: unknown) {
+  return trace ? { ...(result && typeof result === "object" ? result : { result }), taskId: trace.taskId, generationId: trace.generationId,
+    phase: trace.phase, providerStarted: trace.providerStarted, providerResponseStatus: trace.providerResponseStatus } : result;
+}
+
+async function completeAiTrace(trace: AiTaskTrace, context: AiTaskTraceContext, status: "completed" | "failed", error?: string, httpStatus = 200, providerStarted = true) {
+  await recordAiTaskProviderTrace(trace.taskId, trace.ownerUserId, getAiTaskTraceSnapshot(context).providerTraces);
+  Object.assign(trace, await finishAiTaskTrace(trace.taskId, trace.ownerUserId, { status, error, httpStatus, providerStarted }));
+}
+
+function backgroundProviderIds(context: AiTaskTraceContext, result?: {
+  providerTaskId?: string; providerTaskIds?: string[]; providerRequestId?: string; providerRequestIds?: string[];
+}) {
+  const snapshot = getAiTaskTraceSnapshot(context);
+  const providerTaskIds = Array.from(new Set([...snapshot.providerTaskIds, ...(result?.providerTaskIds || []), ...(result?.providerTaskId ? [result.providerTaskId] : [])]));
+  const providerRequestIds = Array.from(new Set([...snapshot.providerRequestIds, ...(result?.providerRequestIds || []), ...(result?.providerRequestId ? [result.providerRequestId] : [])]));
+  return { providerTaskId: providerTaskIds[0], providerTaskIds, providerRequestId: providerRequestIds[0], providerRequestIds };
+}
+
 async function handleTrackedAiRequest<T>(
   req: express.Request,
   res: express.Response,
@@ -1076,6 +1171,9 @@ async function handleTrackedAiRequest<T>(
   let user: SessionUser | null = null;
   let reservation: AiUsageReservation | undefined;
   let successRecorded = false;
+  let trace: AiTaskTrace | undefined;
+  const traceContext: AiTaskTraceContext = {};
+  let providerStarted = false;
 
   /*
    * 限流放在**最前面**：早于鉴权、早于预扣费。
@@ -1110,6 +1208,9 @@ async function handleTrackedAiRequest<T>(
   try {
     user = await requireSessionUser(req, res);
     if (!user) return;
+    trace = await acceptAiTask(req, res, user);
+    if (!trace) return;
+    traceContext.onProviderTrace = async (entry) => { await recordAiTaskProviderTrace(trace!.taskId, user!.id, [entry]); };
     assertUserCanUseSelectableModel(user, resolveRequestAccessModel(req.body, tracking.model, tracking.capabilityKey), tracking.capabilityKey);
     /*
      * ⚠️⚠️⚠️ 记忆注入收口在这里 —— 13 条 AI 路由共用这一个入口。
@@ -1128,27 +1229,30 @@ async function handleTrackedAiRequest<T>(
     if (req.body && typeof req.body === "object") {
       req.body = await withUserMemory(user, req.body as Record<string, unknown>);
     }
-    reservation = await reserveAiRouteUsage({ user, tracking, request: req.body });
-    const result = await handler(user);
-    await recordAiRouteUsage({ user, tracking, startedAt, status: "success", result, request: req.body });
+    reservation = await reserveAiRouteUsage({ user, tracking, request: req.body, taskId: trace.taskId });
+    providerStarted = true;
+    const result = await runWithAiTaskTrace(traceContext, () => handler(user!));
+    await recordAiRouteUsage({ user, tracking, startedAt, status: "success", result, request: req.body, trace, traceContext });
     successRecorded = true;
+    await completeAiTrace(trace, traceContext, "completed");
     // 记忆只记成功的那次：失败的提示词记回去会污染后续参考。
     await rememberPromptQuietly(user, req.body);
-    res.json(result);
+    res.json(tracedAiResponse(trace, result));
   } catch (error) {
-    const message = error instanceof Error ? error.message : tracking.failureMessage;
+    const message = sanitizeAiTaskError(error instanceof Error ? error.message : tracking.failureMessage)!;
+    if (trace && !successRecorded) await completeAiTrace(trace, traceContext, "failed", message, aiRequestErrorStatus(error), providerStarted);
     const billingError = error instanceof AiBillingError ? error : null;
     /**
      * 余额被拦时不记用量：请求还没发出去，记一条 failed
      * 会污染厂商维度的失败率，还会触发本不该有的 ops 告警。
      */
-    if (user && !successRecorded && !billingError) {
-      await recordAiRouteUsage({ user, tracking, startedAt, status: "failed", error: message });
+    if (user && providerStarted && !successRecorded && !billingError) {
+      await recordAiRouteUsage({ user, tracking, startedAt, status: "failed", error: message, trace, traceContext });
     }
     if (!res.headersSent) {
-      res.status(aiRequestErrorStatus(error)).json(billingError
+      res.status(aiRequestErrorStatus(error)).json(tracedAiResponse(trace, billingError
         ? aiBillingErrorBody(billingError)
-        : { error: message });
+        : { error: message }));
     }
   } finally {
     if (user) await releaseAiRouteUsage(user, reservation);
@@ -1279,6 +1383,9 @@ async function storeImageResultForUser<T extends {
 }
 
 async function startServer() {
+  // 在开始接受请求之前收敛重启遗留状态，避免把刚受理的新任务误判为中断。
+  await failInterruptedAiTaskTraces();
+  await failInterruptedBackgroundImageTasks();
   const app = express();
   const server = createServer(app);
   const orchestrator = new AIOrchestrator();
@@ -1496,6 +1603,16 @@ async function startServer() {
   }
 
   app.use((req, res, next) => {
+    const requestId = randomUUID();
+    res.setHeader("X-Request-Id", requestId);
+    res.setHeader("Access-Control-Expose-Headers", "X-Task-Id, X-Request-Id");
+    if (/^\/api\/(?:images|ai)\//.test(req.path)) {
+      res.on("finish", () => {
+        if (res.statusCode >= 400 && !res.getHeader("X-Task-Id")) {
+          console.warn(JSON.stringify({ event: "ai-request-rejected", requestId, route: req.path, status: res.statusCode }));
+        }
+      });
+    }
     const allowedOrigin = getAllowedCorsOrigin(req.headers.origin);
     if (allowedOrigin) {
       res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
@@ -1709,6 +1826,27 @@ async function startServer() {
     }
   });
 
+  app.post("/api/ai/task-events", async (req, res) => {
+    const user = await requireSessionUser(req, res);
+    if (!user) return;
+    try {
+      const trace = await recordAiTaskClientEvent(user.id, req.body || {});
+      res.setHeader("X-Task-Id", encodeURIComponent(trace.taskId));
+      res.json(trace);
+    } catch (error) {
+      res.status(aiRequestErrorStatus(error)).json({ error: error instanceof Error ? error.message : "任务事件记录失败" });
+    }
+  });
+
+  app.get("/api/ai/tasks/:taskId", async (req, res) => {
+    const user = await requireSessionUser(req, res);
+    if (!user) return;
+    const trace = await getAiTaskTrace(req.params.taskId, user.id);
+    if (!trace) { res.status(404).json({ error: "任务不存在" }); return; }
+    res.setHeader("X-Task-Id", encodeURIComponent(trace.taskId));
+    res.json(trace);
+  });
+
   app.post("/api/images/generate", async (req, res) => {
     await handleTrackedAiRequest(req, res, {
       capabilityKey: "text_to_image",
@@ -1726,25 +1864,25 @@ async function startServer() {
   app.post("/api/images/tasks", async (req, res) => {
     const user = await requireSessionUser(req, res);
     if (!user) return;
-    const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim()
-      ? req.body.taskId.trim()
-      : `image-task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const existing = await getBackgroundImageTask(taskId);
-    if (existing) {
-      if (existing.ownerUserId !== user.id) {
-        res.status(404).json({ error: "Image task not found", taskId, status: "failed" });
-        return;
-      }
-      res.json(existing);
+    let trace: AiTaskTrace | undefined;
+    try {
+      trace = await acceptAiTask(req, res, user);
+      if (!trace) return;
+    } catch (error) {
+      res.status(aiRequestErrorStatus(error)).json({ error: error instanceof Error ? error.message : "任务创建失败" });
       return;
     }
-
+    const taskId = trace.taskId;
+    const traceContext: AiTaskTraceContext = {
+      onProviderTrace: async (entry) => { await recordAiTaskProviderTrace(taskId, user.id, [entry]); },
+    };
     let taskCapability;
     try {
       taskCapability = resolveBackgroundImageTaskCapability(req.body || {});
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Image generation failed";
-      res.status(400).json({ error: message, taskId, status: "failed" });
+      const message = sanitizeAiTaskError(error instanceof Error ? error.message : "Image generation failed")!;
+      await completeAiTrace(trace, traceContext, "failed", message, 400, false);
+      res.status(400).json(tracedAiResponse(trace, { error: message, status: "failed" }));
       return;
     }
     const preflightTracking = getBackgroundImageTaskPreflightTracking(req.body || {}, taskCapability);
@@ -1758,32 +1896,42 @@ async function startServer() {
       }
       reservation = await reserveAiRouteUsage({ user, tracking: preflightTracking, request: req.body, taskId });
     } catch (error) {
-  const billingError = error instanceof AiBillingError ? error : null;
-  if (billingError) {
-    res.status(402).json(aiBillingErrorBody(billingError));
-    return;
-  }
-  const message = error instanceof Error ? error.message : "Image generation failed";
-  res.status(aiRequestErrorStatus(error)).json({ error: message, taskId, status: "failed" });
+      const billingError = error instanceof AiBillingError ? error : null;
+      const message = sanitizeAiTaskError(error instanceof Error ? error.message : "Image generation failed")!;
+      await completeAiTrace(trace, traceContext, "failed", message, aiRequestErrorStatus(error), false);
+      res.status(aiRequestErrorStatus(error)).json(tracedAiResponse(trace, billingError
+        ? aiBillingErrorBody(billingError) : { error: message, status: "failed" }));
       return;
     }
 
     const task: BackgroundImageTask = {
       taskId,
+      generationId: trace.generationId,
+      parentTaskId: trace.parentTaskId,
+      source: trace.source,
       status: "pending",
-      input: req.body,
+      input: {},
       ownerUserId: user.id,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
     // ⚠️ 必须先 await 落库再 res.json：前端拿到 taskId 就会立刻开始轮询，
     //    先回包再写库会出现「刚创建就查不到 → 404 → 被当成致命错误」的窗口。
-    await saveBackgroundImageTask(task);
+    try {
+      await saveBackgroundImageTask(task);
+    } catch (error) {
+      await releaseAiRouteUsage(user, reservation);
+      const message = "图片任务持久化失败，请重新生成";
+      await completeAiTrace(trace, traceContext, "failed", message, 503, false);
+      res.status(503).json(tracedAiResponse(trace, { error: message }));
+      return;
+    }
     res.json(task);
 
     void (async () => {
+      let successRecorded = false;
       try {
-        const { result, tracking } = await runBackgroundImageTask(req.body, user);
+        const { result, tracking } = await runWithAiTaskTrace(traceContext, () => runBackgroundImageTask(req.body, user));
         await recordAiRouteUsage({
           user,
           tracking,
@@ -1791,15 +1939,38 @@ async function startServer() {
           status: "success",
           result,
           request: req.body,
+          trace, traceContext,
         });
-        await saveBackgroundImageTask({
-          ...task,
-          status: "completed",
-          images: result.images || [],
-          updatedAt: Date.now(),
-        });
+        successRecorded = true;
+        // 结果先独立落库；重试只包含保存，不重跑供应商或成功计费。
+        try {
+          await persistBackgroundImageTaskResult({
+            ...task,
+            status: "completed",
+            images: result.images || [],
+            ...backgroundProviderIds(traceContext, result),
+            updatedAt: Date.now(),
+          });
+        } finally {
+          try {
+            await completeAiTrace(trace!, traceContext, "completed");
+          } catch (error) {
+            console.warn("[ai-task-trace] 成功任务追踪持久化失败", {
+              taskId, error: sanitizeAiTaskError(error instanceof Error ? error.message : "未知错误"),
+            });
+          }
+        }
       } catch (error) {
-        const message = error instanceof Error ? error.message : "Image generation failed";
+        if (successRecorded) {
+          console.warn("[ai-task-trace] 成功任务收尾持久化失败", { taskId });
+          return;
+        }
+        const message = sanitizeAiTaskError(error instanceof Error ? error.message : "Image generation failed")!;
+        try {
+          await completeAiTrace(trace!, traceContext, "failed", message, 500);
+        } catch {
+          console.warn("[ai-task-trace] 失败任务追踪持久化失败", { taskId });
+        }
         try {
           await recordAiRouteUsage({
           user,
@@ -1807,20 +1978,24 @@ async function startServer() {
           startedAt: task.createdAt,
           status: "failed",
           error: message,
+          trace, traceContext,
           });
         } catch (recordError) {
           console.warn("[ai-usage] failed to record background task", recordError instanceof Error ? recordError.message : "unknown error");
         }
-        await saveBackgroundImageTask({
+        await persistBackgroundImageTaskResult({
           ...task,
           status: "failed",
           error: message,
+          ...backgroundProviderIds(traceContext),
           updatedAt: Date.now(),
         });
       } finally {
         await releaseAiRouteUsage(user, reservation);
       }
-    })();
+    })().catch(() => {
+      console.warn("[ai-task-trace] 后台任务收尾失败", { taskId });
+    });
   });
 
   app.get("/api/images/tasks/:taskId", async (req, res) => {
@@ -1828,14 +2003,24 @@ async function startServer() {
     if (!user) return;
     const rawTask = await getBackgroundImageTask(req.params.taskId);
     const task = rawTask ? resolveBackgroundImageTask(rawTask) : undefined;
+    const trace = await getAiTaskTrace(req.params.taskId, user.id);
     if (!task || task.ownerUserId !== user.id) {
+      // 幂等请求可能先于结果表创建返回；已受理的 trace 不应短暂变成 404。
+      if (trace && trace.route !== "client-event") {
+        res.setHeader("X-Task-Id", encodeURIComponent(trace.taskId));
+        if (trace.status === "pending") res.status(202).json(trace);
+        else res.status(409).json({ ...trace, code: "TASK_ALREADY_PROCESSED", error: trace.error || "该任务已处理，结果暂不可用" });
+        return;
+      }
       res.status(404).json({ error: "Image task not found", taskId: req.params.taskId, status: "failed" });
       return;
     }
-    if (rawTask && task !== rawTask) {
-      await saveBackgroundImageTask(task);
-    }
-    res.json(task);
+    res.setHeader("X-Task-Id", encodeURIComponent(task.taskId));
+    // 超时仅为本次查询的展示状态；后台执行仍可能成功，不能写回旧快照或终结 trace。
+    res.json({ ...task, ...(trace ? {
+      ...backgroundProviderIds({ providerTraces: trace.providerTraces }, task),
+      phase: trace.phase, providerStarted: trace.providerStarted, providerResponseStatus: trace.providerResponseStatus,
+    } : {}) });
   });
 
   app.post("/api/images/remove-background", async (req, res) => {
@@ -2092,12 +2277,18 @@ async function startServer() {
     let user: SessionUser | null = null;
     let reservation: AiUsageReservation | undefined;
     let successRecorded = false;
+    let trace: AiTaskTrace | undefined;
+    const traceContext: AiTaskTraceContext = {};
+    let providerStarted = false;
     // 提到 try 外面：catch 分支要复用它的 provider / model 归属，
     // 否则失败记录会退回到「按请求体猜」，与成功记录对不上号。
     let preflightTracking: AiRouteTracking | undefined;
     try {
       user = await requireSessionUser(req, res);
       if (!user) return;
+      trace = await acceptAiTask(req, res, user);
+      if (!trace) return;
+      traceContext.onProviderTrace = async (entry) => { await recordAiTaskProviderTrace(trace!.taskId, user!.id, [entry]); };
       const preflightCapabilityKey = requestedOrchestratorCapability(req.body);
       // 文本预检沿用原 tracking 型号；手选权限另按本次型号校验，实际执行可有序降级。
       const preflightModel = preflightCapabilityKey === "text_generation"
@@ -2121,8 +2312,9 @@ async function startServer() {
       if (req.body && typeof req.body === "object") {
         req.body = await withUserMemory(user, req.body as Record<string, unknown>);
       }
-      reservation = await reserveAiRouteUsage({ user, tracking: preflightTracking, request: req.body });
-      const result = await orchestrator.run(req.body);
+      reservation = await reserveAiRouteUsage({ user, tracking: preflightTracking, request: req.body, taskId: trace.taskId });
+      providerStarted = true;
+      const result = await runWithAiTaskTrace(traceContext, () => orchestrator.run(req.body));
       if (result.images?.length) {
         const images = await storeGeneratedImagesForUser(result.images, user.username, {
           providerTaskId: result.providerTaskId,
@@ -2146,10 +2338,12 @@ async function startServer() {
           status: "success",
           result: storedResult,
           request: req.body,
+          trace, traceContext,
         });
         successRecorded = true;
+        await completeAiTrace(trace, traceContext, "completed");
         await rememberPromptQuietly(user, req.body);
-        res.json(storedResult);
+        res.json(tracedAiResponse(trace, storedResult));
         return;
       }
       await recordAiRouteUsage({
@@ -2169,15 +2363,18 @@ async function startServer() {
         status: "success",
         result,
         request: req.body,
+        trace, traceContext,
       });
       successRecorded = true;
+      await completeAiTrace(trace, traceContext, "completed");
       await rememberPromptQuietly(user, req.body);
-      res.json(result);
+      res.json(tracedAiResponse(trace, result));
     } catch (error) {
-      const message = error instanceof Error ? error.message : "AI orchestration failed";
+      const message = sanitizeAiTaskError(error instanceof Error ? error.message : "AI orchestration failed")!;
+      if (trace && !successRecorded) await completeAiTrace(trace, traceContext, "failed", message, aiRequestErrorStatus(error), providerStarted);
       const billingError = error instanceof AiBillingError ? error : null;
-      // 与 handleTrackedAiRequest 同口径：余额被拦不记用量，否则厂商失败率被污染。
-      if (user && !successRecorded && !billingError) {
+      // 预检拒绝只写 trace，不污染供应商失败率与费用。
+      if (user && providerStarted && !successRecorded && !billingError) {
         await recordAiRouteUsage({
           user,
           tracking: {
@@ -2192,12 +2389,13 @@ async function startServer() {
           startedAt,
           status: "failed",
           error: message,
+          trace, traceContext,
         });
       }
       if (!res.headersSent) {
-        res.status(aiRequestErrorStatus(error)).json(billingError
+        res.status(aiRequestErrorStatus(error)).json(tracedAiResponse(trace, billingError
           ? aiBillingErrorBody(billingError)
-          : { error: message });
+          : { error: message }));
       }
     } finally {
       if (user) await releaseAiRouteUsage(user, reservation);
@@ -3308,6 +3506,17 @@ async function startServer() {
     }
   });
 
+  app.get("/api/admin/ai-task-traces", async (req, res) => {
+    try {
+      const session = await getAdminSessionFromAuthorization(req.headers.authorization);
+      if (session.status !== 200) { res.status(session.status).json(session.body); return; }
+      const traces = await listAiTaskTraces(typeof req.query.query === "string" ? req.query.query : "");
+      res.json({ traces, retention: "长期保留任务标识与状态；图片结果表保留 24 小时" });
+    } catch (error) {
+      res.status(500).json({ error: "任务追踪查询失败" });
+    }
+  });
+
   app.all("/api/admin/*", async (req, res) => {
     try {
       const result = await handleAdminApiRequest(req.method, req.path.replace(/^\/api\/admin\/?/, ""), req.headers.authorization, req.body);
@@ -3362,19 +3571,6 @@ async function startServer() {
     // （哪怕是正常部署触发的重启）就再也没人去写回结果了。
     // 不做这一步的话，任务会以 pending 永远挂在库里，用户要白等到
     // 前端轮询超时（8 分钟）才知道失败。
-    void failInterruptedBackgroundImageTasks()
-      .then((count) => {
-        if (count > 0) {
-          console.log(`[background-image-task] 已把 ${count} 个被重启打断的任务标记为失败`);
-        }
-      })
-      .catch((error) => {
-        console.warn(
-          "[background-image-task] 启动清理失败",
-          error instanceof Error ? error.message : "unknown error"
-        );
-      });
-
     void failInterruptedThreeDTasks()
       .then((count) => {
         if (count > 0) {

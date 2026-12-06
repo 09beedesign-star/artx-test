@@ -1,3 +1,4 @@
+import { assertAiTaskTracePersistence, recordProviderTrace } from "./ai-task-context";
 import {
   FALLBACK_TEXT_MODEL,
   getTextModelDisplayName,
@@ -37,6 +38,11 @@ type TextGenerateInput = {
 };
 
 type ChatCompletionResponse = {
+  id?: string;
+  request_id?: string;
+  requestId?: string;
+  task_id?: string;
+  taskId?: string;
   choices?: Array<{ message?: { content?: string } }>;
   output_text?: string;
   usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -286,10 +292,22 @@ export async function generateText(
             temperature: 0.7,
           }),
         });
+        const provider = new URL(baseUrl).host;
+        await recordProviderTrace({
+          provider,
+          phase: "chat",
+          providerRequestId: response.headers?.get("x-request-id") || response.headers?.get("x-trace-id") || response.headers?.get("request-id") || undefined,
+        });
         signal.throwIfAborted();
         const text = await response.text();
-        signal.throwIfAborted();
         const data = safeParseJson<ChatCompletionResponse>(text);
+        await recordProviderTrace({
+          provider,
+          phase: "chat",
+          providerTaskId: data?.task_id || data?.taskId,
+          providerRequestId: data?.request_id || data?.requestId || data?.id,
+        });
+        signal.throwIfAborted();
 
         if (!response.ok) {
           const detail =
@@ -314,6 +332,7 @@ export async function generateText(
         };
       });
     } catch (error) {
+      await assertAiTaskTracePersistence(error);
       failures.push(`${model}: ${redactFailure(error)}`);
     }
   }
