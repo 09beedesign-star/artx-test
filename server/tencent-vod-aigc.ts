@@ -233,7 +233,12 @@ export async function callVodControlApi<T>(action: string, payload: Record<strin
     },
     timeout: action === "PullEvents" ? 10000 : 15000,
   });
-  if ((response.data as { Response?: { Error?: unknown } })?.Response?.Error) {
+  const result = (response.data as { Response?: { Error?: { Code?: string; Message?: string }; RequestId?: string } })?.Response;
+  if (result?.Error) {
+    // 腾讯用此精确业务错误表示拉取队列为空；其他接口和错误仍须失败关闭。
+    if (action === "PullEvents" && result.Error.Code === "ResourceNotFound" && result.Error.Message === "no event") {
+      return { Response: { EventSet: [], RequestId: result.RequestId } } as T;
+    }
     // 不记录签名、请求体或上游原始消息，以免控制接口日志泄漏信息。
     throw new Error(`VOD control request failed: ${action}`);
   }

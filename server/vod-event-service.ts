@@ -123,7 +123,12 @@ export function createVodCallbackHandler(deps: VodEventDependencies = {}): Reque
       if (typeof body.EventType !== "string" || !/^[A-Za-z][A-Za-z0-9]{0,79}$/.test(body.EventType)) return reply(400, "invalid_event_type");
       if (body.EventType !== EVENT_TYPE) return reply(422, "event_not_consumed");
       const event = body.AigcImageCompleteEvent;
-      if (!record(event) || typeof event.TaskId !== "string" || !TASK_ID.test(event.TaskId)) return reply(400, "invalid_task_id");
+      if (!record(event) || typeof event.TaskId !== "string" || !TASK_ID.test(event.TaskId)) {
+        // 仅记录结构，不记签名、正文、提示词或图片，便于发现供应商实际投递与SDK差异。
+        const keys = (value: JsonRecord) => Object.keys(value).filter(key => /^[A-Za-z][A-Za-z0-9_]{0,79}$/.test(key)).slice(0, 20);
+        (deps.warn || defaultWarn)(`invalid image event shape ${JSON.stringify({ keys: keys(body), eventKeys: record(event) ? keys(event) : [], taskIdType: record(event) ? typeof event.TaskId : "missing" })}`);
+        return reply(400, "invalid_task_id");
+      }
       if (event.SessionContext !== undefined && !boundedText(event.SessionContext, 1000)) return reply(400, "invalid_session_context");
       const appId = subAppId(env);
       if (active >= 4 || controlCalls >= 60) return reply(429, "callback_control_rate_limited");
