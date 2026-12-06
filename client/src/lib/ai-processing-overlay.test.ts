@@ -3,7 +3,10 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripSourceComments } from "@shared/strip-source-comments";
-import { computeAiProcessingOverlayMetrics } from "./ai-processing-overlay";
+import {
+  computeAiProcessingOverlayMetrics,
+  resolveImageProcessingPresentation,
+} from "./ai-processing-overlay";
 
 /**
  * 「AI 处理中」遮罩的尺寸不变量。
@@ -27,6 +30,122 @@ const NODE_SIZES: Array<[number, number]> = [
   [1024, 1024],
   [2048, 2048],
 ];
+
+describe("图片失败占位展示", () => {
+  const idle = {
+    isDark: false,
+    isGenerationFailed: false,
+    isGeneratingImage: false,
+    isGenerationInterrupted: false,
+    inPlaceRepainting: false,
+    isErasingImage: false,
+    isRemovingBackground: false,
+  };
+
+  it.each([false, true])("深色=%s：失败覆盖全部残留处理标记与旧文案", isDark => {
+    for (let flags = 0; flags < 32; flags += 1) {
+      const presentation = resolveImageProcessingPresentation({
+        ...idle,
+        isDark,
+        isGenerationFailed: true,
+        isGeneratingImage: Boolean(flags & 1),
+        inPlaceRepainting: Boolean(flags & 2),
+        isGenerationInterrupted: Boolean(flags & 4),
+        isRemovingBackground: Boolean(flags & 8),
+        isErasingImage: Boolean(flags & 16),
+        processingTitle: "AI 局部重绘中",
+        processingSubtitle: "上一次生成的旧文案",
+      });
+      expect(presentation.lines).toEqual(["生成图片失败"]);
+      expect(presentation.isInPlaceRepainting).toBe(false);
+      expect(presentation.showLoading).toBe(false);
+      expect(presentation.showSourceBackground).toBe(false);
+      // 失败始终走静态 Logo 分支，不能落到 spinner 分支。
+      expect(presentation.showGenerationMark).toBe(true);
+      expect(presentation.textShadow).toBe("none");
+      expect(presentation.background).toBe(isDark
+        ? "linear-gradient(135deg, #303038, #1d1d23)"
+        : "linear-gradient(135deg, #d6d6da, #eeeeef)");
+      expect(presentation.textColor).toBe(isDark ? "#ededf0" : "#35353f");
+      expect(presentation.failedMarkFilter).toBe(isDark
+        ? "brightness(0) invert(1)"
+        : "brightness(0)");
+    }
+  });
+
+  it.each([false, true])("深色=%s：首次失败、重试和再次失败的展示独立于历史", isDark => {
+    const failedData = { ...idle, isDark, isGenerationFailed: true };
+    const firstFailure = resolveImageProcessingPresentation(failedData);
+    const retry = resolveImageProcessingPresentation({
+      ...failedData,
+      isGenerationFailed: false,
+      isGeneratingImage: true,
+      inPlaceRepainting: true,
+    });
+    expect(retry.showLoading).toBe(true);
+    expect(retry.showSourceBackground).toBe(true);
+    expect(retry.isInPlaceRepainting).toBe(true);
+    const secondFailure = resolveImageProcessingPresentation({
+      ...failedData,
+      isGeneratingImage: true,
+      inPlaceRepainting: true,
+    });
+    expect(secondFailure).toEqual(firstFailure);
+  });
+
+  it.each([false, true])("深色=%s：普通生成保持原背景、文案和动画开关", isDark => {
+    const presentation = resolveImageProcessingPresentation({
+      ...idle, isDark, isGeneratingImage: true,
+    });
+    expect(presentation.background).toBe(isDark ? "#050506" : "#101114");
+    expect(presentation.lines).toEqual(["正在开足马力", "为您生成图片"]);
+    expect(presentation.textColor).toBe("rgba(255,255,255,0.30)");
+    expect(presentation.textShadow).toBe("0 1px 8px rgba(0,0,0,0.55)");
+    expect(presentation.showLoading).toBe(true);
+    expect(presentation.showGenerationMark).toBe(true);
+    expect(presentation.isInPlaceRepainting).toBe(false);
+  });
+
+  it("非失败处理仍使用 spinner、自定义文案；中断文案保持不变", () => {
+    const processing = resolveImageProcessingPresentation({
+      ...idle,
+      isRemovingBackground: true,
+      processingTitle: "自定义处理",
+      processingSubtitle: "保留进度",
+    });
+    expect(processing.lines).toEqual(["自定义处理", "保留进度"]);
+    expect(processing.showGenerationMark).toBe(false);
+    expect(processing.showLoading).toBe(false);
+    expect(resolveImageProcessingPresentation({
+      ...idle, isGenerationInterrupted: true,
+    }).lines).toEqual(["图片生成中断"]);
+  });
+
+  it("失败文字对渐变两端的对比度均达 AA，且不依赖文字投影", () => {
+    const luminance = (hex: string) => {
+      const rgb = hex.slice(1).match(/../g)!.map(channel => {
+        const value = parseInt(channel, 16) / 255;
+        return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+      });
+      return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+    };
+    for (const isDark of [false, true]) {
+      const presentation = resolveImageProcessingPresentation({
+        ...idle, isDark, isGenerationFailed: true,
+      });
+      const foreground = luminance(presentation.textColor);
+      const stops = presentation.background.match(/#[0-9a-f]{6}/g)!;
+      expect(stops).toHaveLength(2);
+      for (const stop of stops) {
+        const background = luminance(stop);
+        const contrast = (Math.max(foreground, background) + 0.05) /
+          (Math.min(foreground, background) + 0.05);
+        expect(contrast).toBeGreaterThanOrEqual(4.5);
+      }
+      expect(presentation.textShadow).toBe("none");
+    }
+  });
+});
 
 describe("AI 处理中遮罩尺寸", () => {
   it("⭐ 任何节点尺寸下，文字容器的 maxHeight 都不小于两行所需（不然 flex 会压扁）", () => {

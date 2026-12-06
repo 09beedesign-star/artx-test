@@ -9,6 +9,80 @@
  * 这里的每个数字都直接决定用户看到的样子，改动前先看 ai-processing-overlay.test.ts。
  */
 
+export function resolveImageProcessingPresentation({
+  isDark,
+  isGenerationFailed,
+  isGeneratingImage,
+  isGenerationInterrupted,
+  inPlaceRepainting,
+  isErasingImage,
+  isRemovingBackground,
+  processingTitle,
+  processingSubtitle,
+}: {
+  isDark: boolean;
+  isGenerationFailed: boolean;
+  isGeneratingImage: boolean;
+  isGenerationInterrupted: boolean;
+  inPlaceRepainting: boolean;
+  isErasingImage: boolean;
+  isRemovingBackground: boolean;
+  processingTitle?: string;
+  processingSubtitle?: string;
+}) {
+  // 失败是终态，不能被重试遗留的生成/重绘标记或旧文案覆盖。
+  const isInPlaceRepainting =
+    !isGenerationFailed && isGeneratingImage && inPlaceRepainting;
+  const label = processingTitle ||
+    (isInPlaceRepainting
+      ? "AI 局部重绘中"
+      : isGenerationInterrupted
+        ? "图片生成中断"
+        : isGeneratingImage
+          ? "正在开足马力为您生成图片"
+          : isErasingImage
+            ? "AI 擦除中"
+            : isRemovingBackground
+              ? "AI 去背景中"
+              : "AI 处理中");
+  const midpoint = Math.ceil(label.length / 2);
+  const lines = isGenerationFailed
+    ? ["生成图片失败"]
+    : isGenerationInterrupted
+      ? ["图片生成中断"]
+      : isInPlaceRepainting
+        ? ["AI 局部重绘中", "正在按你的指令重绘这张图"]
+        : isGeneratingImage
+          ? ["正在开足马力", "为您生成图片"]
+          : processingSubtitle
+            ? [label, processingSubtitle]
+            : [label.slice(0, midpoint), label.slice(midpoint)].filter(Boolean);
+
+  return {
+    isInPlaceRepainting,
+    showLoading: isGeneratingImage && !isGenerationFailed,
+    showSourceBackground: !isGenerationFailed,
+    showGenerationMark: isGenerationFailed || isGeneratingImage,
+    lines,
+    background: isGenerationFailed
+      ? isDark
+        ? "linear-gradient(135deg, #303038, #1d1d23)"
+        : "linear-gradient(135deg, #d6d6da, #eeeeef)"
+      : isInPlaceRepainting
+        ? "rgba(8,8,10,0.30)"
+        : isGeneratingImage
+          ? isDark ? "#050506" : "#101114"
+          : isDark ? "#1a1a1a" : "#161616",
+    textColor: isGenerationFailed
+      ? isDark ? "#ededf0" : "#35353f"
+      : isInPlaceRepainting
+        ? "rgba(255,255,255,0.94)"
+        : "rgba(255,255,255,0.30)",
+    textShadow: isGenerationFailed ? "none" : "0 1px 8px rgba(0,0,0,0.55)",
+    failedMarkFilter: isDark ? "brightness(0) invert(1)" : "brightness(0)",
+  };
+}
+
 export type AiProcessingOverlayMetrics = {
   /** 图标 + 文字的「一块」预算，取节点较小边的 20%，夹在 30–140 之间。 */
   blockSize: number;

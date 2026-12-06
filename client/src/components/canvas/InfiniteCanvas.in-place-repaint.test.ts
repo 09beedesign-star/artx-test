@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { resolveImageProcessingPresentation } from "../../lib/ai-processing-overlay";
 
 /**
  * 单张图片「局部重绘」的三条需求的回归锁（2026-09-21）。
@@ -11,9 +12,8 @@ import { join } from "node:path";
  *   3. 局部重绘生成进行中的状态效果是把**当前图片高斯模糊**之后加上 **LOGO 的循环动画**，
  *      直到新图完成。
  *
- * ⚠️ 全部是源码文本断言，**必须配合变异自证使用** —— 光跑绿说明不了任何问题。
- *    每条断言都在本目录的变异记录里逐条验过能挡下对应的破坏。
- * ⚠️ 切片一律先确认锚点唯一，锚点不唯一时 indexOf 会切到别人身上，断言恒真。
+ * 展示判定直接执行组件使用的纯函数；其余旧接线断言仍读取源码。
+ * 源码断言必须配合变异自证，切片前确认锚点唯一，避免切到其他逻辑。
  */
 
 const SOURCE_PATH = join(__dirname, "InfiniteCanvas.tsx");
@@ -278,60 +278,23 @@ describe("需求 3：生成中 = 当前图片高斯模糊 + LOGO 循环动画", 
     ).toContain("src={sourceBackgroundSrc}");
   });
 
-  it("遮罩底色必须是半透明，不能把模糊层盖死", () => {
-    const overlay = sliceBetween(
-      "background: isInPlaceRepainting",
-      'color: "rgba(255,255,255,0.30)",\n                zIndex: 1,'
-    );
-    expect(overlay, "切片非空保障").toContain("rgba(8,8,10,0.30)");
-    /*
-     * 顺序断言：三元链里就地分支必须排在 isGenerationFailed / isGeneratingImage 之前。
-     * ⚠️ 不能用「indexOf(...) < indexOf(...) + 1」这种写法 —— 那是恒真式，
-     *    等于没断言（本项目在别处栽过「恒绿断言」）。
-     */
-    const branchOrder = sliceBetween(
-      "background: isInPlaceRepainting",
-      'color: "rgba(255,255,255,0.30)",'
-    );
-    expect(
-      branchOrder.indexOf("isInPlaceRepainting"),
-      "就地分支没有排在 isGeneratingImage 之前"
-    ).toBeLessThan(branchOrder.indexOf("isGenerationFailed"));
-    expect(
-      branchOrder,
-      "就地分支后面没有紧跟失败与生成判断，三元链结构被改动了"
-    ).toContain("isGenerationFailed");
-  });
-
-  it("处理中文字必须提亮，否则压在模糊照片上读不出来", () => {
-    const textColor = sliceBetween(
-      "  const processingTextColor =",
-      "  const processingTextShadow ="
-    );
-    expect(textColor, "就地重绘没有单独的文字色").toContain(
-      "rgba(255,255,255,0.94)"
-    );
-    expect(textColor, "没有按就地重绘分叉").toContain("isInPlaceRepainting");
-    const span = sliceBetween(
-      "color: processingTextColor,",
-      "fontSize: processingTextSize,"
-    );
-    expect(span, "文字没用到提亮后的颜色").toContain("textShadow");
-  });
-
-  it("文案分支必须把就地重绘排在 isGeneratingImage 之前", () => {
-    const lines = sliceBetween(
-      "  const processingLines = (() => {",
-      "  const displaySrc ="
-    );
-    const inPlaceAt = lines.indexOf("AI 局部重绘中");
-    const generatingAt = lines.indexOf('["正在开足马力", "为您生成图片"]');
-    expect(inPlaceAt, "就地重绘文案不见了").toBeGreaterThan(-1);
-    expect(generatingAt, "普通生成文案不见了").toBeGreaterThan(-1);
-    expect(
-      inPlaceAt,
-      "就地重绘文案排在 isGeneratingImage 之后 —— 永远轮不到，字会写「正在开足马力」"
-    ).toBeLessThan(generatingAt);
+  it.each([false, true])("主题深色=%s：重绘保留半透明底、清晰文字及专用文案", isDark => {
+    const presentation = resolveImageProcessingPresentation({
+      isDark,
+      isGenerationFailed: false,
+      isGeneratingImage: true,
+      isGenerationInterrupted: false,
+      inPlaceRepainting: true,
+      isErasingImage: false,
+      isRemovingBackground: false,
+    });
+    expect(presentation.background).toBe("rgba(8,8,10,0.30)");
+    expect(presentation.textColor).toBe("rgba(255,255,255,0.94)");
+    expect(presentation.textShadow).toBe("0 1px 8px rgba(0,0,0,0.55)");
+    expect(presentation.lines).toEqual(["AI 局部重绘中", "正在按你的指令重绘这张图"]);
+    expect(presentation.showLoading).toBe(true);
+    expect(presentation.showSourceBackground).toBe(true);
+    expect(presentation.showGenerationMark).toBe(true);
   });
 
   it("LOGO 循环动画必须仍在（infinite）", () => {

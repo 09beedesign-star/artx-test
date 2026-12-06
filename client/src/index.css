@@ -699,6 +699,11 @@ html.light img[src*="artxstudio-logo"],
     filter: brightness(0) invert(1);
   }
 
+  /* 失败专用，避免改变仍复用旧 failed 样式的图片过期占位。 */
+  .artx-image-generation-failure-mark {
+    opacity: 0.72;
+  }
+
   @keyframes artx-generation-node-sweep {
     0% {
       background-position: -170% 50%, 0 0;

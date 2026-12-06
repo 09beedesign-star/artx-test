@@ -721,7 +721,10 @@ import {
   markAiFailureNotified,
   notifyAiFailure,
 } from "@/lib/ai-credit-gate";
-import { computeAiProcessingOverlayMetrics } from "@/lib/ai-processing-overlay";
+import {
+  computeAiProcessingOverlayMetrics,
+  resolveImageProcessingPresentation,
+} from "@/lib/ai-processing-overlay";
 import { createImageRegenerationTaskInput } from "@/lib/image-regeneration";
 import { getCanvasNodeAbsolutePosition, getFrameGenerationLayout, removeCanvasNodesWithFrameDetach, removeGenerationPlaceholders } from "@/lib/canvas-generation-nodes";
 import {
@@ -6975,55 +6978,21 @@ function AssetNodeComponent({
    * 用户要看的是「这张图正在被改」，所以它必须显示**当前图片的高斯模糊**
    * 再叠上 LOGO 循环动画，而不是被一块深色盖掉。
    */
-  const isInPlaceRepainting =
-    isGeneratingImage &&
-    Boolean((data as { inPlaceRepainting?: boolean }).inPlaceRepainting);
-  const processingLabel = ((data as { processingTitle?: string })
-    .processingTitle ||
-    (isInPlaceRepainting
-      ? "AI 局部重绘中"
-      : isGenerationInterrupted
-        ? "图片生成中断"
-        : isGenerationFailed
-          ? "生成图片失败"
-          : isGeneratingImage
-            ? "正在开足马力为您生成图片"
-            : isErasingImage
-              ? "AI 擦除中"
-              : isRemovingBackground
-                ? "AI 去背景中"
-                : "AI 处理中")) as string;
-  const processingSubtitle = ((data as { processingSubtitle?: string })
-    .processingSubtitle || "") as string;
-  /**
-   * 处理中文字的颜色。
-   *
-   * ⚠️ 原来一律是 rgba(255,255,255,0.30) —— 那是给**不透明深色底**配的。
-   * 就地重绘把底换成了高斯模糊的真实图片，同一个 0.30 的白字压在浅色照片上
-   * 直接看不见（白纸写白字，对比度不到 1.5），用户就只剩一个转圈的 LOGO，
-   * 不知道在干什么。这里按背景实际亮度分叉，并补一道暗投影。
-   */
-  const processingTextColor = isInPlaceRepainting
-    ? "rgba(255,255,255,0.94)"
-    : "rgba(255,255,255,0.30)";
-  const processingTextShadow = "0 1px 8px rgba(0,0,0,0.55)";
-  const processingLines = (() => {
-    if (isGenerationInterrupted) return ["图片生成中断"];
-    if (isGenerationFailed) return ["生成图片失败"];
-    /*
-     * ⚠️ 就地重绘必须排在 `isGeneratingImage` **之前**：
-     *    它同时满足 isGeneratingImage,排在后面就永远轮不到 ——
-     *    表现为用户点局部重绘、图被模糊了、字却写着「正在开足马力为您生成图片」。
-     */
-    if (isInPlaceRepainting) return ["AI 局部重绘中", "正在按你的指令重绘这张图"];
-    if (isGeneratingImage) return ["正在开足马力", "为您生成图片"];
-    if (processingSubtitle) return [processingLabel, processingSubtitle];
-    const midpoint = Math.ceil(processingLabel.length / 2);
-    return [
-      processingLabel.slice(0, midpoint),
-      processingLabel.slice(midpoint),
-    ].filter(Boolean);
-  })();
+  const processingPresentation = resolveImageProcessingPresentation({
+    isDark,
+    isGenerationFailed,
+    isGeneratingImage,
+    isGenerationInterrupted,
+    inPlaceRepainting: Boolean(data.inPlaceRepainting),
+    isErasingImage,
+    isRemovingBackground,
+    processingTitle: data.processingTitle as string | undefined,
+    processingSubtitle: data.processingSubtitle as string | undefined,
+  });
+  const { isInPlaceRepainting } = processingPresentation;
+  const processingTextColor = processingPresentation.textColor;
+  const processingTextShadow = processingPresentation.textShadow;
+  const processingLines = processingPresentation.lines;
   const displaySrc = isAiProcessingImage
     ? ""
     : getCanvasRenderableImageSrc(localSrc || asset?.src || "");
@@ -7031,14 +7000,7 @@ function AssetNodeComponent({
   useEffect(() => {
     setIsImageExpired(false);
   }, [displaySrc]);
-  /*
-   * 过期占位块的文字色。
-   *
-   * ⚠️ 不要照搬隔壁「生成失败」态的 rgba(255,255,255,0.30)：那个值压在同款浅色
-   * 渐变底（#d6d6da→#eeeeef）上实测对比度只有 **1.12**，等于白纸写白字。
-   * 失败态还有转圈动画和上下文能让用户意识到发生了什么，过期态则只剩这行字 ——
-   * 看不见就等于没做。这里按主题分叉，两侧都拉到 WCAG AA (>=4.5)。
-   */
+  // 过期态沿用自己的主题文字色，不随生成失败占位的调整而改变。
   const expiredTextColor = isDark
     ? "rgba(255,255,255,0.68)"
     : "rgba(28,28,34,0.72)";
@@ -9143,7 +9105,7 @@ function AssetNodeComponent({
           )}
           {sourceBackgroundSrc &&
             isAiProcessingImage &&
-            !isGenerationFailed && (
+            processingPresentation.showSourceBackground && (
               <img
                 src={sourceBackgroundSrc}
                 alt=""
@@ -9176,7 +9138,7 @@ function AssetNodeComponent({
           {isAiProcessingImage ? (
             <div
               className={
-                isGeneratingImage && !isGenerationFailed
+                processingPresentation.showLoading
                   ? "artx-ai-generation-loading absolute inset-0 flex flex-col items-center justify-center gap-3"
                   : "absolute inset-0 flex flex-col items-center justify-center gap-3"
               }
@@ -9190,30 +9152,13 @@ function AssetNodeComponent({
                  */
                 borderRadius: ASSET_NODE_INNER_RADIUS,
                 ["--artx-gen-border-width" as string]: `${ASSET_NODE_BORDER_WIDTH}px`,
-                /*
-                 * ⚠️ 就地重绘这一段必须排在 isGeneratingImage 之前，且**不能是不透明色**：
-                 *    下面 zIndex:0 那层高斯模糊的当前图片就是靠这里透出去给用户看的，
-                 *    写成 "#050506" 会把模糊层整块盖死，用户只会看到一片黑，
-                 *    现象是「点了局部重绘画面全黑」而不是「看到自己的图被模糊了」。
-                 */
-                background: isInPlaceRepainting
-                  ? "rgba(8,8,10,0.30)"
-                  : isGenerationFailed
-                    ? isDark
-                      ? "linear-gradient(135deg, #303038, #1d1d23)"
-                      : "linear-gradient(135deg, #d6d6da, #eeeeef)"
-                    : isGeneratingImage
-                      ? isDark
-                        ? "#050506"
-                        : "#101114"
-                      : isDark
-                        ? "#1a1a1a"
-                        : "#161616",
-                color: "rgba(255,255,255,0.30)",
+                // 失败用不透明主题底；正常就地重绘用半透明底透出下层模糊预览。
+                background: processingPresentation.background,
+                color: processingTextColor,
                 zIndex: 1,
               }}
             >
-              {isGenerationFailed || isGeneratingImage ? (
+              {processingPresentation.showGenerationMark ? (
                 <div
                   className={
                     isGenerationFailed
@@ -9231,13 +9176,16 @@ function AssetNodeComponent({
                     alt=""
                     className={
                       isGenerationFailed
-                        ? "artx-ai-generation-mark artx-ai-generation-mark-failed"
+                        ? "artx-ai-generation-mark artx-image-generation-failure-mark"
                         : "artx-ai-generation-mark"
 	                    }
 	                    style={{
 	                      width: processingIconSize,
 	                      height: processingIconSize,
 	                      objectFit: "contain",
+                          filter: isGenerationFailed
+                            ? processingPresentation.failedMarkFilter
+                            : undefined,
 	                    }}
 	                    draggable={false}
 	                  />
