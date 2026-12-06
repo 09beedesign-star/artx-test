@@ -2,6 +2,18 @@ import { randomUUID } from "node:crypto";
 import { PostgresJsonDocumentStore } from "./postgres-json-store";
 import type { ProviderSubmission, ProviderTrace } from "./ai-task-context";
 
+export type AiTaskProviderCompletion = {
+  attemptId: string;
+  taskId: string;
+  source: "push" | "pull" | "reconcile";
+  sources: Array<"push" | "pull" | "reconcile">;
+  status: "FINISH";
+  errCode?: number;
+  errCodeExt?: string;
+  message?: string;
+  receivedAt: number;
+};
+
 export type AiTaskTrace = {
   taskId: string;
   generationId: string;
@@ -21,17 +33,52 @@ export type AiTaskTrace = {
   providerRequestIds: string[];
   providerTraces: ProviderTrace[];
   providerSubmissions?: ProviderSubmission[];
+  providerCompletions?: AiTaskProviderCompletion[];
   clientEvents: Array<{ phase?: string; status?: string; error?: string; createdAt: number }>;
   createdAt: number;
   updatedAt: number;
 };
 
 type Database = { tasks: Record<string, AiTaskTrace> };
-const store = process.env.DATABASE_URL
-  ? new PostgresJsonDocumentStore<Database>(process.env.DATABASE_URL, "ai-task-traces")
+const databaseUrl = process.env.DATABASE_URL?.trim();
+const store = databaseUrl
+  ? new PostgresJsonDocumentStore<Database>(databaseUrl, "ai-task-traces")
   : null;
 let memory: Database = { tasks: {} };
+let memoryVodInbox: object | null = null;
 let chain: Promise<unknown> = Promise.resolve();
+
+function assertMemoryStorageAllowed() {
+  if (process.env.NODE_ENV !== "test" && process.env.NODE_ENV !== "development") {
+    throw new Error("DATABASE_URL is required for durable AI task/VOD event storage; memory storage is development/test only");
+  }
+}
+
+/** 仅开发/测试使用内存；生产中两个文档必须在同一数据库事务里提交。 */
+export async function withAiTaskTraceInboxTransaction<TInbox extends object, TResult>(
+  fn: (traces: Database, inbox: Partial<TInbox> | null) => {
+    result: TResult; traceChanged: boolean; inbox?: TInbox;
+  },
+): Promise<TResult> {
+  if (store) return store.transactionDocuments(["ai-task-traces", "vod-event-inbox"], async (tx) => {
+    const loaded = await tx.load<Database>("ai-task-traces");
+    const traces: Database = { tasks: loaded?.tasks || {} };
+    const output = fn(traces, await tx.load<TInbox>("vod-event-inbox"));
+    if (output.traceChanged) await tx.save("ai-task-traces", traces);
+    if (output.inbox) await tx.save("vod-event-inbox", output.inbox);
+    return clone(output.result);
+  });
+  assertMemoryStorageAllowed();
+  const pending = chain.then(() => {
+    const traces = clone(memory);
+    const output = fn(traces, clone(memoryVodInbox) as Partial<TInbox> | null);
+    if (output.traceChanged) memory = traces;
+    if (output.inbox) memoryVodInbox = clone(output.inbox);
+    return clone(output.result);
+  });
+  chain = pending.catch(() => undefined);
+  return pending;
+}
 
 export class AiTaskTraceError extends Error {
   constructor(message: string, public readonly status: number) { super(message); }
@@ -47,6 +94,7 @@ async function write<T>(fn: (db: Database) => T | Promise<T>): Promise<T> {
     await tx.save(db);
     return clone(result);
   });
+  assertMemoryStorageAllowed();
   const result = chain.then(async () => {
     const db = clone(memory);
     const output = await fn(db);
@@ -249,4 +297,4 @@ export async function failInterruptedAiTaskTraces(): Promise<number> {
   });
 }
 
-export function __resetAiTaskTraceStoreForTests() { memory = { tasks: {} }; chain = Promise.resolve(); }
+export function __resetAiTaskTraceStoreForTests() { memory = { tasks: {} }; memoryVodInbox = null; chain = Promise.resolve(); }

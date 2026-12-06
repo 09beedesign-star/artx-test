@@ -5,7 +5,7 @@
  */
 import crypto from "crypto";
 import axios from "axios";
-import { assertAiTaskTracePersistence, beginProviderSubmission, finishProviderSubmission, recordProviderTrace } from "./ai-task-context";
+import { assertAiTaskTracePersistence, beginProviderSubmission, finishProviderSubmission, getProviderSubmissionCorrelation, recordProviderTrace } from "./ai-task-context";
 
 import { DEFAULT_AUTO_RATIO } from "../shared/image-ratios";
 
@@ -160,14 +160,20 @@ function getSignature(
 
 async function callVodApi<T>(action: string, payload: Record<string, unknown>): Promise<T> {
   const config = getConfig();
-  const timestamp = Math.floor(Date.now() / 1000);
-  const payloadStr = JSON.stringify(payload);
-
-  const { authorization } = getSignature(config.secretId, config.secretKey, timestamp, payloadStr, action);
-
   const submission = action === "CreateAigcImageTask"
     ? await beginProviderSubmission("tencent-vod", action)
     : undefined;
+  // unknown attempt 已持久化后才构造发送内容；丢创建响应时凭完成事件关联原 attempt。
+  const correlation = submission ? getProviderSubmissionCorrelation(submission) : undefined;
+  const wirePayload = correlation ? {
+    ...payload,
+    SessionContext: correlation,
+    // UUID 最长36字符，位于官方50字符限制内。同一attempt绝不主动重建付费请求。
+    SessionId: submission!.attemptId,
+  } : payload;
+  const timestamp = Math.floor(Date.now() / 1000);
+  const payloadStr = JSON.stringify(wirePayload);
+  const { authorization } = getSignature(config.secretId, config.secretKey, timestamp, payloadStr, action);
   const capture = async (data: unknown, headers?: Record<string, unknown>) => {
     const body = (data as { Response?: { TaskId?: string; RequestId?: string; Error?: { Code?: string } } } | undefined)?.Response;
     await recordProviderTrace({
@@ -208,6 +214,30 @@ async function callVodApi<T>(action: string, payload: Record<string, unknown>): 
     await assertAiTaskTracePersistence(error);
     throw error;
   }
+}
+
+/** 不进入用户任务 AsyncLocalStorage，不把后台消费请求号串到正在生成的任务。 */
+export async function callVodControlApi<T>(action: string, payload: Record<string, unknown>): Promise<T> {
+  if (!["DescribeEventConfig", "PullEvents", "ConfirmEvents", "DescribeTaskDetail", "DescribeTasks"].includes(action)) {
+    throw new Error("VOD control action is not allowed");
+  }
+  const config = getConfig();
+  const timestamp = Math.floor(Date.now() / 1000);
+  const body = JSON.stringify({ ...payload, SubAppId: config.subAppId });
+  const { authorization } = getSignature(config.secretId, config.secretKey, timestamp, body, action);
+  const response = await axios.post<T>(VOD_AIGC_ENDPOINT, body, {
+    headers: {
+      "Content-Type": "application/json", Authorization: authorization,
+      "X-TC-Action": action, "X-TC-Version": VERSION, "X-TC-Timestamp": String(timestamp),
+      "X-TC-Region": "ap-guangzhou",
+    },
+    timeout: action === "PullEvents" ? 10000 : 15000,
+  });
+  if ((response.data as { Response?: { Error?: unknown } })?.Response?.Error) {
+    // 不记录签名、请求体或上游原始消息，以免控制接口日志泄漏信息。
+    throw new Error(`VOD control request failed: ${action}`);
+  }
+  return response.data;
 }
 
 export type VodImageGenerationInput = {

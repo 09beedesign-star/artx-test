@@ -18,6 +18,8 @@ export type ProviderSubmission = {
 
 // 入口为每个后台任务单独创建 {}，并在成功或失败后读取同一个 context。
 export type AiTaskTraceContext = {
+  /** 服务端已持久化的站内任务号，仅用于供应商事件关联，不接受回调提供的归属。 */
+  traceTaskId?: string;
   providerTraces?: ProviderTrace[];
   providerSubmissions?: ProviderSubmission[];
   onProviderSubmission?: (submission: ProviderSubmission) => Promise<void>;
@@ -107,6 +109,12 @@ export async function beginProviderSubmission(provider: string, phase: string): 
     if (persist) await queuePersistence(context, () => persist({ ...submission }));
   }
   return submission;
+}
+
+export function getProviderSubmissionCorrelation(submission: ProviderSubmission): string | undefined {
+  const taskId = storage.getStore()?.traceTaskId;
+  if (!taskId) return undefined;
+  return JSON.stringify({ v: 1, taskId, attemptId: submission.attemptId });
 }
 
 export async function finishProviderSubmission(submission: ProviderSubmission, state: "accepted" | "rejected", providerTaskId?: string): Promise<void> {

@@ -1,5 +1,6 @@
 import express from "express";
 import { randomUUID } from "node:crypto";
+import { createVodCallbackRouter, startVodEventWorker } from "./vod-event-service";
 import { runWithAiTaskTrace, getAiTaskTraceSnapshot, type AiTaskTraceContext } from "./ai-task-context";
 import {
   AiTaskTraceError, beginAiTaskTrace, getAiTaskTrace, listAiTaskTraces,
@@ -1210,6 +1211,7 @@ async function handleTrackedAiRequest<T>(
     if (!user) return;
     trace = await acceptAiTask(req, res, user);
     if (!trace) return;
+    traceContext.traceTaskId = trace.taskId;
     traceContext.onProviderTrace = async (entry) => { await recordAiTaskProviderTrace(trace!.taskId, user!.id, [entry]); };
     traceContext.onProviderSubmission = async (entry) => { await recordAiTaskProviderSubmission(trace!.taskId, user!.id, entry); };
     assertUserCanUseSelectableModel(user, resolveRequestAccessModel(req.body, tracking.model, tracking.capabilityKey), tracking.capabilityKey);
@@ -1692,6 +1694,8 @@ async function startServer() {
     }
   });
 
+  // 独立小正文解析器必须早于通用25MB解析器；回调不经过用户鉴权/付费入口。
+  app.use("/api/callbacks/tencent-vod", createVodCallbackRouter());
   app.use(express.json({ limit: "25mb" }));
 
   app.post("/internal/security-events", (req, res) => {
@@ -1875,6 +1879,7 @@ async function startServer() {
     }
     const taskId = trace.taskId;
     const traceContext: AiTaskTraceContext = {
+      traceTaskId: taskId,
       onProviderTrace: async (entry) => { await recordAiTaskProviderTrace(taskId, user.id, [entry]); },
       onProviderSubmission: async (entry) => { await recordAiTaskProviderSubmission(taskId, user.id, entry); },
     };
@@ -2290,6 +2295,7 @@ async function startServer() {
       if (!user) return;
       trace = await acceptAiTask(req, res, user);
       if (!trace) return;
+      traceContext.traceTaskId = trace.taskId;
       traceContext.onProviderTrace = async (entry) => { await recordAiTaskProviderTrace(trace!.taskId, user!.id, [entry]); };
       traceContext.onProviderSubmission = async (entry) => { await recordAiTaskProviderSubmission(trace!.taskId, user!.id, entry); };
       const preflightCapabilityKey = requestedOrchestratorCapability(req.body);
@@ -3520,6 +3526,8 @@ async function startServer() {
     }
   });
 
+  app.get("/api/admin/vod-events/status", (req, res, next) => vodEventStatusHandler(req, res, next));
+
   app.all("/api/admin/*", async (req, res) => {
     try {
       const result = await handleAdminApiRequest(req.method, req.path.replace(/^\/api\/admin\/?/, ""), req.headers.authorization, req.body);
@@ -3556,15 +3564,39 @@ async function startServer() {
     });
   });
 
-  // Handle client-side routing - serve index.html for all routes
+  const port = Number(process.env.PORT || 3000);
+  const host = process.env.HOST || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
+
+  let vodEventWorker: ReturnType<typeof startVodEventWorker> | undefined;
+  const vodEventStatusHandler: express.RequestHandler = async (req, res) => {
+    try {
+      const session = await getAdminSessionFromAuthorization(req.headers.authorization);
+      if (session.status !== 200) { res.status(session.status).json(session.body); return; }
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ worker: vodEventWorker?.getStatus() || { state: "starting" } });
+    } catch { res.status(503).json({ error: "事件服务状态不可用" }); }
+  };
+
+  // SPA兜底必须在事件服务管理路由之后。
   app.get("*", (_req, res) => {
     res.sendFile(path.join(staticPath, "index.html"));
   });
 
-  const port = Number(process.env.PORT || 3000);
-  const host = process.env.HOST || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    // systemd停止预算20秒；超时退出不会ACK未提交事件，重启后由队列重投。
+    const deadline = setTimeout(() => process.exit(0), 18_000);
+    deadline.unref();
+    const closed = new Promise<void>(resolve => server.close(() => resolve()));
+    void Promise.all([closed, vodEventWorker?.stop()]).then(() => process.exit(0));
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
 
   server.listen(port, host, () => {
+    vodEventWorker = startVodEventWorker();
     console.log(`Server running on http://${host}:${port}/`);
     scheduleUploadCleanup();
 
