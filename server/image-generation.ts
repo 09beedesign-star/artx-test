@@ -1,6 +1,7 @@
 import fs from "fs";
 import { assertAiTaskTracePersistence, beginProviderSubmission, finishProviderSubmission, recordProviderTrace, type ProviderSubmission } from "./ai-task-context";
 import { getUploadsRoot } from "./local-image-storage";
+import { prepareImageReferences } from "./image-reference-input";
 import {
   DEFAULT_IMAGE_MODEL_ID,
   IMAGE_MODEL_PRIORITY_IDS,
@@ -89,6 +90,8 @@ type ImageGenerateInput = {
   count?: number;
   style?: string;
   images?: Array<{ src: string; title?: string }>;
+  maskDataUrl?: string;
+  referencesEnabled?: boolean;
   preferImageApiForReferences?: boolean;
   enhancePrompt?: boolean;
   negativePrompt?: string;
@@ -115,17 +118,7 @@ type ImageGenerateInput = {
    */
   aspectLockWidth?: number;
   aspectLockHeight?: number;
-  /**
-   * 按账号的分层记忆，由服务端注入（server/index.ts 的 withUserMemory）。
-   *
-   * ⚠️⚠️⚠️ 必须在下方真的**拼进发给上游的提示词**里才算生效。
-   * 只在类型上加字段、不在 generateImages 里消费 = 典型的「透传但没被消费」，
-   * 表现是「个人中心写了习惯，出图完全不理」且零报错。
-   *
-   * ⚠️ 它是**独立字段**而不是提前拼进 prompt：prompt 会被
-   * shared/prompt-size-intent.ts 扫描尺寸意图，记忆里一句「我习惯 4K」
-   * 会让每张图都按 4K 出、按 4K 计费，界面报价却仍是 1K。
-   */
+  /** 服务端可能传入账号记忆；图片生成不消费它，内容只来自本次明确要求。 */
   userMemory?: string;
   /**
    * image2.6 专属交付物：svg = 矢量导出，gif = 9 帧动图。
@@ -976,18 +969,8 @@ export const __testBuildImageModelCatalog = listImageModelCatalog;
 
 function buildPrompt(input: ImageGenerateInput) {
   const stylePrefix = input.style ? `风格：${input.style}\n` : "";
-  /*
-   * 账号记忆排在风格与本次提示词**之前**。
-   *
-   * 顺序即优先级：上游对最靠后的内容权重更高，用户这一次说的话
-   * 必须压过记忆。反过来写会出现「我这次明说不要蓝色，它还是给蓝色」——
-   * 📌 记忆的定位是「没说的时候照这个来」，不是覆盖本次要求。
-   *
-   * ⚠️ 这里是 generateImages 的唯一提示词收口（VOD 与中转站两条分支
-   *    都调它），改这一处即覆盖两条链路。
-   */
-  const memoryPrefix = input.userMemory ? `${input.userMemory.trim()}\n\n` : "";
-  return `${memoryPrefix}${stylePrefix}${input.prompt.trim()}`;
+  // 账号记忆不是本次明确要求，不能作为额外画面内容发送。
+  return `${stylePrefix}${input.prompt.trim()}`;
 }
 
 export const __testBuildImagePrompt = buildPrompt;
@@ -1544,7 +1527,8 @@ async function callImageChatProvider(body: Record<string, unknown>, apiKey: stri
         : "",
     ].filter(Boolean).join("\n"),
   }];
-  referenceImages.slice(0, 8).forEach(image => {
+  if (referenceImages.length > 8) throw new Error("当前图片通道最多支持8张引用，不能忽略其余引用继续生成。");
+  referenceImages.forEach(image => {
     content.push({ type: "image_url", image_url: { url: image.src! } });
   });
 
@@ -5064,11 +5048,11 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
                 isGlassesRequest ? "distorted glasses, asymmetrical glasses, melted glasses, broken glasses, one lens, missing temple arms" : "",
               ].filter(Boolean).join(", ")
             : undefined,
+          maskDataUrl: isVodMaskModel ? ogMaskDataUrl : undefined,
           images: isVodMaskModel
             ? [
                 { src: sourceDataUrl, title: "target source image" },
                 { src: editGuideDataUrl, title: "annotation editable area guide" },
-                { src: ogMaskDataUrl, title: "annotation mask" },
               ]
             : isVodModel
               ? [
@@ -5176,7 +5160,15 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
 
   const ratio = resolveRatioSize(input.ratio);
   const count = Math.max(1, Math.min(Number(input.count) || 1, 9));
-  const referenceImages = input.images?.filter(image => image.src?.trim()) || [];
+  const referenceImages = await prepareImageReferences(input.images || []);
+  if (input.referencesEnabled && !referenceImages.length) {
+    throw new Error("已启用参考素材，但没有可用图片，不能无参考生成。");
+  }
+  if (input.maskDataUrl !== undefined) {
+    if (!referenceImages.length) throw new Error("蒙版编辑缺少原图，不能无参考生成。");
+    const [mask] = await prepareImageReferences([{ src: input.maskDataUrl }]);
+    input = { ...input, maskDataUrl: mask.src };
+  }
   /**
    * 提示词尺寸意图优先于 ratio 推导出来的档位尺寸。
    *
@@ -5237,10 +5229,13 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
    * 表面看「出图成功」，实际默认模型形同虚设、钱还是按中转站价格花的。
    */
   const tryVodGeneration = async (vodModelId: string) => {
-    const maskImage = referenceImages.find(image => image.title === "annotation mask");
-    const nonMaskImages = referenceImages.filter(image => image.title !== "annotation mask");
+    const maskDataUrl = input.maskDataUrl;
+    if (maskDataUrl && !isVodMaskEditModel(vodModelId)) {
+      throw new Error("当前模型不支持蒙版，不能忽略蒙版继续生成。");
+    }
+    const nonMaskImages = referenceImages;
     const deliverable = resolveImageDeliverable({ model: vodModelId, deliverable: input.deliverable, prompt: input.prompt });
-    console.log("[generate] VOD branch entered, model:", vodModelId, "| maskPresent:", !!maskImage, "| refImages:", nonMaskImages.length);
+    console.log("[generate] VOD branch entered, model:", vodModelId, "| maskPresent:", !!maskDataUrl, "| refImages:", nonMaskImages.length);
     const vodInput: VodImageGenerationInput = {
       prompt: generationPrompt,
       model: vodModelId,
@@ -5260,10 +5255,9 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
       // 智能注释等场景会传入 source + edit guide 多张参考图；用 imageUrls 全部传给 VOD OG。
       imageUrls: nonMaskImages.length > 0 ? nonMaskImages.map(image => image.src) : undefined,
       // 智能注释等场景会把「白=编辑区」的蒙版传入，由 VOD OG 系列做精确局部编辑。
-      maskDataUrl: isVodMaskEditModel(vodModelId) ? maskImage?.src : undefined,
-      // 参考图编辑等对指令精确性要求高的场景（如智能注释），VOD 服务端 prompt 增强会改写用户请求，
-      // 导致「加帽子」等具体指令被稀释；由调用方通过 enhancePrompt=false 显式关闭。
-      enhancePrompt: frameTarget ? false : input.enhancePrompt ?? true,
+      maskDataUrl,
+      // 默认禁止上游改写用户要求；只有显式开启才允许增强。
+      enhancePrompt: frameTarget ? false : input.enhancePrompt ?? false,
       negativePrompt: input.negativePrompt,
       // image2.6 专属：svg / gif。非 og26 模型恒为 undefined（auto 链里的其他模型照常出 png）。
       deliverable,
@@ -5643,7 +5637,22 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
   if (!input.prompt?.trim()) {
     throw new Error("Missing prompt");
   }
+  const maskInput = input.maskSrc || input.maskUrl || input.mask_url;
+  const prepared = await prepareImageReferences([
+    { src: input.imageSrc },
+    ...(maskInput !== undefined ? [{ src: maskInput }] : []),
+    ...(input.images || []),
+  ]);
+  input = {
+    ...input,
+    imageSrc: prepared[0].src,
+    ...(maskInput !== undefined ? { maskSrc: prepared[1].src } : {}),
+    images: prepared.slice(maskInput !== undefined ? 2 : 1),
+  };
   if (input.operation === "annotation_edit") {
+    if (input.images?.some(image => image.src !== input.imageSrc)) {
+      throw new Error("智能注释暂不支持额外参考图，不能忽略引用继续编辑。");
+    }
     return editSmartAnnotationImage(input);
   }
 
@@ -5723,7 +5732,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
       ].filter((modelId, index, values) => values.indexOf(modelId) === index)
     : [requestedModel];
   const selectedModel = selectedModels[0] || DEFAULT_IMAGE_MODEL_ID;
-  const referenceImages = input.images?.filter(image => image.src?.trim()) || [];
+  const referenceImages = await prepareImageReferences(input.images || []);
   const editSize = getEditSizeForAspect(targetWidth, targetHeight);
   /**
    * 画幅锁提示语。
@@ -6051,16 +6060,12 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
              * 同 text_edit 叠字链路（:5329）与智能注释（:4090）的处理。
              */
             enhancePrompt: false,
+            maskDataUrl: eraseMaskDataUrl,
             images: [
               {
                 src: `data:${sourceImageData.mimeType};base64,${sourceImageData.buffer.toString("base64")}`,
                 title: "target image",
               },
-              // title 必须是 "annotation mask"：generateImages 是按参考图的 title
-              // 识别蒙版的（tryVodGeneration 里 find(image => image.title === "annotation mask")），
-              // 换个名字 VOD 侧拿到的 maskDataUrl 就是 undefined（日志 hasMask: false），
-              // 模型只能靠猜，会改到画面其他位置。
-              { src: eraseMaskDataUrl, title: "annotation mask" },
             ],
           });
           const src = result.images[0]?.src;
@@ -6682,8 +6687,8 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
     /**
      * text_edit 专用：生成 VOD 能识别的精确蒙版。
      *
-     * 必须与智能注释走同一条路 —— `generateImages` 是**按参考图的 title**
-     * 识别蒙版的（tryVodGeneration 里 find(image => image.title === "annotation mask")）。
+     * 必须与智能注释走同一条路，通过独立 maskDataUrl 字段传递，
+     * 不再根据可被用户命名的参考图标题识别蒙版。
      * 此前 text_edit 只发了「原图 + 橙色引导图」两张，VOD 侧拿到的 maskDataUrl
      * 恒为 undefined（日志里 hasMask: false），模型只能靠橙色覆盖区去**猜**
      * 可改范围，而不是被硬性约束在蒙版内 —— 这正是它容易改到画面其他位置、
@@ -6880,13 +6885,13 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
            * 少一个「哪些 operation 要关」的分类判断，也就少一类漏判。
            */
           enhancePrompt: false,
+          maskDataUrl: textEditVodMaskDataUrl || undefined,
           images: [
             { src: sourceDataUrl, title: "target image" },
             ...(editGuideDataUrl ? [{ src: editGuideDataUrl, title: "local edit guide" }] : []),
             ...(typographyReferenceDataUrl
               ? [{ src: typographyReferenceDataUrl, title: "original typography sample" }]
               : []),
-            ...(textEditVodMaskDataUrl ? [{ src: textEditVodMaskDataUrl, title: "annotation mask" }] : []),
             ...referenceImages,
           ],
         });
@@ -7020,7 +7025,8 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
     } else if (maskUrl) {
       body.append("mask_url", maskUrl);
     }
-    for (const image of referenceImages.slice(0, 6)) {
+    if (referenceImages.length > 6) throw new Error("当前编辑通道最多支持6张额外引用，不能忽略其余引用继续编辑。");
+    for (const image of referenceImages) {
       body.append("image", await imageSrcToFile(image.src));
     }
     body.append("prompt", [

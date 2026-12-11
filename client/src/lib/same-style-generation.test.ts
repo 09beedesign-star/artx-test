@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { assertStripKeptSource, stripSourceComments } from "@shared/strip-source-comments";
+import { shouldEditAssistantReferences } from "./assistant-image-request";
 import { INSPIRATION_SAME_STYLE_MODEL_ID } from "@shared/image-models";
 import { MEMORY_CONTEXT_SURCHARGE_CREDITS, quoteAiUsage } from "@shared/ai-credit-policy";
 import {
@@ -8,12 +11,17 @@ import {
   isSameStyleGeneration,
 } from "./same-style-generation";
 
-const canvas = readFileSync("client/src/components/canvas/InfiniteCanvas.tsx", "utf8");
-const submitStart = canvas.indexOf("const needsReferenceComprehension =");
-const handleSubmit = canvas.slice(
-  submitStart,
-  canvas.indexOf("dispatchImageGenerationTask(\n          { ...payload, status: \"pending\" },", submitStart)
-);
+const rawCanvas = readFileSync(fileURLToPath(new URL("../components/canvas/InfiniteCanvas.tsx", import.meta.url)), "utf8");
+const canvas = stripSourceComments(rawCanvas);
+assertStripKeptSource(rawCanvas, canvas);
+const submitMarker = "const needsReferenceComprehension =";
+const submitStart = canvas.indexOf(submitMarker);
+const submitEnd = canvas.indexOf("const taskExpectedCount = payload.count || 1;", submitStart);
+if (canvas.split(submitMarker).length !== 2 || submitEnd <= submitStart) {
+  throw new Error("同款提交切片锚点失效或不唯一");
+}
+const handleSubmit = canvas.slice(submitStart, submitEnd);
+if (handleSubmit.length < 1000) throw new Error("同款提交切片过短");
 
 const base = {
   modelTab: "image" as const,
@@ -68,9 +76,23 @@ describe("一键同款单张 ≤ 90 积分（2026-11-14 用户要求）", () => 
   it("画布接线：同款时不路由、不下发目标像素、不走 image_edit", () => {
     expect(handleSubmit).toContain("const isSameStyle = isSameStyleGeneration({");
     expect(handleSubmit).toMatch(/const shouldRouteIntent =\s*!isSameStyle &&/);
-    expect(handleSubmit).toMatch(/const shouldEditTargetReference =\s*!isSameStyle && assistantImages\.length >= 2;/);
+    const editDecision = handleSubmit.match(/const shouldEditTargetReference = shouldEditAssistantReferences\(\{[^{}]+\}\);/g);
+    expect(editDecision).toHaveLength(1);
+    expect(editDecision?.[0]).toMatch(/\{\s*prompt: rawSubmittedComposerPrompt,\s*referenceCount: assistantImages\.length,\s*count: outputPlan\.count,\s*isSameStyle\s*\}/);
     expect(handleSubmit).toMatch(/targetWidth: shouldEditTargetReference \|\| isSameStyle\s*\?\s*undefined/);
     expect(handleSubmit).toMatch(/targetHeight: shouldEditTargetReference \|\| isSameStyle\s*\?\s*undefined/);
+  });
+
+  it("真实 helper：只有明确底图编辑才编辑，海报重构及同款必须返回 false", () => {
+    const request = { prompt: "以第一张为底图，把人物鞋子替换为第二张的鞋", referenceCount: 2, count: 1, isSameStyle: false };
+    expect(shouldEditAssistantReferences(request)).toBe(true);
+    expect(shouldEditAssistantReferences({ ...request, prompt: "将两张图融合成一张海报" })).toBe(false);
+    for (const referenceCount of [2, 3, 9]) {
+      expect(shouldEditAssistantReferences({ ...request, referenceCount, isSameStyle: true })).toBe(false);
+    }
+    expect(shouldEditAssistantReferences({ ...request, referenceCount: 1 })).toBe(false);
+    expect(shouldEditAssistantReferences({ ...request, count: 3 })).toBe(false);
+    expect(shouldEditAssistantReferences({ ...request, prompt: "延伸三个方案" })).toBe(false);
   });
 
   it("两个入口都登记模板图 id（漏一个 = 那个入口照旧 90~260）", () => {

@@ -5,6 +5,7 @@
  */
 import crypto from "crypto";
 import axios from "axios";
+import { prepareImageReferences } from "./image-reference-input";
 import { assertAiTaskTracePersistence, beginProviderSubmission, finishProviderSubmission, getProviderSubmissionCorrelation, recordProviderTrace } from "./ai-task-context";
 
 import { DEFAULT_AUTO_RATIO } from "../shared/image-ratios";
@@ -406,7 +407,8 @@ export async function createVodImageExpandTask(input: VodImageExpandInput): Prom
 
   // 扩图同样把原图以 base64 塞进请求体，2K 图一张就可能越过 10MB 上限 ——
   // 与 createVodImageTask 走同一个收口，避免只修一个出口。
-  const expandFileInfos = await shrinkFileInfosToLimit([toFileInfo(input.imageUrl)]);
+  const [preparedImage] = await prepareImageReferences([{ src: input.imageUrl }]);
+  const expandFileInfos = validateFileInfosToLimit([toFileInfo(preparedImage.src)]);
 
   const payload: CreateImageTaskRequest = {
     SubAppId: config.subAppId,
@@ -508,7 +510,7 @@ const MODEL_VERSION_MAP: Record<string, string> = {
 };
 
 /**
- * 各 ModelName 的参考图上限（不含蒙版）。超限时腾讯整单拒绝，所以在客户端层截断。
+ * 各 ModelName 的参考图上限（不含蒙版）。超限直接拒绝，禁止静默丢掉用户引用。
  * GG 3.6：最多 14 张（其中最多 4 张角色图）。
  */
 const VOD_MODEL_REFERENCE_LIMITS: Record<string, number> = {
@@ -574,98 +576,30 @@ function resolveAspectRatio(ratio?: string): string {
  * 腾讯云 VOD 对整个请求体有 10MB 硬上限（错误码 RequestSizeLimitExceeded）。
  * 原图 + 蒙版都以 base64 内联时，2K 图（2048x1152）实测请求体约 19.8MB，**必然失败**。
  *
- * ⚠️ 这里必须收口在 VOD 客户端层：上游调用方有多个出口（AI 叠字 / 擦字 / 普通图生图），
- * 只在某一条链路上降采样，其余出口照样会挂，且报错在上游看不出是尺寸问题。
- *
- * ⚠️⚠️ 蒙版必须保持 PNG + alpha（OG 系列用 alpha<=127 判编辑区，转 JPEG 会整份失效），
- * 且蒙版与原图必须**同一个缩放比例**，否则编辑区会整体错位——零报错。
+ * 在 VOD 客户端层统一拒绝超限参考，不对原图或蒙版做降采样、重编码或去透明。
+ * 所有图片创建出口共享这道校验，避免某条路径静默改变用户引用的原始字节。
  */
 const VOD_REQUEST_MAX_BYTES = 10 * 1024 * 1024;
-/** 留出 Prompt / 签名 / JSON 结构的余量，实际压到 8.5MB 以内 */
+/** 为提示词和 JSON 结构预留余量，原始参考图最多占 8.5MB。 */
 const VOD_PAYLOAD_TARGET_BYTES = 8.5 * 1024 * 1024;
 
 function measureBase64Bytes(list: FileInfo[]): number {
   return list.reduce((sum, f) => sum + (f.Base64?.length ?? 0), 0);
 }
 
-async function shrinkFileInfosToLimit(list: FileInfo[]): Promise<FileInfo[]> {
-  let current = measureBase64Bytes(list);
-  if (current <= VOD_PAYLOAD_TARGET_BYTES) return list;
-
-  const sharp = (await import("sharp")).default;
-  let working = list;
-
-  // 最多 4 轮：每轮按实测超出比例等比缩小，直到达标
-  for (let attempt = 0; attempt < 4 && current > VOD_PAYLOAD_TARGET_BYTES; attempt++) {
-    const scale = Math.sqrt(VOD_PAYLOAD_TARGET_BYTES / current) * 0.92;
-    const next: FileInfo[] = [];
-    for (const file of working) {
-      if (!file.Base64) {
-        next.push(file);
-        continue;
-      }
-      const buffer = Buffer.from(file.Base64, "base64");
-      const meta = await sharp(buffer, { limitInputPixels: false }).metadata();
-      const w = Math.max(1, Math.round((meta.width || 1) * scale));
-      const h = Math.max(1, Math.round((meta.height || 1) * scale));
-      const isMask = file.ReferenceType === "mask";
-      const pipeline = sharp(buffer, { limitInputPixels: false }).resize(w, h, {
-        fit: "fill",
-        // 蒙版用最近邻，避免插值把 alpha 糊成中间值导致编辑区边界漂移
-        kernel: isMask ? "nearest" : "lanczos3",
-      });
-      const output = isMask
-        ? await pipeline.png({ compressionLevel: 9 }).toBuffer()
-        : await pipeline.jpeg({ quality: 88, mozjpeg: true }).toBuffer();
-      next.push({ ...file, Base64: output.toString("base64") });
-    }
-    working = next;
-    current = measureBase64Bytes(working);
-  }
-
-  // 兜底：等比循环没收敛（极端长宽比 / 蒙版 PNG 压不动）时，按最长边硬封顶再压一次。
-  // 不加这一步的话，超限载荷会被原样发出去，用户只看到上游那句 RequestSizeLimit。
+function validateFileInfosToLimit(list: FileInfo[]): FileInfo[] {
+  const current = measureBase64Bytes(list);
   if (current > VOD_PAYLOAD_TARGET_BYTES) {
-    const HARD_MAX_EDGE = 1024;
-    const next: FileInfo[] = [];
-    for (const file of working) {
-      if (!file.Base64) {
-        next.push(file);
-        continue;
-      }
-      const buffer = Buffer.from(file.Base64, "base64");
-      const isMask = file.ReferenceType === "mask";
-      const output = await sharp(buffer, { limitInputPixels: false })
-        .resize(HARD_MAX_EDGE, HARD_MAX_EDGE, {
-          fit: "inside",
-          withoutEnlargement: true,
-          kernel: isMask ? "nearest" : "lanczos3",
-        })
-        [isMask ? "png" : "jpeg"](isMask ? { compressionLevel: 9 } : { quality: 80, mozjpeg: true })
-        .toBuffer();
-      next.push({ ...file, Base64: output.toString("base64") });
-    }
-    working = next;
-    current = measureBase64Bytes(working);
-    console.log(`[vod-aigc] 请求体硬封顶到最长边 ${HARD_MAX_EDGE}px -> ${(current / 1048576).toFixed(1)}MB`);
-  }
-
-  console.log(
-    `[vod-aigc] 请求体降采样: ${(measureBase64Bytes(list) / 1048576).toFixed(1)}MB -> ${(current / 1048576).toFixed(1)}MB（上限 ${VOD_REQUEST_MAX_BYTES / 1048576}MB）`,
-  );
-
-  // 仍然超限：显式失败，给出可读原因，而不是把注定被拒的载荷发给上游。
-  if (current > VOD_REQUEST_MAX_BYTES) {
     throw new Error(
-      `VOD 请求体降采样后仍为 ${(current / 1048576).toFixed(1)}MB，超过上限 ` +
-        `${VOD_REQUEST_MAX_BYTES / 1048576}MB。请减少参考图数量或降低分辨率后重试。`,
+      `VOD 原始参考图合计 ${(current / 1048576).toFixed(1)}MB，超过可用请求体上限 ` +
+        `${VOD_PAYLOAD_TARGET_BYTES / 1048576}MB。为保留原始字节和透明通道，不会自动压缩；请减少参考图或重新上传后重试。`,
     );
   }
-  return working;
+  return list;
 }
 
-/** 仅供测试：暴露降采样收口逻辑（两个 CreateAigcImageTask 出口都走它）。 */
-export const __testShrinkFileInfosToLimit = shrinkFileInfosToLimit;
+/** 仅供测试：两个创建出口均保持参考图原始字节，超限直接拒绝。 */
+export const __testValidateFileInfosToLimit = validateFileInfosToLimit;
 /** 仅供测试：暴露上限常量，避免测试里写死魔数与实现漂移。 */
 export const __testVodRequestLimits = {
   maxBytes: VOD_REQUEST_MAX_BYTES,
@@ -693,24 +627,27 @@ export async function createVodImageTask(input: VodImageGenerationInput): Promis
     return { Type: "Url", Url: url, ...(usage ? { Usage: usage } : {}) };
   };
 
-  const fileInfos: FileInfo[] | undefined = (() => {
-    if (!input.imageUrl && !input.imageUrls?.length) return undefined;
-    const refLimit = VOD_MODEL_REFERENCE_LIMITS[modelName];
-    const urls = input.imageUrl ? [input.imageUrl] : input.imageUrls || [];
-    if (refLimit && urls.length > refLimit) {
-      console.log(`[vod-aigc] ${modelName} 参考图 ${urls.length} 张超过上限 ${refLimit}，截取前 ${refLimit} 张`);
-    }
-    const list: FileInfo[] = (refLimit ? urls.slice(0, refLimit) : urls).map((url) => toFileInfo(url));
-    // OG（GPT-Image2）系列支持蒙版编辑：白色区域=待替换/编辑区域。
-    // 参考 https://cloud.tencent.com/document/product/266/126240
-    // 注意：mask 参考图不能带 Usage 字段，只需 ReferenceType:"mask"。
-    if (input.maskDataUrl) {
-      list.push({ ...toFileInfo(input.maskDataUrl), ReferenceType: "mask" });
-    }
-    return list;
-  })();
+  if (input.imageUrl !== undefined && input.imageUrls?.length) {
+    throw new Error("不能同时提供 imageUrl 和 imageUrls，以免遗漏引用图片。");
+  }
+  const urls = input.imageUrl !== undefined ? [input.imageUrl] : input.imageUrls || [];
+  const refLimit = VOD_MODEL_REFERENCE_LIMITS[modelName];
+  if (refLimit && urls.length > refLimit) {
+    throw new Error(`${modelName} 参考图 ${urls.length} 张超过上限 ${refLimit}，请减少引用后重试。`);
+  }
+  if (input.maskDataUrl !== undefined && urls.length === 0) {
+    throw new Error("蒙版编辑缺少原图，不能无参考生成。");
+  }
+  const prepared = await prepareImageReferences([
+    ...urls.map(src => ({ src })),
+    ...(input.maskDataUrl !== undefined ? [{ src: input.maskDataUrl }] : []),
+  ]);
+  const fileInfos = prepared.length ? prepared.map((image, index) => ({
+    ...toFileInfo(image.src),
+    ...(index === urls.length ? { ReferenceType: "mask" } : {}),
+  })) : undefined;
 
-  const sizedFileInfos = fileInfos ? await shrinkFileInfosToLimit(fileInfos) : undefined;
+  const sizedFileInfos = fileInfos ? validateFileInfosToLimit(fileInfos) : undefined;
 
   const payload: CreateImageTaskRequest = {
     SubAppId: config.subAppId,

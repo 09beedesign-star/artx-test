@@ -61,14 +61,15 @@ describe("悬浮提示词输入框：提示词优化是可选项，不是出图�
     expect(catchBody).toContain("console.warn");
   });
 
-  it("图片快捷编辑出口必须走兜底函数，且 fallback 是用户原始提示词", () => {
-    const idx = source.indexOf('module: "image-quick-edit-prompt"');
-    expect(idx, "找不到图片快捷编辑出口").toBeGreaterThan(-1);
-    const block = source.slice(idx - 400, idx + 900);
-    expect(block).toContain("await optimizeImageEditPromptWithFallback({");
-    // 降级必须落回用户真实输入，不能落回「优化用的系统提示词」。
-    expect(block).toContain("fallback:");
-    expect(block).toMatch(/fallback:\s*payload\.prompt/);
+  it("图片快捷编辑不再使用自由改写兜底，改由严格规划和原文执行", () => {
+    const start = source.indexOf("const handleAssetEditSubmit = useCallback(");
+    const end = source.indexOf("const handleFrameComposerSubmit = useCallback(", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const block = source.slice(start, end);
+    expect(block).not.toContain("optimizeImageEditPromptWithFallback(");
+    expect(block).toContain("requireValidatedImageReferences(submittedReferences.length, decision)");
+    expect(block).toContain("await generatePlannedPromptImages({");
   });
 
   it("3D 视角渲染出口也共用同一个兜底函数（防「多个出口只改一个」）", () => {
@@ -85,7 +86,7 @@ describe("悬浮提示词输入框：提示词优化是可选项，不是出图�
     // 其它 callLLM 调用点用的是别的写法（await callLLM({ ... }) 也在计数内），
     // 所以这里精确限定：两个编辑出口的 module 附近不许出现裸调用。
     for (const module of [
-      'module: "image-quick-edit-prompt"',
+      'module: "quick-edit-reference-router"',
       'module: "model3d-view-render-prompt"',
     ]) {
       const idx = source.indexOf(module);
@@ -98,9 +99,10 @@ describe("悬浮提示词输入框：提示词优化是可选项，不是出图�
     expect(all, "源码里完全没有 callLLM 调用点，锚点可能整体失效").toBeGreaterThan(0);
   });
 
-  it("硬约束仍在优化之后拼接（降级路径同样经过，不会被冲掉）", () => {
-    const idx = source.indexOf('module: "image-quick-edit-prompt"');
-    const block = source.slice(idx, idx + 2600);
+  it("局部原文和硬约束在占位前完成，不再被自由改写洗掉", () => {
+    const idx = source.indexOf("const regionRect = payload.region || null;");
+    expect(idx).toBeGreaterThan(-1);
+    const block = source.slice(idx, source.indexOf("const runSingleEdit = async", idx));
     // ⚠️ 必须剥注释再断言：把常量注释掉时字符串仍在源码里，
     //    裸 toContain 会恒绿（变异测试实测 F 存活过一轮）。
     const code = block
@@ -108,11 +110,11 @@ describe("悬浮提示词输入框：提示词优化是可选项，不是出图�
       .replace(/^\s*\/\/.*$/gm, "");
     const finalPromptStart = code.indexOf("const finalPrompt = [");
     expect(finalPromptStart, "找不到 finalPrompt 拼装").toBeGreaterThan(-1);
-    const finalPromptBlock = code.slice(finalPromptStart, finalPromptStart + 260);
+    const finalPromptBlock = code.slice(finalPromptStart, code.indexOf('].join("\\n");', finalPromptStart));
     expect(finalPromptBlock).toMatch(/\[\s*VIEWPOINT_LOCK_PROMPT_ZH/);
     expect(finalPromptBlock).toContain("buildRegionEditPromptPrefix(regionRect)");
-    expect(finalPromptBlock).toContain("具体修改要求：");
-    // 优化结果必须出现在 finalPrompt 里（证明降级后的文本真的进了出图链路）。
-    expect(code).toMatch(/具体修改要求：\$\{optimizedText\}/);
+    expect(finalPromptBlock).toContain("userPrompt: payload.prompt");
+    expect(code).not.toContain("optimizedText");
+    expect(code.indexOf("dispatchImageGenerationTask(")).toBeGreaterThan(finalPromptStart);
   });
 });

@@ -1,4 +1,5 @@
 import { assertAiTaskTracePersistence, recordProviderTrace } from "./ai-task-context";
+import { prepareTextVisualInput } from "./text-visual-input";
 import {
   FALLBACK_TEXT_MODEL,
   getTextModelDisplayName,
@@ -257,6 +258,7 @@ export async function generateText(
     throw new Error("Missing prompt");
   }
 
+  const preparedInput = await prepareTextVisualInput(input);
   const identityQuestion = isDirectIdentityQuestion(input);
   const { apiKey, baseUrl } = getProviderConfig();
   // Claude 与 Luna 共用文本 key；DeepSeek 用独立 key。
@@ -288,7 +290,7 @@ export async function generateText(
           },
           body: JSON.stringify({
             model,
-            messages: buildMessages(input, model),
+            messages: buildMessages(preparedInput, model),
             temperature: 0.7,
           }),
         });

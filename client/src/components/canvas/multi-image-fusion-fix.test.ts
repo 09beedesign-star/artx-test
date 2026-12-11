@@ -1,9 +1,57 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "fs";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
+import { assertStripKeptSource, stripSourceComments } from "../../../../shared/strip-source-comments";
 
-const CLIENT_CANVAS_PATH = "client/src/components/canvas/InfiniteCanvas.tsx";
-const CLIENT_INTENT_PATH = "client/src/lib/ai-intent.ts";
-const SERVER_IMAGE_GEN_PATH = "server/image-generation.ts";
+function readSource(relative: string) {
+  return readFileSync(new URL(`../../../../${relative}`, import.meta.url), "utf8");
+}
+const clientCanvasRaw = readSource("client/src/components/canvas/InfiniteCanvas.tsx");
+const clientIntentRaw = readSource("client/src/lib/ai-intent.ts");
+const canvasSyntax = ts.createSourceFile("InfiniteCanvas.tsx", clientCanvasRaw, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+const intentSyntax = ts.createSourceFile("ai-intent.ts", clientIntentRaw, ts.ScriptTarget.Latest, true);
+
+function uniqueNode<T extends ts.Node>(syntax: ts.SourceFile, predicate: (node: ts.Node) => node is T, label: string): T {
+  const matches: T[] = [];
+  const visit = (node: ts.Node) => { if (predicate(node)) matches.push(node); ts.forEachChild(node, visit); };
+  visit(syntax);
+  if (matches.length !== 1) throw new Error(`${label} 必须唯一，实际 ${matches.length}`);
+  return matches[0];
+}
+function functionCode(syntax: ts.SourceFile, name: string) {
+  return uniqueNode(syntax, (node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === name, name).getText(syntax);
+}
+function initializer(name: string) {
+  const node = uniqueNode(canvasSyntax, (node): node is ts.VariableDeclaration => ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name, name);
+  if (!node.initializer) throw new Error(`${name} 缺少初始化表达式`);
+  return node.initializer.getText(canvasSyntax);
+}
+function execute<T>(source: string, name: string): T {
+  const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
+  return new Function(`${code}; return ${name};`)() as T;
+}
+const resolveCode = functionCode(canvasSyntax, "resolveTargetReferenceIndex");
+const normalizeCode = functionCode(intentSyntax, "normalizeTargetImageIndex");
+const resolveTargetReferenceIndex = execute<(count: number, index?: number) => number>(resolveCode, "resolveTargetReferenceIndex");
+const normalizeTargetImageIndex = execute<(value: unknown) => number | undefined>(normalizeCode, "normalizeTargetImageIndex");
+const preferCode = initializer("preferGemForComposedReferences");
+const modelCode = initializer("referenceEditModelId");
+function selectModel(auto: boolean, images: number, available: string[], selected = "hand-picked", prefer = preferCode, model = modelCode) {
+  return execute<(auto: boolean, images: number, available: string[], selected: string) => string>(`
+    function select(assistantAutoMode, count, available, selected) {
+      const submittedImages = Array(count);
+      const availableAssistantImageModels = available.map(id => ({ id }));
+      const assistantImageModel = { id: selected };
+      const COMPOSED_REFERENCE_IMAGE_MODEL_ID = "composed-gem";
+      const DEFAULT_IMAGE_AI_MODEL_ID = "default-image";
+      const preferGemForComposedReferences = ${prefer};
+      return ${model};
+    }`, "select")(auto, images, available, selected);
+}
+function replaceOnce(source: string, old: string, replacement: string) {
+  if (source.split(old).length !== 2) throw new Error(`变异锚点不唯一：${old}`);
+  return source.replace(old, replacement);
+}
 
 /**
  * 多图融合语义理解失效的修复锁定测试。
@@ -17,48 +65,31 @@ const SERVER_IMAGE_GEN_PATH = "server/image-generation.ts";
  * 本测试锁住修复后的四个关键点，防止回退。
  */
 describe("多图融合语义理解修复", () => {
-  const clientCanvas = readFileSync(CLIENT_CANVAS_PATH, "utf-8");
-  const clientIntent = readFileSync(CLIENT_INTENT_PATH, "utf-8");
-  const serverImageGen = readFileSync(SERVER_IMAGE_GEN_PATH, "utf-8");
+  const clientCanvas = stripSourceComments(clientCanvasRaw, { syntax: canvasSyntax });
+  const clientIntent = clientIntentRaw;
+  const serverImageGen = readSource("server/image-generation.ts");
+  assertStripKeptSource(clientCanvasRaw, clientCanvas);
 
   it("底图下标由 claude 裁决，而非写死最后一张", () => {
     // resolveTargetReferenceIndex 函数接受 decision?.targetImageIndex。
     expect(clientCanvas).toContain("function resolveTargetReferenceIndex(");
     expect(clientCanvas).toContain("decidedIndex?: number");
 
-    /**
-     * 上下界都必须校验。
-     *
-     * 这条是变异测试补出来的：下面复刻版纯函数的断言不会跟着源码变，
-     * 把源码里的 `zeroBased >= referenceCount` 删掉时测试依然全绿 ——
-     * 越界下标会让 assistantImages[i] 取到 undefined，
-     * 紧接着 targetReference.src 直接抛 TypeError，整次生成失败。
-     * 所以源码里这半个条件必须单独锁住。
-     */
-    expect(clientCanvas).toContain(
-      "if (zeroBased < 0 || zeroBased >= referenceCount) return fallback;"
-    );
-    expect(clientCanvas).toContain(
-      "if (!decidedIndex || !Number.isInteger(decidedIndex)) return fallback;"
-    );
+    // 执行 AST 提取的真实实现，不再用旧 fallback 复刻替身。
+    expect(resolveTargetReferenceIndex(2, 1)).toBe(0);
+    expect(resolveTargetReferenceIndex(2, 2)).toBe(1);
+    for (const index of [undefined, 0, -1, 3, 1.5, NaN]) {
+      expect(() => resolveTargetReferenceIndex(2, index)).toThrow("未能确认要编辑的底图");
+    }
 
     // 无 skill 分支调用它并传入 decision?.targetImageIndex。
     expect(clientCanvas).toContain(
       "resolveTargetReferenceIndex(\n              assistantImages.length,\n              decision?.targetImageIndex\n            )"
     );
 
-    /**
-     * 防回退：写死取最后一张的写法只允许剩 1 处 —— skill 路径。
-     *
-     * skill 路径不参与本次修复：它的底图由 skill 自身语义确定
-     * （image_edit 类 skill 常常只有 1 张图，此时首尾同一张，无歧义），
-     * 硬改反而会破坏既有能力。所以这里不是 not.toContain，而是锁定次数：
-     * 一旦无 skill 分支被改回去，次数会变成 2，本条立刻报警。
-     */
-    const hardcodedLastImageUsages = clientCanvas.split(
-      "assistantImages[assistantImages.length - 1]"
-    ).length - 1;
-    expect(hardcodedLastImageUsages).toBe(1);
+    // skill 编辑路径也必须采用裁决，不再保留最后一张兜底。
+    expect(clientCanvas).not.toContain("assistantImages[assistantImages.length - 1]");
+    expect(clientCanvas).toContain("resolveTargetReferenceIndex(assistantImages.length, skillReferenceDecision?.targetImageIndex)");
 
     // 防回退：不再用 slice(0, -1) 剔除最后一张。
     expect(clientCanvas).toContain(
@@ -77,7 +108,12 @@ describe("多图融合语义理解修复", () => {
 
     // 清洗函数确保值 >= 1 且是整数，否则丢弃。
     expect(clientIntent).toContain("function normalizeTargetImageIndex(");
-    expect(clientIntent).toContain("return rounded >= 1 ? rounded : undefined");
+    for (const value of [1, 2, "2", Number.MAX_SAFE_INTEGER]) {
+      expect(normalizeTargetImageIndex(value)).toBe(Number(value));
+    }
+    for (const value of [undefined, null, "", 0, -1, 1.5, "1.5", NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(normalizeTargetImageIndex(value)).toBeUndefined();
+    }
   });
 
   it("提示词告知模型必须返回 targetImageIndex（≥2 图时）", () => {
@@ -110,21 +146,31 @@ describe("多图融合语义理解修复", () => {
   });
 
   it("多图融合场景改用 gem（auto 模式下）", () => {
-    // preferGemForComposedReferences 不再排除 shouldEditTargetReference。
-    expect(clientCanvas).toContain(
-      "多图融合（shouldEditTargetReference）同样纳入"
-    );
-    expect(clientCanvas).toContain(
-      "const preferGemForComposedReferences =\n          assistantAutoMode &&\n          submittedImages.length > 0"
-    );
+    expect(selectModel(true, 2, ["composed-gem"])).toBe("composed-gem");
+    expect(selectModel(true, 2, [])).toBe("default-image");
+    expect(selectModel(true, 0, ["composed-gem"])).toBe("default-image");
+    expect(selectModel(false, 2, ["composed-gem"])).toBe("hand-picked");
+    expect(selectModel(false, 2, [], "other-model")).toBe("other-model");
 
-    // 定义了统一的 referenceEditModelId，三处复用。
-    expect(clientCanvas).toContain(
-      "const referenceEditModelId = preferGemForComposedReferences\n          ? COMPOSED_REFERENCE_IMAGE_MODEL_ID\n          : DEFAULT_IMAGE_AI_MODEL_ID;"
-    );
-
-    // payload.model、backgroundTaskInput.model、editImageWithPrompt 调用全部用它。
-    expect(clientCanvas).toContain("model: referenceEditModelId");
+    const payload = initializer("basePayload");
+    const syntax = ts.createSourceFile("payload.ts", `const payload = ${payload};`, ts.ScriptTarget.Latest, true);
+    const models: string[] = [];
+    const visit = (node: ts.Node) => {
+      if (ts.isPropertyAssignment(node) && node.name.getText(syntax) === "model") models.push(node.initializer.getText(syntax));
+      ts.forEachChild(node, visit);
+    };
+    visit(syntax);
+    expect(models).toHaveLength(2);
+    expect(models[0]).toMatch(/^shouldEditTargetReference\s*\? referenceEditModelId\s*:/);
+    expect(models[1]).toBe("referenceEditModelId");
+    const calls: ts.CallExpression[] = [];
+    const collect = (node: ts.Node) => {
+      if (ts.isCallExpression(node) && node.expression.getText(canvasSyntax) === "editImageWithPrompt" &&
+          node.arguments[0]?.getText(canvasSyntax).includes("model: referenceEditModelId")) calls.push(node);
+      ts.forEachChild(node, collect);
+    };
+    collect(canvasSyntax);
+    expect(calls).toHaveLength(1);
   });
 
   it("VOD 模型在 image_edit 直接走参考图生成路径", () => {
@@ -141,30 +187,8 @@ describe("多图融合语义理解修复", () => {
   });
 });
 
-/**
- * resolveTargetReferenceIndex 的真实行为测试。
- *
- * 上面那组是源码文本断言，只能证明「代码长这样」，证明不了「算得对」。
- * InfiniteCanvas.tsx 是两万余行的组件文件、导入大量浏览器侧依赖，
- * 在单测里整体 import 代价过高且容易被无关模块拖垮，
- * 所以这里按同一份实现复刻一份纯函数来锁行为契约；
- * 上面的文本断言负责保证两边不会各自漂移。
- */
-function resolveTargetReferenceIndex(
-  referenceCount: number,
-  decidedIndex?: number
-) {
-  const fallback = referenceCount - 1;
-  if (!decidedIndex || !Number.isInteger(decidedIndex)) return fallback;
-  const zeroBased = decidedIndex - 1;
-  if (zeroBased < 0 || zeroBased >= referenceCount) return fallback;
-  return zeroBased;
-}
-
 describe("resolveTargetReferenceIndex 的取值契约", () => {
   it("采纳模型裁决：脚在第 1 张时应选中第 1 张作底图", () => {
-    // 这正是用户 bug 的场景：assistantImages = [脚, 红鞋]，
-    // claude 判定底图是脚（编号 1），应返回下标 0 而不是 1。
     expect(resolveTargetReferenceIndex(2, 1)).toBe(0);
   });
 
@@ -173,17 +197,50 @@ describe("resolveTargetReferenceIndex 的取值契约", () => {
     expect(resolveTargetReferenceIndex(3, 3)).toBe(2);
   });
 
-  it("裁决缺失时回退到最后一张，与改动前行为一致", () => {
-    // 这条保证「裁决链路失效时最多退回原状，不会更糟」。
-    expect(resolveTargetReferenceIndex(2, undefined)).toBe(1);
-    expect(resolveTargetReferenceIndex(3)).toBe(2);
+  it("只有单图允许缺省编号，多图缺失必须拒绝", () => {
+    expect(resolveTargetReferenceIndex(1)).toBe(0);
+    expect(() => resolveTargetReferenceIndex(2)).toThrow("未能确认要编辑的底图");
+    expect(() => resolveTargetReferenceIndex(3)).toThrow("未能确认要编辑的底图");
   });
 
-  it("裁决越界或非法时同样回退，不会抛错也不会返回负下标", () => {
-    expect(resolveTargetReferenceIndex(2, 0)).toBe(1);
-    expect(resolveTargetReferenceIndex(2, -5)).toBe(1);
-    expect(resolveTargetReferenceIndex(2, 99)).toBe(1);
-    expect(resolveTargetReferenceIndex(2, 1.5)).toBe(1);
-    expect(resolveTargetReferenceIndex(2, NaN)).toBe(1);
+  it("裁决越界或非法必须抛错，不能猜测最后一张", () => {
+    for (const value of [0, -5, 99, 1.5, NaN, Infinity, "1", null]) {
+      expect(() => resolveTargetReferenceIndex(2, value as number)).toThrow("未能确认要编辑的底图");
+    }
+  });
+});
+
+describe("重锚断言的内存反向变异", () => {
+  it("多图缺失改回最后一张 fallback 会被缺失编号断言抓红", () => {
+    const mutated = replaceOnce(resolveCode, "throw new Error(", "return referenceCount - 1; throw new Error(");
+    const resolve = execute<typeof resolveTargetReferenceIndex>(mutated, "resolveTargetReferenceIndex");
+    expect(() => expect(() => resolve(2)).toThrow("未能确认要编辑的底图")).toThrow();
+  });
+
+  it.each([
+    ["下界", "decidedIndex! < 1", "false", 0],
+    ["上界", "decidedIndex! > referenceCount", "false", 99],
+    ["整数", "!Number.isInteger(decidedIndex)", "false", 1.5],
+  ] as const)("删除%s校验会被对应非法编号断言抓红", (_, old, replacement, value) => {
+    const resolve = execute<typeof resolveTargetReferenceIndex>(replaceOnce(resolveCode, old, replacement), "resolveTargetReferenceIndex");
+    expect(() => expect(() => resolve(2, value)).toThrow("未能确认要编辑的底图")).toThrow();
+  });
+
+  it.each([
+    ["四舍五入", "Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined", "parsed >= 1 ? Math.round(parsed) : undefined", 1.5],
+    ["安全整数", "Number.isSafeInteger(parsed)", "Number.isInteger(parsed)", Number.MAX_SAFE_INTEGER + 1],
+  ] as const)("退回%s会被正安全整数断言抓红", (_, old, replacement, value) => {
+    const normalize = execute<typeof normalizeTargetImageIndex>(replaceOnce(normalizeCode, old, replacement), "normalizeTargetImageIndex");
+    expect(() => expect(normalize(value)).toBeUndefined()).toThrow();
+  });
+
+  it("删掉保手选分支会被手选模型断言抓红", () => {
+    const model = replaceOnce(modelCode, "assistantImageModel.id", "DEFAULT_IMAGE_AI_MODEL_ID");
+    expect(() => expect(selectModel(false, 2, ["composed-gem"], "hand-picked", preferCode, model)).toBe("hand-picked")).toThrow();
+  });
+
+  it("删掉 Auto 限定会被保手选断言抓红", () => {
+    const prefer = replaceOnce(preferCode, "assistantAutoMode &&", "true &&");
+    expect(() => expect(selectModel(false, 2, ["composed-gem"], "hand-picked", prefer)).toBe("hand-picked")).toThrow();
   });
 });

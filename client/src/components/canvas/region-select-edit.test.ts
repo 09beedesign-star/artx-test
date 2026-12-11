@@ -317,19 +317,17 @@ describe("需求 ④：标签 + 正文共同构成语义提示，走局部编辑
     const code = stripComments(submit);
     expect(code).toContain("buildRegionEditPromptPrefix(regionRect)");
     expect(code, "正文部分必须原样带进去").toContain(
-      "具体修改要求：${optimizedText}"
+      "userPrompt: payload.prompt"
     );
   });
 
-  it("⚠️ 约束必须加在 callLLM 增强之后（加在之前会被增强洗掉，且零报错）", () => {
+  it("原文和选区约束必须在占位之前构成最终提示词，不经过自由增强", () => {
     const code = stripComments(submit);
-    const optimizeAt = code.indexOf("optimizedText");
-    const prefixAt = code.indexOf("buildRegionEditPromptPrefix");
-    expect(optimizeAt, "optimizedText 锚点失效").toBeGreaterThan(-1);
-    expect(
-      prefixAt,
-      "约束前缀必须出现在 optimizedText 之后 —— 记忆里的 cb247da：提示词增强会把「保持/不要改变 X」这类否定约束洗掉"
-    ).toBeGreaterThan(optimizeAt);
+    const prefixAt = code.indexOf("buildRegionEditPromptPrefix(regionRect)");
+    expect(prefixAt).toBeGreaterThan(-1);
+    expect(code.indexOf("dispatchImageGenerationTask(")).toBeGreaterThan(prefixAt);
+    expect(code).not.toContain("optimizedText");
+    expect(code).not.toContain("optimizeImageEditPromptWithFallback(");
   });
 });
 

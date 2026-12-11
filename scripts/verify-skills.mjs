@@ -161,8 +161,8 @@ for (const removed of removedIds) {
 
 const orchestrator = read(orchestratorPath);
 const requiredOrchestratorSnippets = [
-  "input.skillId ? await getSkill(input.skillId) : await matchSkill(capability, input.prompt)",
-  "buildPrompt(input, brandKitToPrompt(brandKit), skill?.prompt)",
+  "input.skillId ? await getSkill(input.skillId)\n      : allowImplicitContext ? await matchSkill(capability, input.prompt) : undefined",
+  "buildPrompt(allowImplicitContext ? input : { ...input, userMemory: undefined }, brandKitToPrompt(brandKit), skill?.prompt)",
   "skillPrompt ? `能力说明：\\n${skillPrompt}` : \"\"",
   "skill: skill?.id",
 ];

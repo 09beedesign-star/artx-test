@@ -13,6 +13,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import "./env";
 import { AIOrchestrator, inferAiCapability } from "./ai-orchestrator";
+import { usesExplicitVisualContent } from "./visual-content-policy";
 import { resolveBackgroundImageTaskCapability } from "./background-image-capability";
 import { createBrandKit, deleteBrandKit, getBrandKit, listBrandKits, parseBrandKitFromImage } from "./brand-kit";
 import { getWorkspaceSyncDocument, mergeWorkspaceSyncDocument } from "./workspace-sync-store";
@@ -858,10 +859,13 @@ function requestedUserMemoryContext(input: unknown): string | undefined {
  */
 async function withUserMemory<T extends Record<string, unknown>>(
   user: SessionUser,
-  body: T
+  body: T,
+  capability?: string,
 ): Promise<T & { userMemory?: string }> {
   // 客户端传什么都不作数，先剥掉。
   const { userMemory: _ignored, ...rest } = (body || {}) as Record<string, unknown>;
+  // Skip before reading/charging memory: visual content must only use this request's sources.
+  if (usesExplicitVisualContent(rest, capability)) return rest as T;
   try {
     const memory = await getUserMemoryDocument(user.id);
     const scope = readMemoryScope(body);
@@ -1230,7 +1234,7 @@ async function handleTrackedAiRequest<T>(
      * ⚠️ 记忆走独立字段，**不影响分辨率档位**（尺寸意图只读用户原话）。
      */
     if (req.body && typeof req.body === "object") {
-      req.body = await withUserMemory(user, req.body as Record<string, unknown>);
+      req.body = await withUserMemory(user, req.body as Record<string, unknown>, tracking.capabilityKey);
     }
     reservation = await reserveAiRouteUsage({ user, tracking, request: req.body, taskId: trace.taskId });
     providerStarted = true;
@@ -1899,7 +1903,7 @@ async function startServer() {
       // 与 handleTrackedAiRequest / orchestrate 同口径：先注入记忆再报价，
       // 否则这条后台出图路线既不带记忆、也不收附加费（多出口事故族）。
       if (req.body && typeof req.body === "object") {
-        req.body = await withUserMemory(user, req.body as Record<string, unknown>);
+        req.body = await withUserMemory(user, req.body as Record<string, unknown>, preflightTracking.capabilityKey);
       }
       reservation = await reserveAiRouteUsage({ user, tracking: preflightTracking, request: req.body, taskId });
     } catch (error) {
@@ -2319,7 +2323,7 @@ async function startServer() {
        * 且零报错 —— 正是「同一份逻辑的多个出口」这个踩过十四次的坑。
        */
       if (req.body && typeof req.body === "object") {
-        req.body = await withUserMemory(user, req.body as Record<string, unknown>);
+        req.body = await withUserMemory(user, req.body as Record<string, unknown>, preflightTracking.capabilityKey);
       }
       reservation = await reserveAiRouteUsage({ user, tracking: preflightTracking, request: req.body, taskId: trace.taskId });
       providerStarted = true;
@@ -3024,7 +3028,7 @@ async function startServer() {
               prompt: args.prompt,
               ...(typeof args.projectId === "string" && args.projectId.trim() ? { projectId: args.projectId } : {}),
             };
-            const bodyWithMemory = await withUserMemory(user, mcpBody);
+            const bodyWithMemory = await withUserMemory(user, mcpBody, "text_to_image");
             reservation = await reserveAiRouteUsage({
               user,
               tracking,

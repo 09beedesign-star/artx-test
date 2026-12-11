@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import ts from "typescript";
 import {
   assertStripKeptSource,
   stripSourceComments,
@@ -105,14 +106,37 @@ describe("stripSourceComments", () => {
     expect(loose).not.toContain("const KEEP_ME = focusCanvasCenter(center);");
   });
 
-  // 真实的 JSX 注释一定是 `{/*` 紧邻的（Prettier 也这么格式化），
-  // 换行的那种不是 JSX 注释，是代码块 + JSDoc，见上一条用例。
+  it.each(["默认", "语法树"] as const)("%s路径保全原始 catch 块并剥除真实 JSX 注释", mode => {
+    const source = [
+      "try { transaction?.abort(); } catch { /* 事务可能已经结束。 */ }",
+      "const keep = 1;",
+      "const view = <div>{/* 真正的 JSX 注释 */}<span>{keep}</span></div>;",
+    ].join("\n");
+    const syntax = ts.createSourceFile("catch.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const stripped = stripSourceComments(source, mode === "语法树" ? { syntax } : undefined);
+    const printer = ts.createPrinter({ removeComments: true });
+    const print = (text: string) => printer.printFile(ts.createSourceFile("catch.tsx", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX));
+    expect(print(stripped)).toBe(print(source));
+    expect(stripped).toMatch(/catch\s*\{/);
+    expect(stripped).toContain("const keep = 1;");
+    expect(stripped).toContain("<span>{keep}</span>");
+    expect(stripped).not.toContain("真正的 JSX 注释");
+    expect(stripped).not.toContain("{}");
+    assertStripKeptSource(source, stripped);
+
+    const legacy = source.replace(/\{[ \t]*\/\*[\s\S]*?\*\/[ \t]*\}/g, "");
+    expect(print(legacy)).not.toBe(print(source));
+    expect(legacy).not.toMatch(/catch\s*\{/);
+  });
+
   it("removes multi-line jsx comments", () => {
     const source = [
+      "const view = <div>",
       "  {/*",
       "    多行说明，里面提到 85,000",
       "  */}",
-      "  const keep = 1;",
+      "</div>;",
+      "const keep = 1;",
     ].join("\n");
     const stripped = stripSourceComments(source);
     expect(stripped).not.toContain("85,000");

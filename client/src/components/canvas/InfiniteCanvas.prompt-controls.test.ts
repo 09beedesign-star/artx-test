@@ -363,7 +363,7 @@ describe("InfiniteCanvas prompt controls", () => {
       /ratio:\s*shouldEditTargetReference[\s\S]{0,80}?skillEditAspectLock\.ratio[\s\S]{0,60}?:\s*promptSizeDecision\.ratio/
     );
     const skillPromptSizeDecisionBlock = code.match(
-      /const promptSizeDecision = resolveOutputSizeFromPromptAndSelector\(\{[\s\S]{1,400}?\}\);/
+      /const \{ outputPlan: skillOutputPlan, sizeDecision: promptSizeDecision \} = resolveAssistantConversationExecution\(\{[\s\S]{1,800}?\}\);/
     )?.[0];
     expect(skillPromptSizeDecisionBlock).toBeTruthy();
     // 自检：块被截断（比如正则收尾错位）时长度会异常小，恒绿就无从谈起。
@@ -375,11 +375,18 @@ describe("InfiniteCanvas prompt controls", () => {
     // 反向断言：不许退回「无条件 skillRatio」的老写法（那样提示词尺寸会被无视）。
     expect(code).not.toMatch(/ratio:\s*skillRatio\s*,/);
     expect(source.match(/count: requestedImageCount/g)).toHaveLength(2);
+    // 技能仍按批量 requestedImageCount 校验；普通助手按当前单图子任务的数量校验。
     expect(
       source.match(
         /getValidGeneratedImages\(\s*result\.images,\s*requestedImageCount/g
       )
-    ).toHaveLength(2);
+    ).toHaveLength(1);
+    expect(
+      source.match(
+        /getValidGeneratedImages\(\s*result\.images,\s*taskExpectedCount/g
+      )
+    ).toHaveLength(1);
+    expect(source.match(/const taskExpectedCount = payload\.count \|\| 1;/g)).toHaveLength(1);
     expect(source).toContain("{ length: requestedCount }");
     expect(source).toContain("generationIndex: index");
   });
@@ -1074,7 +1081,18 @@ describe("InfiniteCanvas prompt controls", () => {
     const intentSource = readFileSync(resolve(__dirname, "../../lib/ai-intent.ts"), "utf-8");
 
     expect(source).toContain('const isAutoMode = selectedGenerationModel === "auto";');
-    expect(source).toContain("allowReferenceSearch: true");
+    const routeStart = source.indexOf('module: "bottom-global-prompt-router"');
+    expect(routeStart).toBeGreaterThan(-1);
+    const routeEnd = source.indexOf("forceModelDecision:", routeStart);
+    expect(routeEnd).toBeGreaterThan(routeStart);
+    const routeOptions = source.slice(routeStart, routeEnd);
+    const assertAutoSearch = (options: string) => {
+      expect(options.match(/allowReferenceSearch:\s*isAutoMode,/g)).toHaveLength(1);
+    };
+    assertAutoSearch(routeOptions);
+    // 手选图片模型不能被参考搜索劫持；移除此接线或强制关闭必须被检测。
+    expect(() => assertAutoSearch(routeOptions.replace("allowReferenceSearch: isAutoMode,", "allowReferenceSearch: false,"))).toThrow();
+    expect(() => assertAutoSearch(routeOptions.replace("allowReferenceSearch: isAutoMode,", ""))).toThrow();
     expect(source).toContain('decision.mode === "reference_search"');
     expect(source).toContain('new CustomEvent("canvas-reference-search-results"');
     expect(source).toContain('window.addEventListener("canvas-reference-search-results", handler)');
@@ -1227,9 +1245,8 @@ describe("InfiniteCanvas prompt controls", () => {
      * 服务端必须真正把 VOD 精确蒙版交给模型，并关闭服务端 prompt 增强。
      *
      * 这两条是 2026-09-13 评估即梦时踩出来的坑，缺任一条评估结论都会被污染：
-     * - 蒙版：generateImages 是按参考图的 title 识别蒙版的，title 不叫
-     *   "annotation mask" 就不会被当作 mask 下发（日志里 hasMask: false），
-     *   模型只能靠橙色引导图去猜可改范围。
+     * - 蒙版：通过独立 maskDataUrl 字段下发，不再按参考图标题猜测用途；
+     *   缺失该字段时，模型只能靠橙色引导图去猜可改范围。
      * - 增强：提示词里带着「必须逐字渲染这段文案」的精确指令，
      *   服务端增强会把它整体改写，表现就是漏字、错字、自行改写文案。
      *
@@ -1238,8 +1255,18 @@ describe("InfiniteCanvas prompt controls", () => {
      *    导致「局部重绘完全没基于原图」）。断言相应改为验语义而非验字面：
      *    只要求「关掉」，不再写死某一种表达式。
      */
-    expect(serverSource).toContain('title: "annotation mask"');
-    expect(serverSource).toContain("textEditVodMaskDataUrl");
+    const serverCode = stripComments(serverSource);
+    assertStripKeptSource(serverSource, serverCode);
+    const referenceEditAnchor = "const editViaReferenceGeneration = async () => {";
+    expect(serverCode.split(referenceEditAnchor)).toHaveLength(2);
+    const requestStart = serverCode.indexOf("const result = await generateImages({", serverCode.indexOf(referenceEditAnchor));
+    expect(requestStart).toBeGreaterThan(-1);
+    const requestEnd = serverCode.indexOf("\n        });", requestStart);
+    expect(requestEnd).toBeGreaterThan(requestStart);
+    const referenceEditRequest = serverCode.slice(requestStart, requestEnd);
+    expect(referenceEditRequest.length).toBeGreaterThan(400);
+    expect(referenceEditRequest.length).toBeLessThan(4000);
+    expect(referenceEditRequest).toContain("maskDataUrl: textEditVodMaskDataUrl || undefined,");
     expect(serverSource).toContain("enhancePrompt: false");
     expect(
       serverSource,

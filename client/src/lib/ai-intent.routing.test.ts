@@ -443,6 +443,53 @@ describe("动作边界与回退保护", () => {
   });
 });
 
+describe.each(["home-prompt-canvas-router", "bottom-global-prompt-router"])("%s 单图引用的严格规划", module => {
+  const prompt = "把这张图的背景换成海边";
+  const reference = { src: "data:image/png;base64,AAAA", title: "原图" };
+  const imagePrompt = "保留原图主体和原有构图，仅将背景替换为海边";
+  const input = { module, prompt, referencedAssets: [reference], forceModelDecision: true };
+
+  it.each(["当前引用", "历史图片"])("%s 经真实路由验证后带上消费门禁要求的标记", async source => {
+    callLLM.mockResolvedValue({ text: JSON.stringify({ mode: "image", imagePrompt }) });
+    const decision = await routeCreativeIntent(source === "当前引用" ? input : {
+      ...input,
+      referencedAssets: [],
+      recentMessages: [{ role: "assistant", content: "已生成", images: [reference] }],
+    });
+    expect(decision).toMatchObject({ mode: "image", imagePrompt, modelImagePromptValidated: true });
+    expect(decision.batchPlan).toBeUndefined();
+    expect(callLLM).toHaveBeenCalledOnce();
+    expect(callLLM.mock.calls[0][0].images).toEqual([reference]);
+  });
+
+  it.each([undefined, "", "   ", 42, null, prompt])("引用图的无效画面描述 %s 不得回退用户原句", async imagePrompt => {
+    callLLM.mockResolvedValue({ text: JSON.stringify({ mode: "image", imagePrompt }) });
+    await expect(routeCreativeIntent(input)).rejects.toThrow(/有效画面描述/);
+    expect(callLLM).toHaveBeenCalledOnce();
+  });
+
+  it.each(["garbled", "{}", '{"mode":"bad"}'])("非结构响应 %s 不得绕过严格校验", async text => {
+    callLLM.mockResolvedValue({ text });
+    await expect(routeCreativeIntent(input)).rejects.toThrow(/格式无效/);
+    expect(callLLM).toHaveBeenCalledOnce();
+  });
+
+  it("模型切换话术保持文字，不得兜底为未经验证的生图", async () => {
+    callLLM.mockResolvedValue({ text: JSON.stringify({ mode: "text", reply: "请切换到图片模型" }) });
+    const decision = await routeCreativeIntent(input);
+    expect(decision.mode).toBe("text");
+    expect(decision.imagePrompt).toBeUndefined();
+    expect(decision.modelImagePromptValidated).toBeUndefined();
+  });
+
+  it("无引用的单图入口仍兼容原有回退，不伪造引用验证标记", async () => {
+    callLLM.mockResolvedValue({ text: '{"mode":"image"}' });
+    const decision = await routeCreativeIntent({ ...input, referencedAssets: [] });
+    expect(decision).toMatchObject({ mode: "image", imagePrompt: prompt });
+    expect(decision.modelImagePromptValidated).toBeUndefined();
+  });
+});
+
 describe("交给大模型时的提示词约束", () => {
   it("必须告诉模型「看动作诉求而不是名词」，并在不确定时倾向文字", async () => {
     await route("帮我分析一下这张海报，然后帮我重新画一张");

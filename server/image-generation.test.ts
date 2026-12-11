@@ -1673,7 +1673,7 @@ describe("generated image source normalization", () => {
  *
  * 这里锁三条**契约** —— 任一条被改都会静默劣化擦除质量，所以必须显式失败：
  *   1. 通道顺序：textured → 即梦第一；flat/smooth → 不放即梦（那里生成式补全是负收益）；
- *   2. VOD 调用契约：固定 vod-jimeng、蒙版 title="annotation mask"、关闭 prompt 增强；
+ *   2. VOD 调用契约：固定 vod-jimeng、显式 maskDataUrl、关闭 prompt 增强；
  *   3. 蒙版外回贴：VOD 是参考图生成，不回贴会把「整图重绘」当成擦除结果。
  */
 describe("text_edit 擦除通道：即梦背景修复", () => {
@@ -1776,13 +1776,11 @@ describe("text_edit 擦除通道：即梦背景修复", () => {
     // 上面两条正是把整个顺序收进分支后的形态，任一被改回硬编码首位都会失败。
   });
 
-  it("按 VOD mask 契约调用：固定 vod-jimeng、蒙版 title 正确、关闭 prompt 增强", async () => {
+  it("按 VOD mask 契约调用：固定 vod-jimeng、显式蒙版、关闭 prompt 增强", async () => {
     const block = await jimengChannelBlock();
     expect(block).toContain('model: "vod-jimeng"');
-    // generateImages 是按参考图的 title 认蒙版的（tryVodGeneration 里
-    // find(image => image.title === "annotation mask")）。改名会让 VOD 侧
-    // hasMask 恒为 false，模型从「被硬约束在蒙版内」退化成「靠猜」，会改到画面其他位置。
-    expect(block).toContain('title: "annotation mask"');
+    // 蒙版传输由 image-reference-strict.behavior.test.ts 的真实函数离线测试验证。
+    expect(block).toContain("maskDataUrl: eraseMaskDataUrl,");
     // 未配 VOD 凭证必须静默让位，不能抛错打断整条擦除链。
     expect(block).toContain("if (!isVodAigcConfigured()) return null;");
     // 擦字是纯指令任务，服务端 prompt 增强会把「不得写字 / 蒙版外必须原样」稀释掉。

@@ -34,7 +34,8 @@
  * 剥离源码中的注释，用于「读源码文本做断言」的测试。
  *
  * 规则：
- * 1. JSX 注释 `{/* ... *​/}` 剥离。它的行首是 `{` 而不是 `/*`，
+ * 1. 由 TSX 语法树确认的 JSX 空表达式注释 `{/* ... *​/}` 剥离，不能误删 catch 块。
+ *    它的行首是 `{` 而不是 `/*`，
  *    只按行首 `/*` 匹配会整段漏掉 —— 实测后果是
  *    CreditsGuidePage 里写在 JSX 注释中的示例数字 85,000
  *    被当成「硬编码」，把一条本来正确的实现判成了违规（假阳性）。
@@ -52,9 +53,44 @@
  * 📌 这和本文件开头记的 "image/*" 是同一类错误：**正则的胃口比意图大**。
  *    而且吃错了不报错，只是让断言安静地失效。
  */
-export function stripSourceComments(source: string): string {
+import ts from "typescript";
+
+export function stripSourceComments(source: string, options?: { syntax: ts.SourceFile }): string {
+  if (options) {
+    if (options.syntax.text !== source) throw new Error("剥注释语法树与源码不一致");
+    const ranges = new Map<number, ts.TextRange & { jsx?: boolean }>();
+    const visit = (node: ts.Node) => {
+      if (ts.isJsxExpression(node) && !node.expression) {
+        const pos = node.getStart(options.syntax);
+        ranges.set(pos, { pos, end: node.end, jsx: true });
+        return;
+      }
+      for (const range of [
+        ...(ts.getLeadingCommentRanges(source, node.pos) ?? []),
+        ...(ts.getTrailingCommentRanges(source, node.end) ?? []),
+      ]) ranges.set(range.pos, range);
+      node.getChildren(options.syntax).forEach(visit);
+    };
+    visit(options.syntax);
+    let result = source;
+    for (const range of Array.from(ranges.values()).sort((a, b) => b.pos - a.pos)) {
+      // JSX 注释外壳必须一起移除；留空格会新增 JSX 文本节点，改变原程序。
+      const replacement = range.jsx ? "" : source.slice(range.pos, range.end).replace(/[^\r\n]/g, " ");
+      result = result.slice(0, range.pos) + replacement + result.slice(range.end);
+    }
+    return result;
+  }
+  const jsxComments = new Set<number>();
+  if (/\{[ \t]*\/\*/.test(source)) {
+    const syntax = ts.createSourceFile("source.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const visit = (node: ts.Node) => {
+      if (ts.isJsxExpression(node) && !node.expression) jsxComments.add(node.getStart(syntax));
+      ts.forEachChild(node, visit);
+    };
+    visit(syntax);
+  }
   return source
-    .replace(/\{[ \t]*\/\*[\s\S]*?\*\/[ \t]*\}/g, "")
+    .replace(/\{[ \t]*\/\*[\s\S]*?\*\/[ \t]*\}/g, (match, offset: number) => jsxComments.has(offset) ? "" : match)
     .replace(/^[ \t]*\/\*[\s\S]*?\*\/[ \t]*\n?/gm, "")
     .replace(/(^|[^:])\/\/.*$/gm, "$1");
 }

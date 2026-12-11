@@ -657,6 +657,15 @@ export async function searchReferenceImages({
   return { images };
 }
 
+function assertImageReferences(referencesEnabled: boolean, images: Array<{ src: string; title?: string }>) {
+  if (referencesEnabled && images.length === 0) {
+    throw new Error("已启用参考素材，但没有可用图片；请重新选择或上传，不能无参考生成。");
+  }
+  if (images.some(image => !image || typeof image.src !== "string" || !image.src.trim())) {
+    throw new Error("引用图片不完整，请重新选择或上传后再生成。");
+  }
+}
+
 export async function generateImages({
   prompt,
   model = DEFAULT_IMAGE_MODEL_ID,
@@ -724,11 +733,8 @@ export async function generateImages({
   const resolvedRatio = resolveImageRatio(ratio);
   targetWidth = frameTarget?.width ?? targetWidth;
   targetHeight = frameTarget?.height ?? targetHeight;
-  const promptWithContext = [
-    style ? `风格：${style}` : "",
-    referencesEnabled ? "参考当前画布和已引用素材进行生成。" : "",
-    prompt,
-  ].filter(Boolean).join("\n");
+  assertImageReferences(referencesEnabled, referencedAssets);
+  const promptWithContext = prompt;
   if (signal?.aborted) throw createAiAbortError();
   if (generationId) {
     await startBackgroundImageGeneration({
@@ -767,6 +773,7 @@ export async function generateImages({
     count,
     style,
     images: referencedAssets,
+    referencesEnabled,
     skillId,
     targetWidth,
     targetHeight,
@@ -930,11 +937,8 @@ export async function startBackgroundImageGeneration({
   frameTarget = normalizeFrameGenerationTarget(frameTarget);
   targetWidth = frameTarget?.width ?? targetWidth;
   targetHeight = frameTarget?.height ?? targetHeight;
-  const promptWithContext = [
-    style ? `风格：${style}` : "",
-    referencesEnabled ? "参考当前画布和已引用素材进行生成。" : "",
-    prompt,
-  ].filter(Boolean).join("\n");
+  assertImageReferences(referencesEnabled, referencedAssets);
+  const promptWithContext = prompt;
   return startImageGenerationTask({
     taskId,
     parentTaskId,
@@ -948,6 +952,7 @@ export async function startBackgroundImageGeneration({
     count,
     style,
     images: referencedAssets,
+    referencesEnabled,
     skillId,
     targetWidth,
     targetHeight,

@@ -3,9 +3,11 @@ import { editImageWithPrompt, eraseImageObjects, expandImageWithVodKling, genera
 import { DEFAULT_IMAGE_EXPANSION_PROMPT } from "../shared/image-expansion";
 import { normalizeFrameGenerationTarget, resolveFrameGenerationRatio, type FrameGenerationTarget } from "../shared/canvas-frame-generation";
 import { isSelectableTextModelId } from "../shared/text-models";
-import { generateText } from "./text-generation";
+import { generateText, type TextMessage } from "./text-generation";
+import { prepareVisualPlanningInput } from "./image-reference-input";
 import { getSkill, matchSkill } from "./skill-registry";
 import { resolveModelRoute, type AiCapability } from "./model-router";
+import { usesExplicitVisualContent } from "./visual-content-policy";
 
 export type OrchestrateRequest = {
   intent?: string;
@@ -24,6 +26,7 @@ export type OrchestrateRequest = {
   image_url?: string;
   image_base64?: string;
   images?: Array<{ src: string; title?: string }>;
+  referencesEnabled?: boolean;
   maskSrc?: string;
   mask_url?: string;
   mask_base64?: string;
@@ -49,7 +52,7 @@ export type OrchestrateRequest = {
   right?: number;
   brandKitId?: string;
   skillId?: string;
-  messages?: Array<{ role: "system" | "user" | "assistant"; content: string }>;
+  messages?: TextMessage[];
   /** 智能文案编辑：原图 OCR 识别的文字区域（x/y/width/height/text/rotate/fontColor/fontFamily），用于确定性文字绘制 */
   textRegions?: Array<{
     x: number;
@@ -181,21 +184,37 @@ export class AIOrchestrator {
     const imageSrc = input.imageSrc || input.image_url || asDataUrl(input.image_base64);
     const images = input.images?.length ? input.images : imageSrc ? [{ src: imageSrc }] : undefined;
     const maskSrc = input.maskSrc || input.mask_url || asDataUrl(input.mask_base64);
+    if (input.referencesEnabled && !images?.length) {
+      throw new Error("已启用参考素材，但没有可用图片，不能无参考生成。");
+    }
+    if (images?.some(image => !image || typeof image.src !== "string" || !image.src.trim())) {
+      throw new Error("引用图片不完整，请重新上传，不能忽略引用继续生成。");
+    }
+    if (capability === "text_to_image" && !input.prompt?.trim()) {
+      throw new Error("图片生成需要本次提示词，不能补写默认内容。");
+    }
     const brandKit = input.brandKitId ? await getBrandKit(input.brandKitId) : undefined;
-    const skill = input.skillId ? await getSkill(input.skillId) : await matchSkill(capability, input.prompt);
-    const prompt = buildPrompt(input, brandKitToPrompt(brandKit), skill?.prompt);
+    const isTextCapability = capability === "chat" || capability === "brand_kit_parse";
+    const allowImplicitContext = isTextCapability && !usesExplicitVisualContent(input, capability);
+    const skill = input.skillId ? await getSkill(input.skillId)
+      : allowImplicitContext ? await matchSkill(capability, input.prompt) : undefined;
+    // 图片及其文本规划只使用本次请求和显式选择，不能自动补写画面内容。
+    const prompt = buildPrompt(allowImplicitContext ? input : { ...input, userMemory: undefined }, brandKitToPrompt(brandKit), skill?.prompt);
 
     if (capability === "chat" || capability === "brand_kit_parse") {
+      const visualInput = usesExplicitVisualContent(input, capability)
+        ? await prepareVisualPlanningInput({ images, messages: input.messages })
+        : { images, messages: input.messages };
       const result = await generateText({
         prompt,
-        messages: input.messages,
+        messages: visualInput.messages,
         model: route.model,
         // 原始型号无效时不能把路由默认的 Luna 当成手动选择。
         modelSelection: input.modelSelection === "manual" && isSelectableTextModelId(input.model)
           ? "manual"
           : undefined,
         module: capability,
-        images,
+        images: visualInput.images,
       });
       return {
         type: "text",
@@ -319,6 +338,7 @@ export class AIOrchestrator {
       count: input.count,
       style: input.style,
       images,
+      referencesEnabled: input.referencesEnabled,
       // ⚠️ 提示词尺寸意图（2k/4k/A4/16:9…）解析出的像素。
       // 图片编辑分支（上面 :231）早就在传这两个字段，唯独文生图这条没接 ——
       // 于是「提示词写 4K」在编辑时生效、在生成时静默失效。

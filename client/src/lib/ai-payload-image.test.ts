@@ -308,7 +308,12 @@ describe("源码断言：压缩链路的关键约束不能被改掉", () => {
 describe("源码断言：ai.ts 的收口与 413 文案", () => {
   it("压缩收口在 fetchAiJson 的发请求处，且用压缩结果而非原 body", () => {
     const code = readCode(AI_SOURCE);
-    expect(code).toContain("const payload = await compressAiRequestBody(body);");
+    // Memory scope is attached before the common compression/preservation boundary.
+    const guardedCall = "const payload = await compressAiRequestBody(withCurrentMemoryScope(body));";
+    expect(code.split(guardedCall)).toHaveLength(2);
+    expect(code).toContain(guardedCall);
+    const mutant = code.replace(guardedCall, "const payload = withCurrentMemoryScope(body);");
+    expect(() => expect(mutant).toContain(guardedCall)).toThrow();
     expect(code).toContain("body: JSON.stringify(payload),");
     // 反向断言：不能再出现直接把原 body 序列化发出去的写法
     expect(code).not.toContain("body: JSON.stringify(body),");

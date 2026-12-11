@@ -26,13 +26,13 @@ describe("记忆真的被拼进了发给上游的提示词", () => {
     expect(prompt).toContain("画一只橘猫");
   });
 
-  it("generateImages 的 buildPrompt 消费 userMemory", () => {
+  it("图片生成只使用本次原文，不从账号记忆补写画面内容", () => {
+    // 2026-12-10：用户要求提示词与显式引用为唯一内容标准；普通聊天记忆仍保留。
     const prompt = __testBuildImagePrompt({
       prompt: "白色马克杯",
       userMemory: "【用户长期设计习惯】偏好极简北欧风",
     });
-    expect(prompt).toContain("极简北欧风");
-    expect(prompt).toContain("白色马克杯");
+    expect(prompt).toBe("白色马克杯");
   });
 
   it("本次指令排在记忆之后，保证用户当次要求压过记忆", () => {

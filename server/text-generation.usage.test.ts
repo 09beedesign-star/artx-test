@@ -1,4 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { deflateSync, inflateSync } from "node:zlib";
+import sharp from "sharp";
 import {
   DEFAULT_TEXT_MODEL,
   FALLBACK_TEXT_MODEL,
@@ -553,6 +559,488 @@ describe("模型身份只回复本次实际型号", () => {
     await expect(generateText({ prompt: "你是谁", messages: [
       { role: "user", content: "你是谁" }, { role: "assistant", content: "我是 Kiro" }, { role: "user", content: "分析版式" },
     ] })).resolves.toMatchObject({ text: "正常分析正文" });
+  });
+});
+
+describe("自有上传图在候选前准备为原字节", () => {
+  let directory: string;
+  let uploads: string;
+  let png: Buffer;
+  let jpeg: Buffer;
+
+  beforeEach(async () => {
+    directory = await fs.mkdtemp(path.join(os.tmpdir(), "artx-text-visual-"));
+    uploads = path.join(directory, "uploads");
+    await fs.mkdir(path.join(uploads, "images", "用户 空格"), { recursive: true });
+    png = await sharp({ create: { width: 2, height: 3, channels: 4, background: "#ff8800" } }).png().toBuffer();
+    jpeg = await sharp({ create: { width: 3, height: 2, channels: 3, background: "#0088ff" } }).jpeg().toBuffer();
+    await fs.writeFile(path.join(uploads, "images", "用户 空格", "one.png"), png);
+    await fs.writeFile(path.join(uploads, "images", "用户 空格", "two.png"), jpeg);
+    vi.stubEnv("ARTX_UPLOADS_DIR", uploads);
+    configureTextKeys();
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+
+  const local = "/uploads/images/%E7%94%A8%E6%88%B7%20%E7%A9%BA%E6%A0%BC/one.png";
+  const data = (bytes: Buffer, mime = "image/png") => `data:${mime};base64,${bytes.toString("base64")}`;
+
+  it.each([
+    local,
+    local.replace("/uploads/", "/api/uploads/") + "?artxv=%2f#ignored",
+    `https://www.artxsd.com${local}?v=1#hash`,
+    `https://artxsd.com${local}`,
+    `https://backstage.artxsd.com/api${local}`,
+  ])("可信自有地址 %s 直接读取本地，MIME 与 SHA256 等于原文件", async src => {
+    const { calls, body } = setupFetch();
+    const generateText = await loadGenerateText();
+    await generateText({ prompt: "识别", images: [{ src, title: "图1" }] });
+    expect(calls).toHaveLength(1);
+    const url = body(calls[0]).messages[2].content[1].image_url.url;
+    expect(url).toBe(data(png));
+    expect(createHash("sha256").update(Buffer.from(url.split(",")[1], "base64")).digest("hex"))
+      .toBe(createHash("sha256").update(png).digest("hex"));
+  });
+
+  it("三处图片按原顺序/角色/标题准备一次，全部候选共用且文件后续变化不重读", async () => {
+    let changed = false;
+    const { calls, body, models } = setupFetch(async (_url, _init, model) => {
+      if (!changed) {
+        changed = true;
+        await fs.unlink(path.join(uploads, "images", "用户 空格", "one.png"));
+        await fs.unlink(path.join(uploads, "images", "用户 空格", "two.png"));
+      }
+      return model === D ? respond() : fail();
+    });
+    const generateText = await loadGenerateText();
+    const second = local.replace("one.png", "two.png");
+    const input = {
+      images: [{ src: local, title: "当前图1" }, { src: second, title: "当前图2" }],
+      messages: [
+        { role: "assistant" as const, content: [
+          { type: "text" as const, text: "历史图1" },
+          { type: "image_url" as const, image_url: { url: `/api${local}` } },
+          { type: "text" as const, text: "历史图2" },
+          { type: "image_url" as const, image_url: { url: second } },
+        ], images: [{ src: local, title: "历史图3" }] },
+        { role: "user" as const, content: "对比图1与图2", images: [{ src: second, title: "历史图4" }] },
+      ],
+    };
+    const snapshot = structuredClone(input);
+    const { prepareTextVisualInput } = await import("./text-visual-input");
+    const prepared = await prepareTextVisualInput(input);
+    expect(prepared.images?.map(image => image.title)).toEqual(["当前图1", "当前图2"]);
+    expect(prepared.messages?.map(message => message.role)).toEqual(["assistant", "user"]);
+    expect(prepared.messages?.[0].images?.[0].title).toBe("历史图3");
+    expect(prepared.messages?.[1].images?.[0].title).toBe("历史图4");
+    expect(input).toEqual(snapshot);
+    await generateText(input);
+    expect(models()).toEqual([C, L, D]);
+    const messages = body(calls[0]).messages;
+    expect(messages[2].content.slice(1)).toEqual([
+      { type: "image_url", image_url: { url: data(png) } },
+      { type: "image_url", image_url: { url: data(jpeg, "image/jpeg") } },
+    ]);
+    expect(messages[3]).toEqual({ role: "assistant", content: [
+      { type: "text", text: "历史图1" },
+      { type: "image_url", image_url: { url: data(png) } },
+      { type: "text", text: "历史图2" },
+      { type: "image_url", image_url: { url: data(jpeg, "image/jpeg") } },
+      { type: "image_url", image_url: { url: data(png) } },
+    ] });
+    expect(messages[4]).toEqual({ role: "user", content: [
+      { type: "text", text: "对比图1与图2" },
+      { type: "image_url", image_url: { url: data(jpeg, "image/jpeg") } },
+    ] });
+    for (const call of calls) expect(body(call).messages.slice(1)).toEqual(messages.slice(1));
+  });
+
+  it.each([
+    "https://external.example/uploads/images/user/missing.png",
+    "https://www.artxsd.com.evil.example/uploads/images/user/missing.png",
+    "https://www.artxsd.com@external.example/uploads/images/user/missing.png",
+    "http://www.artxsd.com/uploads/images/user/missing.png",
+    "//www.artxsd.com/uploads/images/user/missing.png",
+    "https://www.artxsd.com/uploads/feedback/missing.png",
+    "data:image/png;base64,unchanged",
+  ])("外站/非白名单输入 %s 原样保留，不读取本地或下载网络", async src => {
+    const { calls, body } = setupFetch();
+    const realpath = vi.spyOn(fs, "realpath");
+    const generateText = await loadGenerateText();
+    await generateText({ prompt: "识别", images: [{ src }] });
+    expect(calls).toHaveLength(1);
+    expect(body(calls[0]).messages[2].content[1].image_url.url).toBe(src);
+    expect(realpath).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "/uploads/images/user/missing.png",
+    "/api/uploads/images/../secret.png",
+    "/uploads/images/%2e%2e/secret.png",
+    "/uploads/images/user/../../secret.png",
+    "/uploads/images/user%2f..%2fsecret.png",
+    "/uploads/images/user%5c..%5csecret.png",
+    "/uploads/images/user/..\\secret.png",
+    "/uploads/images/%252e%252e/secret.png",
+    "/uploads/images/user/%00secret.png",
+    "/uploads/images/user/%zz.png",
+    "/uploads/images//etc/passwd",
+    "/uploads/images/./one.png",
+    "/uploads/images/",
+    "https://www.artxsd.com/uploads/images/../secret.png",
+    "https://artxsd.com/api/uploads/images/%2e%2e/secret.png",
+    "https://evil@www.artxsd.com/uploads/images/user/one.png",
+    "https://www.artxsd.com:8443/uploads/images/user/one.png",
+  ])("本地缺图或非法路径 %s 失败关闭，不发送任何候选", async src => {
+    const { fetchMock } = setupFetch();
+    const generateText = await loadGenerateText();
+    const error = await generateText({ prompt: "识别", images: [{ src }] }).catch(error => error);
+    expect(error).toBeInstanceOf(Error);
+    expect(String(error)).not.toContain(src);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["images", "message.images", "inline"])("%s 中后置缺图也必须在首个候选前失败", async location => {
+    const { fetchMock } = setupFetch();
+    const generateText = await loadGenerateText();
+    const missing = "/uploads/images/user/missing.png";
+    await expect(generateText({
+      images: [{ src: local }, ...(location === "images" ? [{ src: missing }] : [])],
+      messages: [{ role: "user", content: location === "inline"
+        ? [{ type: "image_url", image_url: { url: missing } }]
+        : "识别", ...(location === "message.images" ? { images: [{ src: missing }] } : {}) }],
+    })).rejects.toThrow("本地视觉图片");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["file", "directory", "images-root", "prefix-sibling", "feedback"])("拒绝 %s 符号链接逃逸，模型请求为零", async kind => {
+    const outside = path.join(directory, kind === "prefix-sibling" ? "uploads-extra" : "outside");
+    await fs.mkdir(outside, { recursive: true });
+    await fs.writeFile(path.join(outside, "one.png"), png);
+    let src = "/uploads/images/link.png";
+    if (kind === "images-root") {
+      await fs.rename(path.join(uploads, "images"), path.join(uploads, "original-images"));
+      await fs.symlink(outside, path.join(uploads, "images"));
+      src = "/uploads/images/one.png";
+    } else if (kind === "directory") {
+      await fs.symlink(outside, path.join(uploads, "images", "linked-user"));
+      src = "/uploads/images/linked-user/one.png";
+    } else {
+      const target = kind === "feedback" ? path.join(uploads, "feedback.png") : path.join(outside, "one.png");
+      if (kind === "feedback") await fs.writeFile(target, png);
+      await fs.symlink(target, path.join(uploads, "images", "link.png"));
+    }
+    const { fetchMock } = setupFetch();
+    const generateText = await loadGenerateText();
+    await expect(generateText({ prompt: "识别", images: [{ src }] })).rejects.toThrow("本地视觉图片准备失败");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["oversize", "empty", "text", "fake-header", "svg", "directory"])("拒绝 %s 文件且无模型调用；超限先 stat 不 open", async kind => {
+    const file = path.join(uploads, "images", "bad.png");
+    if (kind === "directory") await fs.mkdir(file);
+    else {
+      await fs.writeFile(file, kind === "text" ? "not an image" : kind === "svg"
+        ? '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2" />'
+        : kind === "fake-header" ? png.subarray(0, 20) : "");
+      if (kind === "oversize") await fs.truncate(file, 20 * 1024 * 1024 + 1);
+    }
+    const open = vi.spyOn(fs, "open");
+    const { fetchMock } = setupFetch();
+    const generateText = await loadGenerateText();
+    await expect(generateText({ prompt: "识别", images: [{ src: "/uploads/images/bad.png" }] })).rejects.toThrow("本地视觉图片准备失败");
+    expect(fetchMock).not.toHaveBeenCalled();
+    if (["oversize", "empty", "directory"].includes(kind)) expect(open).not.toHaveBeenCalled();
+  });
+
+  it.each(["images", "message.images", "inline"])("完整头部但IDAT截断的PNG在 %s 中失败，metadata可读但fetch为零", async location => {
+    const idat = png.indexOf(Buffer.from("IDAT"));
+    expect(idat).toBeGreaterThan(32);
+    const truncated = png.subarray(0, idat + 6);
+    await expect(sharp(truncated, { failOn: "warning" }).metadata()).resolves.toMatchObject({ width: 2, height: 3 });
+    await fs.writeFile(path.join(uploads, "images", "truncated.png"), truncated);
+    const src = "/uploads/images/truncated.png";
+    const { fetchMock } = setupFetch();
+    const generateText = await loadGenerateText();
+    await expect(generateText({
+      prompt: "识别",
+      images: location === "images" ? [{ src }] : [],
+      messages: [{ role: "user", content: location === "inline"
+        ? [{ type: "image_url", image_url: { url: src } }] : "识别",
+      images: location === "message.images" ? [{ src }] : [] }],
+    })).rejects.toThrow("本地视觉图片准备失败");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  function pngChunk(type: string, payload: Buffer): Buffer {
+    const body = Buffer.concat([Buffer.from(type, "ascii"), payload]);
+    let crc = 0xffffffff;
+    for (const byte of body) {
+      crc ^= byte;
+      for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+    const chunk = Buffer.alloc(payload.length + 12);
+    chunk.writeUInt32BE(payload.length, 0);
+    body.copy(chunk, 4);
+    chunk.writeUInt32BE((crc ^ 0xffffffff) >>> 0, chunk.length - 4);
+    return chunk;
+  }
+
+  function apngSample(corruptLaterFrame: boolean): Buffer {
+    const header = Buffer.alloc(13);
+    header.writeUInt32BE(2, 0);
+    header.writeUInt32BE(3, 4);
+    header[8] = 8;
+    header[9] = 6;
+    const animation = Buffer.alloc(8);
+    animation.writeUInt32BE(13, 0);
+    const chunks = [png.subarray(0, 8), pngChunk("IHDR", header), pngChunk("acTL", animation)];
+    let sequence = 0;
+    for (let frame = 0; frame < 13; frame++) {
+      const control = Buffer.alloc(26);
+      control.writeUInt32BE(sequence++, 0);
+      control.writeUInt32BE(2, 4);
+      control.writeUInt32BE(3, 8);
+      control.writeUInt16BE(1, 20);
+      control.writeUInt16BE(10, 22);
+      chunks.push(pngChunk("fcTL", control));
+      const row = Buffer.from(frame ? [0, 0, 0, 255, 255, 0, 0, 255, 255] : [0, 255, 0, 0, 255, 255, 0, 0, 255]);
+      const pixels = Buffer.concat([row, row, row]);
+      const compressed = corruptLaterFrame && frame === 1 ? Buffer.from("invalid zlib") : deflateSync(pixels);
+      if (corruptLaterFrame && frame === 1) expect(() => inflateSync(compressed)).toThrow();
+      else expect(inflateSync(compressed)).toEqual(pixels);
+      if (frame === 0) chunks.push(pngChunk("IDAT", compressed));
+      else {
+        const prefix = Buffer.alloc(4);
+        prefix.writeUInt32BE(sequence++, 0);
+        chunks.push(pngChunk("fdAT", Buffer.concat([prefix, compressed])));
+      }
+    }
+    chunks.push(pngChunk("IEND", Buffer.alloc(0)));
+    return Buffer.concat(chunks);
+  }
+
+  describe.each([false, true])("13帧APNG，后续帧损坏：%s", corruptLaterFrame => {
+    it.each(["images", "message.images", "inline"])("metadata/stats只读首帧时仍拒绝 %s 输入，fetch为零", async location => {
+      const bytes = apngSample(corruptLaterFrame);
+      const metadata = await sharp(bytes, { failOn: "warning", limitInputPixels: 40_000_000 }).metadata();
+      expect(metadata).toMatchObject({ format: "png", width: 2, height: 3 });
+      expect(metadata.pages).toBeUndefined();
+      const stats = await sharp(bytes, { failOn: "warning", limitInputPixels: 40_000_000, animated: true }).stats();
+      expect(stats.channels.map(channel => channel.sum)).toEqual([1530, 0, 0, 1530]);
+      await fs.writeFile(path.join(uploads, "images", "animated.png"), bytes);
+      const src = "/uploads/images/animated.png";
+      const { fetchMock } = setupFetch();
+      const generateText = await loadGenerateText();
+      await expect(generateText({
+        prompt: "识别",
+        images: location === "images" ? [{ src }] : [],
+        messages: [{ role: "user", content: location === "inline"
+          ? [{ type: "image_url", image_url: { url: src } }] : "识别",
+        images: location === "message.images" ? [{ src }] : [] }],
+      })).rejects.toThrow("本地视觉图片准备失败");
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each(["chunk-payload", "after-IEND"])("普通PNG在 %s 包含acTL不误判APNG，保留原字节", async location => {
+    const extra = pngChunk("tEXt", Buffer.from("Comment\0acTL"));
+    const bytes = location === "chunk-payload"
+      ? Buffer.concat([png.subarray(0, -12), extra, png.subarray(-12)])
+      : Buffer.concat([png, pngChunk("acTL", Buffer.alloc(8))]);
+    await fs.writeFile(path.join(uploads, "images", "still.png"), bytes);
+    const { calls, body } = setupFetch();
+    const generateText = await loadGenerateText();
+    await expect(generateText({ images: [{ src: "/uploads/images/still.png" }] })).resolves.toMatchObject({ model: C });
+    expect(calls).toHaveLength(1);
+    expect(body(calls[0]).messages[2].content[1].image_url.url).toBe(data(bytes));
+  });
+
+  it("超过40M像素的有效PNG在完整解码前拒绝，fetch为零", async () => {
+    const bytes = await sharp({ create: { width: 8001, height: 5000, channels: 3, background: "#112233" } }).png().toBuffer();
+    await fs.writeFile(path.join(uploads, "images", "pixels.png"), bytes);
+    const stats = vi.spyOn(sharp.prototype, "stats");
+    const { fetchMock } = setupFetch();
+    const generateText = await loadGenerateText();
+    await expect(generateText({ images: [{ src: "/uploads/images/pixels.png" }] })).rejects.toThrow("40M总像素");
+    expect(stats).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it("多帧每帧未超40M但总像素超过40M时在完整解码前拒绝", async () => {
+    const bytes = await sharp([
+      { create: { width: 2, height: 2, channels: 3, background: "#ff0000" } },
+      { create: { width: 2, height: 2, channels: 3, background: "#0000ff" } },
+    ], { join: { animated: true } }).gif().toBuffer();
+    // 修改逻辑画布与帧头尺寸，确认元数据阶段便拒绝，不分配测试用巨大像素缓冲。
+    const descriptor = Buffer.from([0x2c, 0, 0, 0, 0, 2, 0, 2, 0]);
+    const positions: number[] = [];
+    for (let offset = bytes.indexOf(descriptor); offset !== -1; offset = bytes.indexOf(descriptor, offset + 1)) positions.push(offset);
+    expect(positions).toHaveLength(2);
+    bytes.writeUInt16LE(5000, 6);
+    bytes.writeUInt16LE(4001, 8);
+    for (const offset of positions) {
+      bytes.writeUInt16LE(5000, offset + 5);
+      bytes.writeUInt16LE(4001, offset + 7);
+    }
+    await expect(sharp(bytes).metadata()).resolves.toMatchObject({ width: 5000, height: 4001, pages: 2 });
+    await fs.writeFile(path.join(uploads, "images", "total-pixels.gif"), bytes);
+    const stats = vi.spyOn(sharp.prototype, "stats");
+    const { fetchMock } = setupFetch();
+    const generateText = await loadGenerateText();
+    await expect(generateText({ images: [{ src: "/uploads/images/total-pixels.gif" }] })).rejects.toThrow("40M总像素");
+    expect(stats).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([12, 13])("有效GIF共 %i 帧：12帧原字节通过，13帧在完整解码前拒绝", async frames => {
+    const inputs = Array.from({ length: frames }, (_, index) => ({ create: {
+      width: 2, height: 2, channels: 3 as const, background: { r: index * 17, g: 80, b: 120 },
+    } }));
+    const bytes = await sharp(inputs, { join: { animated: true } }).gif().toBuffer();
+    expect((await sharp(bytes).metadata()).pages).toBe(frames);
+    await fs.writeFile(path.join(uploads, "images", "animated.gif"), bytes);
+    const stats = vi.spyOn(sharp.prototype, "stats");
+    const { calls, body, fetchMock } = setupFetch();
+    const generateText = await loadGenerateText();
+    const pending = generateText({ images: [{ src: "/uploads/images/animated.gif" }] });
+    if (frames === 13) {
+      await expect(pending).rejects.toThrow("12帧");
+      expect(stats).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } else {
+      await expect(pending).resolves.toMatchObject({ model: C });
+      expect(stats).toHaveBeenCalledTimes(1);
+      expect(body(calls[0]).messages[2].content[1].image_url.url).toBe(data(bytes, "image/gif"));
+    }
+  });
+
+  it.each(["images", "message.images", "inline", "mixed"])("%s 的引用数恰好12次通过，13次在读取图片前拒绝", async location => {
+    const { fetchMock, calls, body } = setupFetch();
+    const generateText = await loadGenerateText();
+    const realpath = vi.spyOn(fs, "realpath");
+    for (const count of [12, 13]) {
+      const top = location === "images" ? count : location === "mixed" ? 4 : 0;
+      const history = location === "message.images" ? count : location === "mixed" ? 4 : 0;
+      const inline = count - top - history;
+      const input = {
+        images: Array.from({ length: top }, () => ({ src: local })),
+        messages: [{ role: "user" as const,
+          content: Array.from({ length: inline }, () => ({ type: "image_url" as const, image_url: { url: local } })),
+          images: Array.from({ length: history }, () => ({ src: local })),
+        }],
+      };
+      if (count === 12) {
+        await generateText(input);
+        expect(calls).toHaveLength(1);
+        const references = body(calls[0]).messages.flatMap((message: { content: unknown }) => Array.isArray(message.content)
+          ? message.content.filter(part => part.type === "image_url") : []);
+        expect(references).toHaveLength(12);
+      } else {
+        fetchMock.mockClear();
+        realpath.mockClear();
+        await expect(generateText(input)).rejects.toThrow("引用总数超出12次");
+        expect(realpath).not.toHaveBeenCalled();
+        expect(fetchMock).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it.each(["images", "message.images", "inline"])("%s 中超32MiB的data字符串在首候选前拒绝，不读本地或外网", async location => {
+    const prefix = "data:image/png;base64,";
+    const src = prefix + "A".repeat(32 * 1024 * 1024 + 1 - prefix.length);
+    const { fetchMock } = setupFetch();
+    const realpath = vi.spyOn(fs, "realpath");
+    const generateText = await loadGenerateText();
+    await expect(generateText({
+      prompt: "识别",
+      images: location === "images" ? [{ src }] : [],
+      messages: [{ role: "user", content: location === "inline"
+        ? [{ type: "image_url", image_url: { url: src } }] : "识别",
+      images: location === "message.images" ? [{ src }] : [] }],
+    })).rejects.toThrow("展开总体积超出32MiB");
+    expect(realpath).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 1])("三处混合本地/data/外URL累计32MiB加%i字节，恰好通过、超一字节fetch为零", async extra => {
+    const prefix = "data:image/png;base64,";
+    const external = "https://external.example/image.png";
+    const src = prefix + "A".repeat(32 * 1024 * 1024 + extra - data(png).length - external.length - prefix.length);
+    const { calls, body, fetchMock } = setupFetch();
+    const generateText = await loadGenerateText();
+    const pending = generateText({ images: [{ src: local }], messages: [{ role: "user",
+      content: [{ type: "image_url", image_url: { url: external } }], images: [{ src }],
+    }] });
+    if (extra) {
+      await expect(pending).rejects.toThrow("展开总体积超出32MiB");
+      expect(fetchMock).not.toHaveBeenCalled();
+    } else {
+      await expect(pending).resolves.toMatchObject({ model: C });
+      expect(calls).toHaveLength(1);
+      const messages = body(calls[0]).messages;
+      expect(messages[2].content[1].image_url.url).toBe(data(png));
+      expect(messages[3].content.map((part: { image_url: { url: string } }) => part.image_url.url)).toEqual([external, src]);
+    }
+  });
+
+  it.each(["重复本地引用", "不同本地图片"])("%s 各自小于20MB但展开之和超32MiB时fetch为零", async kind => {
+    const bytes = Buffer.alloc(13 * 1024 * 1024);
+    png.copy(bytes);
+    await fs.writeFile(path.join(uploads, "images", "large.png"), bytes);
+    await fs.writeFile(path.join(uploads, "images", "other.png"), bytes);
+    const first = "/uploads/images/large.png";
+    const second = kind === "重复本地引用" ? "/api/uploads/images/large.png?v=2" : "/uploads/images/other.png";
+    const { fetchMock } = setupFetch();
+    const open = vi.spyOn(fs, "open");
+    const generateText = await loadGenerateText();
+    await expect(generateText({ images: [{ src: first }], messages: [{ role: "user", content: "识别", images: [{ src: second }] }] }))
+      .rejects.toThrow("展开总体积超出32MiB");
+    expect(open).toHaveBeenCalledTimes(kind === "重复本地引用" ? 1 : 2);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("不同data图片数量未超限但累计展开体积超32MiB时fetch为零", async () => {
+    const sources = Array.from({ length: 12 }, (_, index) => `data:image/png;base64,${"A".repeat(3 * 1024 * 1024)}${index}`);
+    const { fetchMock } = setupFetch();
+    const generateText = await loadGenerateText();
+    await expect(generateText({ images: sources.map(src => ({ src })) })).rejects.toThrow("展开总体积超出32MiB");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("外URL按实际UTF8字节累计，不按字符数且不下载", async () => {
+    const src = `https://external.example/${"图".repeat(6 * 1024 * 1024)}`;
+    expect(src.length * 2).toBeLessThan(32 * 1024 * 1024);
+    const { fetchMock } = setupFetch();
+    const realpath = vi.spyOn(fs, "realpath");
+    const generateText = await loadGenerateText();
+    await expect(generateText({ images: [{ src }, { src }] })).rejects.toThrow("展开总体积超出32MiB");
+    expect(realpath).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("恰好20MB的有效图片通过且保留所有原始字节，不受环境变量放宽", async () => {
+    const bytes = Buffer.alloc(20 * 1024 * 1024);
+    png.copy(bytes);
+    await fs.writeFile(path.join(uploads, "images", "boundary.png"), bytes);
+    vi.stubEnv("ARTX_LOCAL_IMAGE_MAX_BYTES", "999999999");
+    const { calls, body } = setupFetch();
+    const generateText = await loadGenerateText();
+    await generateText({ prompt: "识别", images: [{ src: "/uploads/images/boundary.png" }] });
+    const url = body(calls[0]).messages[2].content[1].image_url.url;
+    expect(Buffer.from(url.split(",")[1], "base64").equals(bytes)).toBe(true);
+  });
+
+  it.each(["webp", "gif", "avif"] as const)("常见 %s 按实际解码格式内联，不依据扩展名", async format => {
+    const bytes = await sharp(png).toFormat(format).toBuffer();
+    await fs.writeFile(path.join(uploads, "images", "format.bin"), bytes);
+    const { calls, body } = setupFetch();
+    const generateText = await loadGenerateText();
+    await generateText({ prompt: "识别", images: [{ src: "/uploads/images/format.bin" }] });
+    expect(body(calls[0]).messages[2].content[1].image_url.url).toBe(data(bytes, `image/${format}`));
   });
 });
 

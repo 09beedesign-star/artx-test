@@ -252,6 +252,14 @@ export async function compressImageForAiPayload(src: string): Promise<string> {
  */
 export async function compressAiRequestBody<T>(body: T): Promise<T> {
   if (!body || typeof body !== "object") return body;
+  const input = body as Record<string, unknown>;
+  const visualCapability = ["text_to_image", "image_edit", "image_expansion"].includes(String(input.capability || ""));
+  const visualPlanning = [input.intent, input.operation, input.module].some(value =>
+    ["right-ai-assistant", "bottom-global-prompt-router", "home-prompt-canvas-router", "image-quick-edit-prompt", "quick-edit-reference-router"].includes(String(value || "")),
+  );
+  // Reading and generation must see the same reference bytes, including alpha and fine text.
+  // Oversized originals are rejected explicitly by the request limit, never flattened silently.
+  if (visualCapability || visualPlanning) return body;
 
   /*
    * ⚠️ walk 必须知道「自己正在遍历哪个字段」。

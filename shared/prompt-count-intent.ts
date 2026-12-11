@@ -58,6 +58,13 @@ const COUNT_NOUN_PATTERN = new RegExp(
   `${INPUT_REFERENCE_PREFIX}${NUMBER}\\s*${UNIT}\\s*(?:不同的?|风格各异的?|[^\\s，。,.!！?？]{0,6}?的)?\\s*${IMAGE_NOUN}`
 );
 const TOTAL_COUNT_PATTERN = new RegExp(`(?:共|一共|总共)\\s*${NUMBER}\\s*${UNIT}`);
+// 明确图片张数优先于“生成 N 个方案”；仅有方案数时仍保留原回退。
+const EXPLICIT_IMAGE_COUNT_PATTERNS = [
+  new RegExp(`(?:分(?:成|为)?|拆(?:成|为)?)\\s*${NUMBER}\\s*(?:张|幅)\\s*(?:图片|图像|图)\\s*(?:来)?(?:呈现|展示|输出|生成)?`),
+  new RegExp(`${VERB}\\s*(?:个|出)?\\s*${INPUT_REFERENCE_PREFIX}${NUMBER}\\s*(?:张|幅)`),
+  new RegExp(`(?:共|一共|总共)\\s*${NUMBER}\\s*(?:张|幅)`),
+  new RegExp(`${INPUT_REFERENCE_PREFIX}${NUMBER}\\s*(?:张|幅)\\s*(?:不同的?|风格各异的?|[^\\s，。,.!！?？]{0,6}?的)?\\s*${IMAGE_NOUN}`),
+];
 /** 英文：4 images / 3 pictures / x4 variations / generate 2 posters */
 const ENGLISH_COUNT_PATTERN =
   /\b(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:different\s+|unique\s+)?(?:images?|pictures?|photos?|variations?|versions?|posters?|illustrations?|options?|renders?)\b/i;
@@ -101,7 +108,7 @@ export function parsePromptImageCount(
   const text = prompt.trim();
   if (!text) return null;
 
-  const patterns = [VERB_COUNT_PATTERN, TOTAL_COUNT_PATTERN, COUNT_NOUN_PATTERN, ENGLISH_COUNT_PATTERN];
+  const patterns = [...EXPLICIT_IMAGE_COUNT_PATTERNS, VERB_COUNT_PATTERN, TOTAL_COUNT_PATTERN, COUNT_NOUN_PATTERN, ENGLISH_COUNT_PATTERN];
   for (const pattern of patterns) {
     const match = pattern.exec(text);
     if (!match) continue;

@@ -82,6 +82,103 @@ describe("buildAssistantContext 把图沉淀进对话历史", () => {
     expect(context[0].content).toContain("2 张图未随上下文回传");
   });
 
+  it("maxImages 为 0 时，已附图不重复回传，也不计为省略", () => {
+    const attached = img("attached");
+    const context = buildAssistantContext(
+      [{
+        role: "assistant",
+        content: "已生成图片",
+        contextImages: [attached],
+        contextImagePrompt: "保留原图构图",
+      }],
+      { maxImages: 0, attachedImageSources: [attached.src] }
+    );
+
+    expect(context[0].images).toBeUndefined();
+    expect(context[0].content).toContain("已作为本次引用素材附上");
+    expect(context[0].content).toContain("该图使用的提示词：保留原图构图");
+    expect(context[0].content).not.toContain("未随上下文回传");
+  });
+
+  it("标题相同但 URL 不同的图仍提示未回传，不冒充已附图", () => {
+    const context = buildAssistantContext(
+      [{
+        role: "assistant",
+        content: "历史图",
+        contextImages: [{ src: "/images/original.png?v=1", title: "同名图" }],
+      }],
+      { maxImages: 0, attachedImageSources: ["/images/original.png?v=2"] }
+    );
+
+    expect(context[0].images).toBeUndefined();
+    expect(context[0].content).toContain("1 张图未随上下文回传");
+    expect(context[0].content).not.toContain("已作为本次引用素材附上");
+  });
+
+  it.each([0, 1, 2])("混合已附与未附图时，仅未附图占用 %i 张历史配额", (maxImages) => {
+    const attached = img("attached");
+    const context = buildAssistantContext(
+      [
+        { role: "assistant", content: "旧轮", contextImages: [img("old")] },
+        {
+          role: "assistant",
+          content: "新轮",
+          contextImages: [img("first"), attached, img("last"), attached],
+        },
+      ],
+      { maxImages, attachedImageSources: [attached.src] }
+    );
+
+    expect(context[0].images).toBeUndefined();
+    expect(context[0].content).toContain("1 张图未随上下文回传");
+    expect(context[0].content).not.toContain("已作为本次引用素材附上");
+    expect(context[1].images).toEqual(
+      maxImages === 0 ? undefined : [img("first"), img("last")].slice(-maxImages)
+    );
+    expect(context[1].content).toContain("已作为本次引用素材附上");
+    if (maxImages < 2) {
+      expect(context[1].content).toContain(`${2 - maxImages} 张图未随上下文回传`);
+    } else {
+      expect(context[1].content).not.toContain("未随上下文回传");
+    }
+  });
+
+  it("已附图不消耗默认历史限额，剩余配额仍按最近优先分配", () => {
+    const attached = img("attached");
+    const context = buildAssistantContext(
+      [
+        { role: "assistant", content: "旧轮", contextImages: [img("old1"), img("old2")] },
+        { role: "assistant", content: "中轮", contextImages: [img("middle")] },
+        { role: "assistant", content: "新轮", contextImages: [img("latest"), attached] },
+      ],
+      { attachedImageSources: [attached.src] }
+    );
+
+    expect(MAX_CONTEXT_IMAGES).toBe(3);
+    expect(context.flatMap(message => message.images || [])).toEqual([
+      img("old2"), img("middle"), img("latest"),
+    ]);
+    expect(context[0].content).toContain("1 张图未随上下文回传");
+    expect(context[1].content).not.toContain("未随上下文回传");
+    expect(context[2].content).not.toContain("未随上下文回传");
+    expect(context[2].content).toContain("已作为本次引用素材附上");
+  });
+
+  it.each([
+    { label: "未提供", attachedImageSources: undefined },
+    { label: "空数组", attachedImageSources: [] },
+  ])("$label 已附来源时，保留原有省略文案", ({ attachedImageSources }) => {
+    const context = buildAssistantContext(
+      [{ role: "assistant", content: "历史图", contextImages: [img("history")] }],
+      { maxImages: 0, attachedImageSources }
+    );
+
+    expect(context[0]).toEqual({
+      role: "assistant",
+      content: "历史图\n（此轮另有 1 张图未随上下文回传）",
+    });
+  });
+
   it("只逐字回溯最近 8 条消息，更早的压缩成一条摘要", () => {
     // 【2026-09-17 重锚】原断言是 toHaveLength(8) + context[0] 为「第 12 条」。
     // 现在溢出的旧消息不再被静默丢弃，而是压成一条摘要插在最前（用户要求），

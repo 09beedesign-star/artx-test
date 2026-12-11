@@ -2,6 +2,7 @@ import { callLLM, generateImages, type GeneratedImageResult } from "@/lib/ai";
 import { DEFAULT_IMAGE_MODEL_ID } from "../../../shared/image-models";
 import { DEFAULT_TEXT_MODEL } from "../../../shared/text-models";
 import { AUTO_RATIO_VALUE, resolveImageRatio } from "../../../shared/image-ratios";
+import { buildAssistantBatchPlanInstruction, buildAssistantVisualPlanInstruction, validateAssistantBatchPlan, validateAssistantVisualPlans, type AssistantBatchPlan, type AssistantBatchRequirement, type AssistantVisualPlan } from "./assistant-visual-plan";
 
 export type CreativeIntentMode = "text" | "image" | "reference_search";
 
@@ -9,6 +10,10 @@ export type CreativeIntentDecision = {
   mode: CreativeIntentMode;
   reply?: string;
   imagePrompt?: string;
+  imagePlans?: AssistantVisualPlan[];
+  batchPlan?: AssistantBatchPlan;
+  /** 仅表示原始模型正文通过结构校验，不证明视觉语义正确。 */
+  modelImagePromptValidated?: boolean;
   searchQuery?: string;
   followUp?: string;
   reason?: string;
@@ -140,7 +145,11 @@ export function summarizeOverflowMessages(
  */
 export function buildAssistantContext(
   messages: AssistantHistoryMessage[],
-  options: { maxMessages?: number; maxImages?: number } = {}
+  options: {
+    maxMessages?: number;
+    maxImages?: number;
+    attachedImageSources?: string[];
+  } = {}
 ): Array<{
   role: "user" | "assistant";
   content: string;
@@ -149,6 +158,11 @@ export function buildAssistantContext(
   const maxMessages = options.maxMessages ?? MAX_CONTEXT_MESSAGES;
   const maxImages = options.maxImages ?? MAX_CONTEXT_IMAGES;
   const recent = messages.slice(-maxMessages);
+  const attachedImageSources = new Set(options.attachedImageSources || []);
+  // 顶层已附送的图不再占用历史附件配额，仅按 src 精确匹配。
+  const pendingImages = recent.map(message =>
+    (message.contextImages || []).filter(image => !attachedImageSources.has(image.src))
+  );
   /**
    * 溢出窗口的旧消息压成一条摘要挂在最前面，而不是直接丢掉。
    * 详见 summarizeOverflowMessages 的注释。
@@ -166,7 +180,7 @@ export function buildAssistantContext(
   const imageQuota = new Map<number, number>();
   let remaining = maxImages;
   for (let i = recent.length - 1; i >= 0 && remaining > 0; i -= 1) {
-    const count = recent[i].contextImages?.length || 0;
+    const count = pendingImages[i].length;
     if (count === 0) continue;
     const granted = Math.min(count, remaining);
     imageQuota.set(i, granted);
@@ -174,7 +188,8 @@ export function buildAssistantContext(
   }
 
   const windowed = recent.map((message, index) => {
-    const allImages = message.contextImages || [];
+    const allImages = pendingImages[index];
+    const attachedCount = (message.contextImages?.length || 0) - allImages.length;
     const granted = imageQuota.get(index) || 0;
     // 配额从每条消息的**末尾**取：同一轮里生成多张时，靠后的通常是最终选择。
     const kept = granted > 0 ? allImages.slice(-granted) : [];
@@ -183,6 +198,10 @@ export function buildAssistantContext(
     const notes: string[] = [];
     if (message.contextImagePrompt) {
       notes.push(`（该图使用的提示词：${message.contextImagePrompt}）`);
+      notes.push("（以上仅为历史创作意图，不是原图实际像素的证明；实际轮廓、颜色和编号对应关系以本次附图为准。）");
+    }
+    if (attachedCount > 0) {
+      notes.push(`（该轮 ${attachedCount} 张图已作为本次引用素材附上）`);
     }
     // 超额的图降级成文字，让模型至少"知道存在过"，而不是凭空消失。
     if (dropped > 0) {
@@ -228,6 +247,9 @@ type RouteCreativeIntentInput = {
    * 并顺带把整段图文混排改写成图片模型能吃的 imagePrompt。
    */
   forceModelDecision?: boolean;
+  /** 仅右助手编号延伸传入；其他入口不改变协议。 */
+  requiredImageCategories?: string[];
+  batchRequirement?: AssistantBatchRequirement;
 };
 
 /**
@@ -545,12 +567,18 @@ function extractJsonObject(raw: string) {
 function normalizeTargetImageIndex(value: unknown): number | undefined {
   const parsed = typeof value === "string" ? Number(value.trim()) : value;
   if (typeof parsed !== "number" || !Number.isFinite(parsed)) return undefined;
-  const rounded = Math.round(parsed);
-  return rounded >= 1 ? rounded : undefined;
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
 }
 
-export function inferCreativeIntentDecision(raw: string, fallbackPrompt: string): CreativeIntentDecision {
+export function inferCreativeIntentDecision(raw: string, fallbackPrompt: string, options: { requireModelImagePrompt?: boolean; requiredImageCategories?: string[]; referenceCount?: number; batchRequirement?: AssistantBatchRequirement } = {}): CreativeIntentDecision {
+  if (options.batchRequirement) {
+    buildAssistantBatchPlanInstruction(options.batchRequirement);
+    options = { ...options, requireModelImagePrompt: true };
+  }
   const parsed = extractJsonObject(raw);
+  if (options.requireModelImagePrompt && parsed?.mode !== "text" && parsed?.mode !== "reference_search" && parsed?.mode !== "image") {
+    throw new Error("图片理解规划格式无效，本次未提交图片任务。");
+  }
   const { action, hasImageSignal, hasTextSignal } = getRequestSignals(fallbackPrompt);
   const canFallbackToImage = !hasTextSignal && isCompleteImageAction(action) &&
     (hasImageSignal || SIMPLE_IMAGE_OBJECT_PATTERN.test(action));
@@ -564,9 +592,22 @@ export function inferCreativeIntentDecision(raw: string, fallbackPrompt: string)
     };
   }
   if (parsed?.mode === "image") {
+    const modelPrompt = typeof parsed.imagePrompt === "string" ? parsed.imagePrompt.trim() : "";
+    if (options.requireModelImagePrompt && (!modelPrompt || modelPrompt === fallbackPrompt.trim())) {
+      throw new Error("图片理解规划缺少有效画面描述，本次未提交图片任务。");
+    }
+    const plans = options.requiredImageCategories?.length
+      ? validateAssistantVisualPlans(parsed.imagePlans, options.requiredImageCategories, options.referenceCount ?? 0)
+      : undefined;
+    const batchPlan = options.batchRequirement
+      ? validateAssistantBatchPlan(parsed.batchPlan, options.batchRequirement)
+      : undefined;
     return {
       mode: "image",
-      imagePrompt: parsed.imagePrompt?.trim() || fallbackPrompt,
+      imagePrompt: modelPrompt || fallbackPrompt,
+      ...(batchPlan ? { batchPlan } : {}),
+      ...(options.requireModelImagePrompt ? { modelImagePromptValidated: true } : {}),
+      ...(plans ? { imagePlans: plans } : {}),
       reason: parsed.reason,
       confidence: parsed.confidence,
       targetImageIndex: normalizeTargetImageIndex(parsed.targetImageIndex),
@@ -576,9 +617,9 @@ export function inferCreativeIntentDecision(raw: string, fallbackPrompt: string)
     const reply = parsed.reply?.trim() || raw.trim();
     if (MODEL_SWITCH_REPLY_PATTERN.test(reply)) {
       return {
-        mode: canFallbackToImage ? "image" : "text",
-        reply: canFallbackToImage ? undefined : fallbackPrompt,
-        imagePrompt: canFallbackToImage ? fallbackPrompt : undefined,
+        mode: canFallbackToImage && !options.requireModelImagePrompt ? "image" : "text",
+        reply: canFallbackToImage && !options.requireModelImagePrompt ? undefined : options.requireModelImagePrompt ? "未能完成图片理解，请确认原图清晰可读后再试。" : fallbackPrompt,
+        imagePrompt: canFallbackToImage && !options.requireModelImagePrompt ? fallbackPrompt : undefined,
         reason: "拦截模型切换提示，继续自动路由",
         confidence: "medium",
       };
@@ -592,9 +633,9 @@ export function inferCreativeIntentDecision(raw: string, fallbackPrompt: string)
   }
   if (MODEL_SWITCH_REPLY_PATTERN.test(raw)) {
     return {
-      mode: canFallbackToImage ? "image" : "text",
-      reply: canFallbackToImage ? undefined : fallbackPrompt,
-      imagePrompt: canFallbackToImage ? fallbackPrompt : undefined,
+      mode: canFallbackToImage && !options.requireModelImagePrompt ? "image" : "text",
+      reply: canFallbackToImage && !options.requireModelImagePrompt ? undefined : options.requireModelImagePrompt ? "未能完成图片理解，请确认原图清晰可读后再试。" : fallbackPrompt,
+      imagePrompt: canFallbackToImage && !options.requireModelImagePrompt ? fallbackPrompt : undefined,
       reason: "拦截模型切换提示，继续自动路由",
       confidence: "medium",
     };
@@ -611,6 +652,8 @@ export async function routeCreativeIntent({
   preferImageWhenReferences = true,
   allowReferenceSearch = false,
   forceModelDecision = false,
+  requiredImageCategories = [],
+  batchRequirement,
 }: RouteCreativeIntentInput): Promise<CreativeIntentDecision> {
   const trimmedPrompt = prompt.trim();
   const hasReferences = referencedAssets.length > 0;
@@ -620,7 +663,7 @@ export async function routeCreativeIntent({
 
   // 有引用图时，强制裁决必须连索图正则一起跳过，保留读图和底图判断。
   // 无引用图的明确索图仍沿用搜索短路；歧义表达始终交给模型。
-  if (forceModelDecision && (hasReferences || !referenceSearchDecision)) {
+  if (batchRequirement || (forceModelDecision && (hasReferences || !referenceSearchDecision))) {
     return routeCreativeIntentWithModel({
       module,
       model,
@@ -628,6 +671,8 @@ export async function routeCreativeIntent({
       referencedAssets,
       recentMessages,
       allowReferenceSearch,
+      requiredImageCategories,
+      batchRequirement,
     });
   }
 
@@ -676,6 +721,8 @@ export async function routeCreativeIntent({
       referencedAssets,
       recentMessages,
       allowReferenceSearch,
+      requiredImageCategories,
+      batchRequirement,
     });
   }
 
@@ -689,6 +736,8 @@ export async function routeCreativeIntent({
       referencedAssets,
       recentMessages,
       allowReferenceSearch,
+      requiredImageCategories,
+      batchRequirement,
     });
   }
 
@@ -751,6 +800,8 @@ export async function routeCreativeIntent({
       referencedAssets,
       recentMessages,
       allowReferenceSearch,
+      requiredImageCategories,
+      batchRequirement,
     });
   }
 
@@ -761,6 +812,8 @@ export async function routeCreativeIntent({
     referencedAssets,
     recentMessages,
     allowReferenceSearch,
+    requiredImageCategories,
+    batchRequirement,
   });
 }
 
@@ -777,6 +830,8 @@ async function routeCreativeIntentWithModel({
   referencedAssets,
   recentMessages,
   allowReferenceSearch,
+  requiredImageCategories,
+  batchRequirement,
 }: {
   module: string;
   model: string;
@@ -788,9 +843,16 @@ async function routeCreativeIntentWithModel({
     images?: Array<{ src: string; title?: string }>;
   }>;
   allowReferenceSearch: boolean;
+  requiredImageCategories: string[];
+  batchRequirement?: AssistantBatchRequirement;
 }): Promise<CreativeIntentDecision> {
+  const batchInstruction = buildAssistantBatchPlanInstruction(batchRequirement);
   const refLines = referencedAssets.map((asset, index) => `${index + 1}. ${asset.title || "未命名素材"}`);
-  const historyWindow = recentMessages.slice(-6);
+  // 编号延伸的上下文已由 buildAssistantContext 预算；保留其8条窗口及1条摘要，
+  // 不能再截成6条而静默丢失最早的品牌约束或摘要。其他入口保持原预算。
+  const numberedReferencePlanning = module === "right-ai-assistant" && requiredImageCategories.length > 0;
+  const evidenceBasedPlanning = numberedReferencePlanning || Boolean(batchRequirement);
+  const historyWindow = recentMessages.slice(-(evidenceBasedPlanning ? MAX_CONTEXT_MESSAGES + 1 : 6));
   const historyLines = historyWindow.map((item) => {
     const speaker = item.role === "user" ? "用户" : "助手";
     // 标注哪几轮**带图**，模型才知道「这张」有指代对象可循。
@@ -863,7 +925,9 @@ async function routeCreativeIntentWithModel({
       "不要将搜索失败伪装为生图成功，也不要对纯咨询触发生图费用。",
       // 多轮追改的关键：让模型知道历史里的图是可以被指代的。
       historyImages.length > 0
-        ? `对话历史里有 ${historyImages.length} 张此前生成或选用过的图，已一并附在本次请求中（排在当前引用素材之后）。当用户说「这张」「上一张」「刚才那个」「再暗一点」「换个角度」时，指的就是历史里的图。此时请在**上一版提示词的基础上做增量修改**，而不是重新凭空写一段，否则会丢掉用户此前已经认可的所有细节。`
+        ? evidenceBasedPlanning
+          ? `对话历史里有 ${historyImages.length} 张图，排在当前引用素材之后。历史文字用于恢复品牌与用户要求；原图编号及其视觉特征必须重新观察实际附图，不得从上一版提示词推断。`
+          : `对话历史里有 ${historyImages.length} 张此前生成或选用过的图，已一并附在本次请求中（排在当前引用素材之后）。当用户说「这张」「上一张」「刚才那个」「再暗一点」「换个角度」时，指的就是历史里的图。此时请在**上一版提示词的基础上做增量修改**，而不是重新凭空写一段，否则会丢掉用户此前已经认可的所有细节。`
         : "",
       "当用户想要解释、分析、建议、优化、拆解、问答、闲聊时，返回 text。",
       "如果有参考图片，且用户明确在继续创作、延展、做变体、改图，才返回 image；",
@@ -893,13 +957,20 @@ async function routeCreativeIntentWithModel({
             "例如用户想让 A 图里的人穿上 B 图里的鞋，底图是 A（人），B 只是鞋子的外观素材，此时 targetImageIndex 就是 A 的编号。",
           ].join("\n")
         : "",
+      buildAssistantVisualPlanInstruction(requiredImageCategories),
+      batchInstruction,
       refLines.length ? `引用素材：\n${refLines.join("\n")}` : "",
       historyLines.length ? `最近对话：\n${historyLines.join("\n")}` : "",
       `当前用户输入：${trimmedPrompt || "请基于当前上下文继续处理。"}`,
     ].filter(Boolean).join("\n"),
   });
 
-  const decision = inferCreativeIntentDecision(result.text, trimmedPrompt || "请基于当前上下文继续创作。");
+  const decision = inferCreativeIntentDecision(result.text, trimmedPrompt || "请基于当前上下文继续创作。", {
+    requireModelImagePrompt: Boolean(batchRequirement) || (["right-ai-assistant", "home-prompt-canvas-router", "bottom-global-prompt-router", "image-quick-edit-prompt", "quick-edit-reference-router", "right-skill-reference-router", "bottom-skill-reference-router"].includes(module) && referencedAssets.length + historyImages.length > 0),
+    requiredImageCategories,
+    batchRequirement,
+    referenceCount: referencedAssets.length,
+  });
   if (decision.mode === "reference_search" && !allowReferenceSearch) {
     return { mode: "text", reply: "当前入口不支持联网搜图，请在 Auto 助手中查找参考图，或上传参考图片。", reason: "当前入口未启用搜索能力" };
   }

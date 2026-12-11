@@ -66,6 +66,7 @@ import {
   captureModel3DSnapshot,
 } from "./Model3DNode";
 import { toast } from "sonner";
+import { ASSISTANT_PREPARATION_EVENT, beginAssistantPreparation, resolveAssistantPreparation, resolveAssistantConversationExecution, buildAssistantVisualRequirementContext, planAssistantPreparationOutputs as planAssistantImageOutputs, mergeAssistantPreparationNodes, updateAssistantPreparationNodes, type AssistantPreparationEvent } from "./assistant-submission-ui";
 import {
   DEFAULT_IMAGE_MODEL_ID,
   normalizeImageModelId,
@@ -734,6 +735,8 @@ import {
   type ImageDeliverableRequestDetail,
 } from "@/components/canvas/ImageDeliverableActions";
 import { buildAssistantContext, getExplicitReferenceSearchDecision, routeCreativeIntent } from "@/lib/ai-intent";
+import { resolveAssistantImageContext, buildAssistantImagePrompt, buildAssistantImageSlotPrompt, shouldEditAssistantReferences, requestedImageCategories, prepareAssistantCategoryPrompts, buildAssistantCombinedCategoryPrompt, assistantBatchRequirement, prepareAssistantBatchPlan, buildAssistantTextBoundary } from "@/lib/assistant-image-request";
+import type { AssistantBatchRequirement, AssistantBatchPlan } from "@/lib/assistant-visual-plan";
 import { selectEditedTextRegions } from "@/lib/text-replace";
 import {
   ensureCanvasStaggerOffset,
@@ -14339,6 +14342,8 @@ type ImageGeneratorPayload = {
   error?: string;
   images?: Array<{ src: string; width: number; height: number }>;
   generationStartedAt?: number;
+  /** 已由前台接管创建，恢复路径只能查询，不得再发起创建。 */
+  backgroundStartedAt?: number;
   placement?: { x: number; y: number };
   displaySize?: { w: number; h: number };
   titleBase?: string;
@@ -14561,18 +14566,102 @@ function buildSkillAppliedImagePrompt(input: {
   userPrompt: string;
   imagePrompt: string;
 }) {
-  const imagePrompt = input.imagePrompt.trim();
-  if (!input.activeSkill) return imagePrompt;
+  const userPrompt = input.userPrompt.trim();
+  if (!input.activeSkill) return `${userPrompt}\n\n${buildAssistantTextBoundary()}`;
   return [
-    input.skillContext,
-    `用户原始提示：${input.userPrompt.trim() || "请按当前 Skill 能力生成视觉内容。"}`,
-    "最终生图要求：必须优先遵守上方 Skill 的能力说明、执行规则、尺寸和关键词，再结合用户原始提示完成图片生成。",
-    imagePrompt && imagePrompt !== input.userPrompt.trim()
-      ? `路由优化后的图像提示：${imagePrompt}`
-      : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+    `用户原始提示（生成内容的最高约束）：${userPrompt}`,
+    "引用图与用户原始提示共同限定生成内容。Skill 仅提供执行方法；不得覆盖用户指定的主体、文字、数量、尺寸或引用关系。",
+    input.skillContext ? `Skill 执行方法（仅在不违背用户原始提示与引用图时适用）：\n${input.skillContext}` : "",
+    buildAssistantTextBoundary(),
+  ].filter(Boolean).join("\n\n");
+}
+
+function requireValidatedImageReferences(
+  referenceCount: number,
+  decision: { mode: string; modelImagePromptValidated?: boolean } | null
+) {
+  if (referenceCount > 0 && (decision?.mode !== "image" || !decision.modelImagePromptValidated)) {
+    throw new Error("未能完整理解引用图与用户要求的对应关系，本次未提交图片任务。请明确引用关系后重试。");
+  }
+}
+
+async function planSkillImageReferences(input: {
+  module: string; model: string; prompt: string; referencedAssets: ImageGeneratorReferenceAsset[];
+  recentMessages?: ReturnType<typeof buildAssistantContext>;
+  batchRequirement?: AssistantBatchRequirement;
+  requiredImageCategories?: string[];
+}) {
+  if (!input.referencedAssets.length) {
+    if (input.batchRequirement) throw new Error("整批方案缺少现有规划入口，本次未提交图片任务。");
+    return null;
+  }
+  const decision = await routeCreativeIntent({ ...input, forceModelDecision: true, preferImageWhenReferences: true });
+  requireValidatedImageReferences(input.referencedAssets.length, decision);
+  return decision;
+}
+
+function buildReferenceOrderMapping(referenceCount: number, targetIndex: number) {
+  const order = [targetIndex, ...Array.from({ length: referenceCount }, (_, index) => index).filter(index => index !== targetIndex)];
+  return [
+    "引用编号映射（原文编号不变，实际附件因编辑底图前置而重排）：",
+    ...order.map((originalIndex, actualIndex) => `原文引用图 ${originalIndex + 1} → 实际附件 ${actualIndex + 1}${actualIndex === 0 ? "（编辑底图）" : "（参考素材）"}`),
+    "解释用户原文中的引用图编号时必须先应用上述映射；不得把原文编号当作重排后的实际附件编号。",
+  ].join("\n");
+}
+
+async function generatePlannedPromptImages(
+  payload: ImageGeneratorPayload,
+  outputPlan: ReturnType<typeof planAssistantImageOutputs>,
+  categoryPrompts: Map<string, string> = new Map(),
+  batchPlan?: AssistantBatchPlan,
+  signal?: AbortSignal,
+  onTaskPrepared?: (generationId: string, offset: number, count: number) => void
+) {
+  const images: GeneratedImagesResponse["images"] = [];
+  const validatedBatch = prepareAssistantBatchPlan(outputPlan, { batchPlan });
+  const slots = outputPlan.slots ?? [null];
+  if (slots.some(slot => slot?.category && !categoryPrompts.has(slot.category))) {
+    throw new Error("编号延伸缺少有效读图规划，本次未提交图片任务。");
+  }
+  const slotPrompts = slots.map((slot, index) => slot ? buildAssistantImageSlotPrompt({
+    prompt: slot.category ? categoryPrompts.get(slot.category)! : payload.prompt,
+    index, total: slots.length, category: slot.category, variantIds: slot.variantIds,
+    totalVariants: outputPlan.totalVariants, variantsPerImage: outputPlan.variantsPerImage,
+    batchPlan: validatedBatch,
+  }) : payload.prompt);
+  for (let index = 0; index < slots.length; index += 1) {
+    if (signal?.aborted) throw new Error("已取消后续图片任务");
+    const slot = slots[index];
+    const taskPayload = slot ? {
+      ...payload,
+      backgroundStartedAt: Date.now(),
+      generationId: `${payload.generationId}-part-${index + 1}`,
+      parentTaskId: payload.generationId,
+      count: 1,
+      placement: payload.placement && payload.displaySize ? {
+        x: payload.placement.x + index * (payload.displaySize.w + 20),
+        y: payload.placement.y,
+      } : payload.placement,
+      prompt: slotPrompts[index],
+    } : { ...payload, backgroundStartedAt: Date.now() };
+    onTaskPrepared?.(taskPayload.generationId!, slot ? index : 0, taskPayload.count || 1);
+    dispatchImageGenerationTask({ ...taskPayload, status: "pending" }, payload.projectId);
+    try {
+      const result = await generateAiImages(signal ? { ...taskPayload, signal } : taskPayload);
+      const validImages = getValidGeneratedImages(result.images, taskPayload.count);
+      if (!validImages.length) throw new Error("AI 未返回可用图片，请稍后重试");
+      images.push(...validImages);
+      dispatchImageGenerationTask({ ...taskPayload, status: "completed", images: validImages }, payload.projectId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "请稍后重试";
+      // 停止前台等待或传输状态未知不代表服务端失败；保留同一任务供恢复器查询，不补发。
+      if (!signal?.aborted && !isAiAbortError(error) && !/超时|timeout|timed out|failed to fetch|network|fetch failed|受理.*未知/i.test(message)) {
+        dispatchImageGenerationTask({ ...taskPayload, status: "failed", error: message }, payload.projectId);
+      }
+      throw error;
+    }
+  }
+  return { images };
 }
 
 function getSkillPreferredRatio(
@@ -15254,7 +15343,7 @@ function persistImageGenerationTask(
       detail.generationStartedAt ||
       getTimestampFromGenerationId(generationId) ||
       now,
-    backgroundStartedAt: previous?.backgroundStartedAt,
+    backgroundStartedAt: detail.backgroundStartedAt ?? previous?.backgroundStartedAt,
     updatedAt: now,
     consumedAt: previous?.consumedAt,
   };
@@ -16818,10 +16907,6 @@ function BottomPromptBar({
           : effectivePrompt;
       const visiblePrompt = effectivePrompt;
       // 提示词写了「N 张」→ 用提示词；没写 → 用底部张数选择器（2026-11-15）。
-      const bottomPromptCount = resolveImageCountFromPromptAndSelector({
-        prompt: visiblePrompt,
-        selectorCount: count,
-      }).count;
       const submittedRefs =
         typeof overridePrompt === "string"
           ? []
@@ -16835,8 +16920,27 @@ function BottomPromptBar({
       onClearAllReferences();
       resizePromptTextarea(textareaRef.current);
       try {
+        const bottomOutputPlan = planAssistantImageOutputs({ prompt: visiblePrompt, selectorCount: count });
+        const bottomPromptCount = bottomOutputPlan.count;
+        const skillReferenceDecision = activeSkill && submittedRefs.length > 0
+          ? await routeCreativeIntent({
+              module: "bottom-skill-reference-router",
+              model: DEFAULT_TEXT_MODEL,
+              batchRequirement: assistantBatchRequirement(bottomOutputPlan),
+              requiredImageCategories: requestedImageCategories(visiblePrompt),
+              prompt: visiblePrompt,
+              referencedAssets: submittedRefs,
+              forceModelDecision: true,
+              preferImageWhenReferences: true,
+            })
+          : null;
         if (activeSkill) {
-          const targetReference = submittedRefs[submittedRefs.length - 1];
+          requireValidatedImageReferences(submittedRefs.length, skillReferenceDecision);
+          const targetReferenceIndex = activeSkill.capability === "image_edit" && submittedRefs.length > 0
+            ? resolveTargetReferenceIndex(submittedRefs.length, skillReferenceDecision?.targetImageIndex)
+            : -1;
+          const targetReference = submittedRefs[targetReferenceIndex];
+          const sourceReferences = submittedRefs.filter((_, index) => index !== targetReferenceIndex);
           const targetDisplaySize =
             targetReference?.width && targetReference?.height
               ? { w: targetReference.width, h: targetReference.height }
@@ -16845,13 +16949,11 @@ function BottomPromptBar({
           const basePrompt =
             submittedPrompt ||
             `${skillContext}\n\n用户提示：${visiblePrompt || `请生成一张${activeSkill.subcategory}图片。`}`;
-          const finalImagePrompt = buildSkillAppliedImagePrompt({
-            activeSkill,
-            skillContext,
-            userPrompt:
-              visiblePrompt || `请生成一张${activeSkill.subcategory}图片。`,
-            imagePrompt: basePrompt,
-          });
+          const finalImagePrompt = [
+            buildSkillAppliedImagePrompt({ activeSkill, skillContext, userPrompt: visiblePrompt, imagePrompt: basePrompt }),
+            targetReference ? buildReferenceOrderMapping(submittedRefs.length, targetReferenceIndex) : "",
+          ].filter(Boolean).join("\n\n");
+          const skillEditModelId = selectedGenerationModel === "auto" ? DEFAULT_IMAGE_AI_MODEL_ID : selectedGenerationModel;
           const generationId = `bottom-skill-${activeSkill.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           const shouldEditTargetReference =
             activeSkill.capability === "image_edit" && Boolean(targetReference);
@@ -16881,7 +16983,7 @@ function BottomPromptBar({
             projectId,
             prompt: finalImagePrompt,
             model: shouldEditTargetReference
-              ? DEFAULT_IMAGE_AI_MODEL_ID
+              ? skillEditModelId
               : selectedGenerationModel,
             ratio: shouldEditTargetReference
               ? bottomSkillAspectLock.ratio
@@ -16908,9 +17010,9 @@ function BottomPromptBar({
                     capability: "image_edit",
                     operation: "edit",
                     imageSrc: targetReference.src,
-                    model: DEFAULT_IMAGE_AI_MODEL_ID,
+                    model: skillEditModelId,
                     prompt: finalImagePrompt,
-                    images: submittedRefs.slice(0, -1),
+                    images: sourceReferences,
                     skillId: activeSkill.id,
                     // 锁画幅：底图真实像素，不用被钳制过的画布显示尺寸。
                     targetWidth: bottomSkillAspectLock.width,
@@ -16921,6 +17023,21 @@ function BottomPromptBar({
                   }
                 : undefined,
           };
+          const bottomSkillBatch = prepareAssistantBatchPlan(bottomOutputPlan, skillReferenceDecision);
+          if (shouldEditTargetReference && bottomSkillBatch) {
+            throw new Error("当前编辑技能不能静默把整批方案缩成一张，请使用普通参考生成完成本批方案。");
+          }
+          if (!shouldEditTargetReference && bottomOutputPlan.slots) {
+            const skillCategoryPrompts = prepareAssistantCategoryPrompts({
+              categories: requestedImageCategories(visiblePrompt), decision: skillReferenceDecision,
+              referenceCount: submittedRefs.length, userPrompt: visiblePrompt, sourcePrompt: "",
+            });
+            for (const [category, prompt] of Array.from(skillCategoryPrompts.entries())) {
+              skillCategoryPrompts.set(category, buildSkillAppliedImagePrompt({ activeSkill, skillContext, userPrompt: prompt, imagePrompt: "" }));
+            }
+            await generatePlannedPromptImages(payload, bottomOutputPlan, skillCategoryPrompts, bottomSkillBatch);
+            return;
+          }
           dispatchImageGenerationTask(
             { ...payload, status: "pending" },
             projectId
@@ -16930,9 +17047,9 @@ function BottomPromptBar({
               shouldEditTargetReference && targetReference
                 ? await editImageWithPrompt({
                     imageSrc: targetReference.src,
-                    model: DEFAULT_IMAGE_AI_MODEL_ID,
+                    model: skillEditModelId,
                     prompt: payload.prompt,
-                    referencedAssets: submittedRefs.slice(0, -1),
+                    referencedAssets: sourceReferences,
                     skillId: activeSkill.id,
                     // 与上面的 backgroundTaskInput 必须同源，否则前台/后台两套尺寸。
                     targetWidth: bottomSkillAspectLock.width,
@@ -16959,16 +17076,20 @@ function BottomPromptBar({
         }
 
         const isAutoMode = selectedGenerationModel === "auto";
-        const decision = isAutoMode
+        const decision = isAutoMode || submittedRefs.length > 0
           ? await routeCreativeIntent({
               module: "bottom-global-prompt-router",
               model: DEFAULT_TEXT_MODEL,
               prompt: submittedPrompt || "请基于引用素材继续创作。",
               referencedAssets: submittedRefs,
+              requiredImageCategories: requestedImageCategories(visiblePrompt),
+              batchRequirement: assistantBatchRequirement(bottomOutputPlan),
               preferImageWhenReferences: true,
-              allowReferenceSearch: true,
+              allowReferenceSearch: isAutoMode,
+              forceModelDecision: submittedRefs.length > 0,
             })
           : { mode: "image" as const, imagePrompt: submittedPrompt };
+        if (!isAutoMode || decision.mode === "image") requireValidatedImageReferences(submittedRefs.length, decision);
         if (decision.mode === "reference_search") {
           const searchQuery = decision.searchQuery?.trim() || visiblePrompt;
           const result = await searchReferenceImages({ query: searchQuery, limit: 10 });
@@ -16989,12 +17110,13 @@ function BottomPromptBar({
             targetReference?.width && targetReference?.height
               ? { w: targetReference.width, h: targetReference.height }
               : undefined;
-          const finalImagePrompt = buildSkillAppliedImagePrompt({
-            activeSkill: null,
-            skillContext: "",
-            userPrompt: visiblePrompt,
-            imagePrompt,
+          const categoryPrompts = prepareAssistantCategoryPrompts({
+            categories: requestedImageCategories(visiblePrompt), decision,
+            referenceCount: submittedRefs.length, userPrompt: visiblePrompt, sourcePrompt: "",
           });
+          const finalImagePrompt = categoryPrompts.size > 0
+            ? buildAssistantCombinedCategoryPrompt(categoryPrompts)
+            : buildSkillAppliedImagePrompt({ activeSkill: null, skillContext: "", userPrompt: visiblePrompt, imagePrompt });
           const generationId = `bottom-prompt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           const bottomSizeDecision = resolveOutputSizeFromPromptAndSelector({
             prompt: visiblePrompt,
@@ -17011,30 +17133,13 @@ function BottomPromptBar({
             count: bottomPromptCount,
             style: "智能判断",
             referencesEnabled: submittedRefs.length > 0,
+            referencedAssets: submittedRefs,
             generationId,
             displaySize:
               targetDisplaySize ||
               getImageDisplaySizeForRatio(bottomSizeDecision.ratio),
           };
-          dispatchImageGenerationTask(
-            { ...payload, status: "pending" },
-            projectId
-          );
-          try {
-            const result = await generateAiImages(payload);
-            dispatchImageGenerationTask(
-              { ...payload, status: "completed", images: result.images },
-              projectId
-            );
-          } catch (error) {
-            const message =
-              error instanceof Error ? error.message : "请稍后重试";
-            dispatchImageGenerationTask(
-              { ...payload, status: "failed", error: message },
-              projectId
-            );
-            throw error;
-          }
+          await generatePlannedPromptImages(payload, bottomOutputPlan, categoryPrompts, prepareAssistantBatchPlan(bottomOutputPlan, decision));
           return;
         }
 
@@ -21839,6 +21944,9 @@ type CanvasAssistantMessage = {
    * 后续轮次要在此基础上追改，必须知道上一版到底画了什么。
    */
   contextImagePrompt?: string;
+  /** 拆分出图的实际方案类别，用于后续按编号找回对应原图。 */
+  contextImageCategory?: string;
+  contextImageBatchId?: string;
   referenceOptions?: Array<ReferenceImageResult & { selected?: boolean }>;
   referenceSearchQuery?: string;
   followUpPrompt?: string;
@@ -22006,18 +22114,17 @@ const COMPOSED_REFERENCE_IMAGE_MODEL_ID = normalizeImageModelId("gem");
  * 于是鞋成了画布、脚成了素材，产出的自然是一张完全不相干的图。
  *
  * 现在优先采纳 claude 读图后给出的 targetImageIndex（1 起算）。
- * 它越界、缺失或不可信时才回退到「最后一张」——保持与改动前完全一致的行为，
- * 确保裁决链路失效时最多退回原状，不会更糟。
+ * 多图时缺失或越界必须停止，不能猜测最后一张就是编辑底图。
  */
 function resolveTargetReferenceIndex(
   referenceCount: number,
   decidedIndex?: number
 ) {
-  const fallback = referenceCount - 1;
-  if (!decidedIndex || !Number.isInteger(decidedIndex)) return fallback;
-  const zeroBased = decidedIndex - 1;
-  if (zeroBased < 0 || zeroBased >= referenceCount) return fallback;
-  return zeroBased;
+  if (referenceCount === 1 && decidedIndex === undefined) return 0;
+  if (!Number.isInteger(decidedIndex) || decidedIndex! < 1 || decidedIndex! > referenceCount) {
+    throw new Error("未能确认要编辑的底图，本次未提交图片任务。请明确指定引用图编号。");
+  }
+  return decidedIndex! - 1;
 }
 
 /**
@@ -22141,18 +22248,16 @@ function getAssistantComposerText(segments: AssistantComposerSegment[]) {
 }
 
 function getAssistantComposerPrompt(segments: AssistantComposerSegment[]) {
-  let imageIndex = 0;
-  let annotationIndex = 0;
+  const references = getAssistantComposerVisualReferences(segments);
   return segments
     .map(segment => {
       if (segment.type === "text") return segment.text.trim();
       if (segment.type === "skill") return "";
-      if (segment.type === "image") {
-        imageIndex += 1;
-        return `引用图 ${imageIndex}：${segment.asset.title}`;
-      }
-      annotationIndex += 1;
-      return `注释 ${annotationIndex}：来自「${segment.annotation.title}」，位置 x=${segment.annotation.x.toFixed(1)}%、y=${segment.annotation.y.toFixed(1)}%，描述：${segment.annotation.text || "未填写"}`;
+      const key = segment.type === "image" ? `image:${segment.asset.id}` : `annotation:${segment.annotation.id}`;
+      const imageIndex = references.findIndex(reference => reference.composerReferenceKey === key) + 1;
+      if (!imageIndex) return "";
+      if (segment.type === "image") return `引用图 ${imageIndex}：${segment.asset.title}`;
+      return `引用图 ${imageIndex}（注释）：来自「${segment.annotation.title}」，位置 x=${segment.annotation.x.toFixed(1)}%、y=${segment.annotation.y.toFixed(1)}%，描述：${segment.annotation.text || "未填写"}`;
     })
     .filter(Boolean)
     .join("\n");
@@ -22199,32 +22304,23 @@ function getAssistantComposerAnnotations(segments: AssistantComposerSegment[]) {
 function getAssistantComposerVisualReferences(
   segments: AssistantComposerSegment[]
 ) {
-  const seenImages = new Set<string>();
-  const seenAnnotations = new Set<string>();
-  let annotationIndex = 0;
-  return segments.flatMap(segment => {
-    if (segment.type === "image") {
-      if (seenImages.has(segment.asset.id)) return [];
-      seenImages.add(segment.asset.id);
-      const src = segment.asset.src.trim();
-      return src ? [{ ...segment.asset, src }] : [];
-    }
-    if (segment.type === "annotation") {
-      if (seenAnnotations.has(segment.annotation.id)) return [];
-      seenAnnotations.add(segment.annotation.id);
-      const src = segment.annotation.src.trim();
-      if (!src) return [];
-      annotationIndex += 1;
-      return [
-        {
-          id: segment.annotation.id,
-          src,
-          title: `注释 ${annotationIndex} · ${segment.annotation.title}`,
-        },
-      ];
-    }
-    return [];
-  });
+  const references: Array<ImageGeneratorReferenceAsset & { composerReferenceKey: string }> = [];
+  const seen = new Set<string>();
+  for (const segment of segments) {
+    if (segment.type !== "image" && segment.type !== "annotation") continue;
+    const item = segment.type === "image" ? segment.asset : segment.annotation;
+    const key = `${segment.type}:${item.id}`;
+    const src = item.src.trim();
+    if (!src || seen.has(key)) continue;
+    seen.add(key);
+    references.push({
+      ...item,
+      src,
+      title: segment.type === "image" ? item.title : `引用图 ${references.length + 1} · 注释 · ${item.title}`,
+      composerReferenceKey: key,
+    });
+  }
+  return references;
 }
 
 function CanvasAssistantPanel({
@@ -22249,7 +22345,9 @@ function CanvasAssistantPanel({
   onImportHomeReferences,
   selectedCount,
   helpPromptNonce,
+  conversationSnapshotRef,
 }: {
+  conversationSnapshotRef: React.MutableRefObject<{ projectId: string; messages: CanvasAssistantMessage[] }>;
   projectId: string;
   isDark: boolean;
   collapsed: boolean;
@@ -22753,6 +22851,10 @@ function CanvasAssistantPanel({
       return [createCanvasAssistantSeedMessage()];
     return stored.length > 0 ? stored : [createCanvasAssistantSeedMessage()];
   });
+  conversationSnapshotRef.current = {
+    projectId,
+    messages: messagesConversationRef.current === activeConversationId ? messages : [],
+  };
   const pendingHomePromptHandledRef = useRef(false);
   /**
    * 浮层「有形按钮」的表面 token —— 与左上角「返回」同源。
@@ -25308,6 +25410,7 @@ function CanvasAssistantPanel({
         event as CustomEvent<{
           content?: string;
           role?: CanvasAssistantMessage["role"];
+          contextImages?: CanvasAssistantMessage["contextImages"];
           referenceOptions?: CanvasAssistantMessage["referenceOptions"];
           referenceSearchQuery?: string;
           followUpPrompt?: string;
@@ -25327,6 +25430,7 @@ function CanvasAssistantPanel({
           id: `external-assistant-${Date.now()}`,
           role: detail?.role === "user" ? "user" : "assistant",
           content,
+          contextImages: detail.contextImages?.map(image => ({ ...image })),
           referenceOptions: detail.referenceOptions,
           referenceSearchQuery: detail.referenceSearchQuery,
           followUpPrompt: detail.followUpPrompt,
@@ -25480,8 +25584,6 @@ function CanvasAssistantPanel({
       if (homeReferenceDecision) referenceSubmitLockRef.current = true;
       window.setTimeout(async () => {
         if (homeReferenceDecision && homeReferenceEpoch !== referenceSubmissionEpochRef.current) return;
-        // 同 handleSubmit 的 pendingImageTask：402 时要把占位框收掉，不能留「生成中」。
-        let homePendingImageTask: ImageGeneratorPayload | null = null;
         try {
           /**
            * 首页参考图必须在**构造 payload 之前**导入完。
@@ -25501,10 +25603,8 @@ function CanvasAssistantPanel({
               : [];
           if (homeReferenceDecision && homeReferenceEpoch !== referenceSubmissionEpochRef.current) return;
           const hasImportedReferences = importedReferences.length > 0;
-          if (handoffReferences.length > 0 && !hasImportedReferences) {
-            toast("首页参考图未能载入", {
-              description: "本次将只按提示词生成，你可以在画布里重新添加参考图",
-            });
+          if (importedReferences.length !== handoffReferences.length) {
+            throw new Error("首页参考图未完整载入，本次未提交图片任务。请重新添加全部参考图后再试。");
           }
           /**
            * 【2026-09-13】首页若已选定图片模型，直接出图，不再路由。
@@ -25560,7 +25660,7 @@ function CanvasAssistantPanel({
            * 带参考图时**必须**把图交给路由，理由与画布侧
            * needsReferenceComprehension（:21046）完全一致：
            * 只传文字的话，模型无从知道「参考这张图的配色」指的是哪张。
-           * 选定具体模型时仍要钳到 image，不接受回落成文字。
+           * 选定图片模型不能替代读图理解；带图规划无效时停止生成。
            */
           const routedDecision =
             homeSelectedImageModel && !hasImportedReferences
@@ -25570,20 +25670,17 @@ function CanvasAssistantPanel({
                   model: DEFAULT_TEXT_MODEL,
                   prompt: submittedText,
                   referencedAssets: importedReferences,
+                  requiredImageCategories: requestedImageCategories(submittedText),
+                  batchRequirement: assistantBatchRequirement(planAssistantImageOutputs({ prompt: submittedText, selectorCount: 1 })),
                   preferImageWhenReferences: true,
                   allowReferenceSearch: payload.model === AUTO_AI_MODEL.id,
                   forceModelDecision: hasImportedReferences,
                 });
-          const decision = homeSelectedImageModel
-            ? {
-                ...(routedDecision ?? {}),
-                mode: "image" as const,
-                imagePrompt:
-                  (routedDecision?.mode === "image"
-                    ? routedDecision.imagePrompt
-                    : undefined
-                  )?.trim() || submittedText,
-              }
+          if (homeSelectedImageModel || routedDecision?.mode === "image") {
+            requireValidatedImageReferences(importedReferences.length, routedDecision);
+          }
+          const decision = homeSelectedImageModel && !hasImportedReferences
+            ? { mode: "image" as const, imagePrompt: submittedText }
             : routedDecision!;
           setSubmittingKind(decision.mode === "image" ? "image" : "text");
           if (decision.mode === "reference_search") {
@@ -25601,16 +25698,26 @@ function CanvasAssistantPanel({
             return;
           }
           if (decision.mode === "image") {
-            const imagePrompt = decision.imagePrompt?.trim() || submittedText;
+            const outputPlan = planAssistantImageOutputs({ prompt: submittedText, selectorCount: 1 });
+            const homeSizeDecision = resolveOutputSizeFromPromptAndSelector({
+              prompt: submittedText, selectorRatio: "auto", resolvedSelectorRatio: DEFAULT_AUTO_RATIO,
+            });
+            const categoryPrompts = prepareAssistantCategoryPrompts({
+              categories: requestedImageCategories(submittedText), decision,
+              referenceCount: importedReferences.length, userPrompt: submittedText, sourcePrompt: "",
+            });
+            const imagePrompt = categoryPrompts.size > 0
+              ? buildAssistantCombinedCategoryPrompt(categoryPrompts)
+              : buildAssistantImagePrompt({ userPrompt: submittedText, imagePrompt: "" });
             const generationId = `home-prompt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
             const imagePayload: ImageGeneratorPayload = {
               projectId,
               prompt: imagePrompt,
               model: payload.model === AUTO_AI_MODEL.id ? AUTO_AI_MODEL.id : homeSelectedImageModel || assistantImageModel.id,
-              // 首页入口没有比例选择器，等价于「用户未选择」= auto，
-              // 因此必须走全站 auto 默认值，而不是硬编码 1:1。
-              ratio: DEFAULT_AUTO_RATIO,
-              count: 1,
+              ratio: homeSizeDecision.ratio,
+              targetWidth: homeSizeDecision.width,
+              targetHeight: homeSizeDecision.height,
+              count: outputPlan.count,
               style: "首页创作",
               // ⚠️ 由「实际导入成功的图」决定，不是「首页传了几张」。
               referencesEnabled: hasImportedReferences,
@@ -25619,17 +25726,7 @@ function CanvasAssistantPanel({
                 : undefined,
               generationId,
             };
-            dispatchImageGenerationTask(
-              { ...imagePayload, status: "pending" },
-              projectId
-            );
-            homePendingImageTask = imagePayload;
-            const result = await generateAiImages(imagePayload);
-            homePendingImageTask = null;
-            dispatchImageGenerationTask(
-              { ...imagePayload, status: "completed", images: result.images },
-              projectId
-            );
+            const result = await generatePlannedPromptImages(imagePayload, outputPlan, categoryPrompts, prepareAssistantBatchPlan(outputPlan, decision));
             setMessages(prev => [
               ...prev,
               {
@@ -25675,12 +25772,6 @@ function CanvasAssistantPanel({
           ]);
         } catch (error) {
           const message = error instanceof Error ? error.message : "请稍后重试";
-          if (homePendingImageTask && isAiCreditBlockedMessage(message)) {
-            dispatchImageGenerationTask(
-              { ...homePendingImageTask, status: "failed", error: message },
-              projectId
-            );
-          }
           if (homeReferenceDecision && homeReferenceEpoch !== referenceSubmissionEpochRef.current) return;
           notifyAiFailure("首页提示词自动处理失败", message);
         } finally {
@@ -25867,6 +25958,7 @@ function CanvasAssistantPanel({
       role: "user" as const,
       content: submittedText,
       timestamp: new Date(),
+      contextImages: submittedVisualReferences.map(asset => ({ src: asset.src, title: asset.title })),
     };
     setMessages(prev => [...prev, userMessage]);
     setComposerSegments([createAssistantTextSegment("")]);
@@ -25889,6 +25981,8 @@ function CanvasAssistantPanel({
      * 画布侧的 dispatch-failed 处理会识别计费拦截、直接撤掉占位框。
      */
     let pendingImageTask: ImageGeneratorPayload | null = null;
+    let completedSplitImages = 0;
+    let plannedSplitImages = 0;
     // 预判：技能 / 注释点 / 图片模型页签（含 auto）都是出图；只有手动选了大语言模型才是文字回复。
     // auto 下的最终结论在路由之后校正（见 shouldReplyWithText 处）。
     setSubmittingKind(
@@ -25899,27 +25993,46 @@ function CanvasAssistantPanel({
         : "text"
     );
     setIsSubmitting(true);
+    const preparationContext = resolveAssistantImageContext({ prompt: rawSubmittedComposerPrompt, messages, referencedAssets: submittedVisualReferences });
+    const finishPreparation = beginAssistantPreparation(resolveAssistantPreparation({
+      historyMessages: preparationContext.missingContext ? [] : preparationContext.historyMessages,
+      projectId,
+      requestId: userMessage.id,
+      prompt: referenceRequestText,
+      selectorCount: assistantImageCount,
+      selectorRatio: assistantImageRatio,
+      memorySources,
+      explicitImage: !explicitReferenceDecision && Boolean(activeSkill || submittedAnnotations.length > 0 || (
+        assistantModelTab === "image" && !assistantAutoMode && isSupportedImageModelId(assistantImageModel?.id)
+      )),
+      allowLocalIntent: !explicitReferenceDecision && (assistantAutoMode || assistantModelTab === "image"),
+      displaySizeForRatio: getImageDisplaySizeForRatio,
+    }), submissionSignal, detail => {
+      window.dispatchEvent(new CustomEvent(ASSISTANT_PREPARATION_EVENT, { detail }));
+    });
     const context = contextLabel || "当前画布";
     const hasVisualReferences =
       submittedImages.length > 0 || submittedAnnotations.length > 0;
     const annotationContext = submittedAnnotations
       .map(
-        (ann, index) =>
-          `注释 ${index + 1}：来自「${ann.title}」，位置 x=${ann.x.toFixed(1)}%、y=${ann.y.toFixed(1)}%，描述：${ann.text || "未填写"}`
+        ann =>
+          `引用图 ${submittedVisualReferences.findIndex(reference => reference.composerReferenceKey === `annotation:${ann.id}`) + 1}（注释）：来自「${ann.title}」，位置 x=${ann.x.toFixed(1)}%、y=${ann.y.toFixed(1)}%，描述：${ann.text || "未填写"}`
       )
       .join("\n");
     const routedPrompt = annotationContext
       ? [
           `上下文：${context}`,
-          "用户选择了多个画面注释点，请根据这些注释点的图片、位置和文案组合生成一张全新的图片。",
+          "请依据用户原始请求理解注释图片、位置和文案，不得自行改变用户指定的数量、主体或创作方式。",
           annotationContext,
           `用户请求：${submittedComposerPrompt}`,
         ].join("\n")
       : hasVisualReferences
         ? `上下文：${context}\n用户按顺序提供了图文混排提示词，请严格理解引用图与其前后描述之间的关系。\n用户请求：${submittedComposerPrompt}`
         : submittedComposerPrompt;
-    const assistantImages: ImageGeneratorReferenceAsset[] =
-      submittedVisualReferences;
+    const imageContext = resolveAssistantImageContext({ prompt: rawSubmittedComposerPrompt, messages, referencedAssets: submittedVisualReferences });
+    const assistantImages: ImageGeneratorReferenceAsset[] = activeSkill
+      ? submittedVisualReferences
+      : imageContext.references.map(asset => ({ ...asset, title: asset.title || "历史参考图" }));
     try {
       if (explicitReferenceDecision) {
         setSubmittingKind("text");
@@ -25937,11 +26050,42 @@ function CanvasAssistantPanel({
         }]);
         return;
       }
+      if (imageContext.missingContext && (activeSkill || assistantModelTab === "image" || assistantAutoMode)) {
+        throw new Error("这条延伸要求缺少可对应的历史上下文，请明确引用原图和要求后再生成。本次未提交图片任务。");
+      }
       if (activeSkill) {
+        const skillRatio = isAutoRatio(assistantImageRatio)
+          ? getSkillPreferredRatio(activeSkill, DEFAULT_AUTO_RATIO)
+          : assistantImageRatio;
+        const { outputPlan: skillOutputPlan, sizeDecision: promptSizeDecision } = resolveAssistantConversationExecution({
+          prompt: rawSubmittedComposerPrompt,
+          historyMessages: imageContext.historyMessages,
+          selectorCount: assistantImageCount,
+          selectorRatio: assistantImageRatio,
+          resolvedSelectorRatio: resolveImageRatio(skillRatio),
+          memorySources,
+        });
+        const skillReferenceDecision = await planSkillImageReferences({
+          module: "right-skill-reference-router", model: assistantTextModel.id,
+          prompt: rawSubmittedComposerPrompt, referencedAssets: assistantImages,
+          recentMessages: buildAssistantVisualRequirementContext(imageContext.historyMessages),
+          batchRequirement: assistantBatchRequirement(skillOutputPlan),
+          requiredImageCategories: requestedImageCategories(rawSubmittedComposerPrompt),
+        });
+        const skillBatchPlan = prepareAssistantBatchPlan(skillOutputPlan, skillReferenceDecision);
+        const skillCategoryPrompts = prepareAssistantCategoryPrompts({
+          categories: requestedImageCategories(rawSubmittedComposerPrompt), decision: skillReferenceDecision,
+          referenceCount: assistantImages.length, userPrompt: rawSubmittedComposerPrompt, sourcePrompt: "",
+          sourceMessages: imageContext.historyMessages,
+        });
+        for (const [category, prompt] of Array.from(skillCategoryPrompts.entries())) {
+          skillCategoryPrompts.set(category, buildSkillAppliedImagePrompt({ activeSkill, skillContext: activeSkillContext, userPrompt: prompt, imagePrompt: "" }));
+        }
+        const skillEditModelId = assistantAutoMode ? DEFAULT_IMAGE_AI_MODEL_ID : assistantImageModel.id;
         const finalImagePrompt = buildSkillAppliedImagePrompt({
           activeSkill,
           skillContext: activeSkillContext,
-          userPrompt: rawSubmittedComposerPrompt,
+          userPrompt: buildAssistantImagePrompt({ userPrompt: rawSubmittedComposerPrompt, imagePrompt: "", historyMessages: imageContext.historyMessages }),
           imagePrompt: routedPrompt,
         });
         /**
@@ -25950,18 +26094,16 @@ function CanvasAssistantPanel({
          * 顺序不能颠倒：技能（如"小红书封面"）自己声明了 canvasSizes 时，
          * 那是比全局默认更强的意图，必须优先。只有技能没声明时才用 DEFAULT_AUTO_RATIO。
          */
-        const skillRatio = isAutoRatio(assistantImageRatio)
-          ? getSkillPreferredRatio(activeSkill, DEFAULT_AUTO_RATIO)
-          : assistantImageRatio;
         const generationId = `right-skill-${activeSkill.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const shouldEditTargetReference =
           activeSkill.capability === "image_edit" &&
           assistantImages.length >= 1;
-        const targetReference = shouldEditTargetReference
-          ? assistantImages[assistantImages.length - 1]
-          : undefined;
+        const targetReferenceIndex = shouldEditTargetReference
+          ? resolveTargetReferenceIndex(assistantImages.length, skillReferenceDecision?.targetImageIndex)
+          : -1;
+        const targetReference = assistantImages[targetReferenceIndex];
         const sourceReferences = shouldEditTargetReference
-          ? assistantImages.slice(0, -1)
+          ? assistantImages.filter((_, index) => index !== targetReferenceIndex)
           : assistantImages;
         const targetDisplaySize =
           targetReference?.width && targetReference?.height
@@ -25972,12 +26114,10 @@ function CanvasAssistantPanel({
          * 2026-11-15 用户规则，事实源 shared/prompt-count-intent.ts。
          * 📌 用 rawSubmittedComposerPrompt（用户原话），理由同下方尺寸裁决。
          */
-        const requestedImageCount = shouldEditTargetReference
-          ? 1
-          : resolveImageCountFromPromptAndSelector({
-              prompt: rawSubmittedComposerPrompt,
-              selectorCount: assistantImageCount,
-            }).count;
+        if (shouldEditTargetReference && assistantBatchRequirement(skillOutputPlan)) {
+          throw new Error("当前编辑技能不能静默把整批方案缩成一张，请使用普通参考生成完成本批方案。");
+        }
+        const requestedImageCount = shouldEditTargetReference ? 1 : skillOutputPlan.count;
         /**
          * 与无 skill 分支共用同一套角色引导语。
          *
@@ -26014,7 +26154,7 @@ function CanvasAssistantPanel({
         // 那时 payload 尚未完成赋值，不能自引用 payload.prompt。
         const skillEditPrompt =
           shouldEditTargetReference && targetReference
-            ? [finalImagePrompt, referenceEditGuidance].join("\n")
+            ? [buildReferenceOrderMapping(assistantImages.length, targetReferenceIndex), finalImagePrompt, referenceEditGuidance].join("\n")
             : finalImagePrompt;
         /**
          * 技能分支同样要吃提示词尺寸意图。
@@ -26027,17 +26167,12 @@ function CanvasAssistantPanel({
          * 基线用 skillRatio（技能自带画幅 > 用户选择 > 9:16），
          * 提示词提到尺寸时才盖过它。
          */
-        const promptSizeDecision = resolveOutputSizeFromPromptAndSelector({
-          prompt: rawSubmittedComposerPrompt,
-          memorySources,
-          selectorRatio: assistantImageRatio,
-          resolvedSelectorRatio: resolveImageRatio(skillRatio),
-        });
+        // 使用上方共享执行规划的尺寸裁决，保留技能画幅回落。
         const payload: ImageGeneratorPayload = {
           projectId,
           prompt: skillEditPrompt,
           model: shouldEditTargetReference
-            ? DEFAULT_IMAGE_AI_MODEL_ID
+            ? skillEditModelId
             : assistantAutoMode
               ? "auto"
               : assistantImageModel.id,
@@ -26068,7 +26203,7 @@ function CanvasAssistantPanel({
                   capability: "image_edit",
                   operation: "edit",
                   imageSrc: targetReference.src,
-                  model: DEFAULT_IMAGE_AI_MODEL_ID,
+                  model: skillEditModelId,
                   prompt: skillEditPrompt,
                   images: sourceReferences,
                   skillId: activeSkill.id,
@@ -26080,6 +26215,15 @@ function CanvasAssistantPanel({
                 }
               : undefined,
         };
+        if (!shouldEditTargetReference && skillOutputPlan.slots) {
+          await generatePlannedPromptImages(payload, skillOutputPlan, skillCategoryPrompts, skillBatchPlan, submissionSignal, finishPreparation.takeover);
+          setMessages(prev => [...prev, {
+            id: `assistant-skill-${Date.now()}`, role: "assistant",
+            content: `已使用「${activeSkill.name}」根据整批规划生成图片。`, timestamp: new Date(),
+          }]);
+          return;
+        }
+        finishPreparation.takeover(payload.generationId!, 0, payload.count || 1);
         dispatchImageGenerationTask(
           { ...payload, status: "pending" },
           projectId
@@ -26089,7 +26233,7 @@ function CanvasAssistantPanel({
           shouldEditTargetReference && targetReference
             ? await editImageWithPrompt({
                 imageSrc: targetReference.src,
-                model: DEFAULT_IMAGE_AI_MODEL_ID,
+                model: skillEditModelId,
                 prompt: payload.prompt,
                 referencedAssets: sourceReferences,
                 skillId: activeSkill.id,
@@ -26157,8 +26301,10 @@ function CanvasAssistantPanel({
       // 图文混排必须让大模型把「引用图 N」这类占位编号翻译成画面描述，
       // 否则 imagePrompt 直接喂给图片模型是读不懂的。此时仍要路由，
       // 但下面会把结果强制钳到 image，绝不允许回落成文字。
-      const needsReferenceComprehension =
-        hasExplicitImageModel && submittedImages.length > 0;
+      const needsReferenceComprehension = hasExplicitImageModel && assistantImages.length > 0;
+      if (imageContext.missingContext && assistantModelTab === "image") {
+        throw new Error("这条延伸要求缺少可对应的原图，请引用包含编号方案的图片后再生成。本次未提交图片任务。");
+      }
       /**
        * 「一键同款」计费护栏（2026-11-14 用户要求：同款单张 ≤ 90 积分）。
        * 命中时：不走大模型路由（省 20）、不下发目标像素（锁 1k）、不走 image_edit（避开 180），
@@ -26172,6 +26318,15 @@ function CanvasAssistantPanel({
         sameStyleReferenceIds: sameStyleReferenceIdsRef.current,
         hasActiveSkill: Boolean(activeSkill),
       });
+      const conversationExecution = resolveAssistantConversationExecution({
+        prompt: rawSubmittedComposerPrompt,
+        historyMessages: imageContext.historyMessages,
+        selectorCount: assistantImageCount,
+        selectorRatio: assistantImageRatio,
+        resolvedSelectorRatio: resolveImageRatio(assistantImageRatio),
+        memorySources,
+      });
+      const batchRequirement = assistantBatchRequirement(conversationExecution.outputPlan);
       const shouldRouteIntent =
         !isSameStyle &&
         ((assistantAutoMode && availableAssistantImageModels.length > 0) ||
@@ -26183,7 +26338,9 @@ function CanvasAssistantPanel({
             prompt: routedPrompt,
             referencedAssets: assistantImages,
             // 带图历史：让「这张再暗一点」这类指代有据可循。
-            recentMessages: buildAssistantContext(messages),
+            recentMessages: buildAssistantVisualRequirementContext(imageContext.historyMessages),
+            requiredImageCategories: requestedImageCategories(rawSubmittedComposerPrompt),
+            batchRequirement,
             preferImageWhenReferences: true,
             allowReferenceSearch: !hasAnnotationReferences,
             // 图文混排时交给 claude-opus-5 读图 + 读文案后裁决。
@@ -26192,9 +26349,14 @@ function CanvasAssistantPanel({
             // `hasReferences && preferImageWhenReferences` 分支会直接 early return，
             // **一次大模型都不调**，imagePrompt 就是原始的图文混排字符串，
             // 里面还留着「引用图 1：xxx」这种占位编号，图片模型根本读不懂图文关系。
-            forceModelDecision: submittedImages.length > 0,
+            forceModelDecision: assistantImages.length > 0 || imageContext.needsHistory,
           })
         : null;
+      if (submissionSignal.aborted || referenceEpoch !== referenceSubmissionEpochRef.current) return;
+      if (!isSameStyle && assistantImages.length > 0 && (hasExplicitImageModel || routedDecision?.mode === "image" || hasAnnotationReferences)
+        && (routedDecision?.mode !== "image" || !routedDecision.modelImagePromptValidated)) {
+        throw new Error("未能完整理解引用图与用户要求的对应关系，本次未提交图片任务。请明确引用关系后重试。");
+      }
 
       /**
        * 选定图片模型时把判定结果**强制钳到 image**。
@@ -26241,6 +26403,7 @@ function CanvasAssistantPanel({
           ? "image"
           : "text"
       );
+      if (shouldReplyWithText || (decision?.mode !== "image" && !hasAnnotationReferences)) finishPreparation();
       if (shouldReplyWithText) {
         const result = await callLLM({
           module: "right-ai-assistant-chat",
@@ -26285,22 +26448,35 @@ function CanvasAssistantPanel({
           },
         ]);
       } else if (decision?.mode === "image" || hasAnnotationReferences) {
-        const imagePrompt = decision?.imagePrompt?.trim() || routedPrompt;
-        const finalImagePrompt = buildSkillAppliedImagePrompt({
-          activeSkill: null,
-          skillContext: "",
+        if (imageContext.missingContext) {
+          throw new Error("这条延伸要求缺少可对应的原图，请引用包含编号方案的图片后再生成。本次未提交图片任务。");
+        }
+        const { outputPlan, sizeDecision: promptSizeDecision } = conversationExecution;
+        const batchPlan = prepareAssistantBatchPlan(outputPlan, decision);
+        const contextSourcePrompt = imageContext.needsHistory
+          ? imageContext.historyMessages.filter(message => message.role === "user").map(message => message.content).filter(Boolean).join("\n")
+          : "";
+        const unnumberedImagePrompt = buildAssistantImagePrompt({
           userPrompt: rawSubmittedComposerPrompt,
-          imagePrompt,
+          imagePrompt: "",
+          historyMessages: imageContext.historyMessages,
         });
+        const categoryPromptInput = {
+          categories: isSameStyle ? [] : requestedImageCategories(rawSubmittedComposerPrompt),
+          decision,
+          referenceCount: assistantImages.length,
+          userPrompt: rawSubmittedComposerPrompt,
+          sourcePrompt: contextSourcePrompt,
+          sourceMessages: imageContext.historyMessages,
+        };
+        const categoryPrompts = prepareAssistantCategoryPrompts(categoryPromptInput);
+        const finalImagePrompt = categoryPrompts.size > 0
+          ? buildAssistantCombinedCategoryPrompt(categoryPrompts)
+          : unnumberedImagePrompt;
         const generationId = `right-assistant-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         // 同款模式下多图也不走 image_edit（按能力固定价 180），改按文生图 + 参考图（模型单价 70）。
-        const shouldEditTargetReference =
-          !isSameStyle && assistantImages.length >= 2;
-        /**
-         * 底图下标由 claude 的语义裁决决定，不再写死最后一张。
-         * decision 缺失（比如没走大模型分支）时 resolveTargetReferenceIndex
-         * 自动回退到「最后一张」，与改动前行为一致。
-         */
+        const shouldEditTargetReference = shouldEditAssistantReferences({ prompt: rawSubmittedComposerPrompt, referenceCount: assistantImages.length, count: outputPlan.count, isSameStyle });
+        // 多图底图必须由有效读图规划明确指定，缺失或越界时停止，不猜最后一张。
         const targetReferenceIndex = shouldEditTargetReference
           ? resolveTargetReferenceIndex(
               assistantImages.length,
@@ -26350,12 +26526,7 @@ function CanvasAssistantPanel({
          * 2026-11-15 用户规则，事实源 shared/prompt-count-intent.ts。
          * 📌 用 rawSubmittedComposerPrompt（用户原话），理由同下方尺寸裁决。
          */
-        const requestedImageCount = shouldEditTargetReference
-          ? 1
-          : resolveImageCountFromPromptAndSelector({
-              prompt: rawSubmittedComposerPrompt,
-              selectorCount: assistantImageCount,
-            }).count;
+        const requestedImageCount = shouldEditTargetReference ? 1 : outputPlan.count;
         /**
          * 图文混排出图优先用 gem。
          *
@@ -26379,9 +26550,17 @@ function CanvasAssistantPanel({
         // 三处必须完全一致，之前分散写三遍是改漏的温床。
         const referenceEditModelId = preferGemForComposedReferences
           ? COMPOSED_REFERENCE_IMAGE_MODEL_ID
-          : DEFAULT_IMAGE_AI_MODEL_ID;
+          : !assistantAutoMode
+            ? assistantImageModel.id
+            : DEFAULT_IMAGE_AI_MODEL_ID;
         const referenceEditPrompt = [
-          finalImagePrompt,
+          shouldEditTargetReference ? buildReferenceOrderMapping(assistantImages.length, targetReferenceIndex) : "",
+          shouldEditTargetReference && categoryPrompts.size > 0
+            ? buildAssistantCombinedCategoryPrompt(prepareAssistantCategoryPrompts({
+                ...categoryPromptInput,
+                referenceOrder: [targetReferenceIndex + 1, ...assistantImages.map((_, index) => index + 1).filter(index => index !== targetReferenceIndex + 1)],
+              }))
+            : finalImagePrompt,
           referenceEditGuidance,
         ].join("\n");
         /**
@@ -26395,12 +26574,7 @@ function CanvasAssistantPanel({
          * 后者是大模型改写后的画面描述，"4K" 这类参数词很可能已被改写掉，
          * 拿它去解析等于让用户的尺寸要求随机失效。
          */
-        const promptSizeDecision = resolveOutputSizeFromPromptAndSelector({
-          prompt: rawSubmittedComposerPrompt,
-          memorySources,
-          selectorRatio: assistantImageRatio,
-          resolvedSelectorRatio: resolveImageRatio(assistantImageRatio),
-        });
+        // 数量与尺寸已由同一份相关历史执行规划裁决。
         /**
          * 同款画幅锁（2026-11-14 用户硬规定：同款结果与模板图比例完全一致，
          * 除非用户手动调了比例选择器 / 在提示词里写了尺寸）。
@@ -26420,7 +26594,7 @@ function CanvasAssistantPanel({
               promptSizeSource: promptSizeDecision.source,
             })
           : null;
-        const payload: ImageGeneratorPayload = {
+        const basePayload: ImageGeneratorPayload = {
           projectId,
           prompt: shouldEditTargetReference
             ? referenceEditPrompt
@@ -26492,82 +26666,114 @@ function CanvasAssistantPanel({
                 }
               : undefined,
         };
-        dispatchImageGenerationTask(
-          { ...payload, status: "pending" },
-          projectId
-        );
-        pendingImageTask = payload;
-        const result =
-          shouldEditTargetReference && targetReference
-            ? await editImageWithPrompt({
-                imageSrc: targetReference.src,
-                model: referenceEditModelId,
-                prompt: payload.prompt,
-                referencedAssets: sourceReferences,
-                // 同上：锁底图真实比例，避免结果被上游吸附到错误档位后拉伸。
-                targetWidth: referenceEditAspectLock.width,
-                targetHeight: referenceEditAspectLock.height,
-                preserveSourceSize:
-                  referenceEditAspectLock.preserveSourcePixels,
-                generationId,
-              })
-            : await generateAiImages({ ...payload, signal: submissionSignal });
-        const validImages = getValidGeneratedImages(
-          result.images,
-          requestedImageCount
-        );
-        if (validImages.length === 0) {
-          pendingImageTask = null;
+        // 明确分图或超出单批四张时串行执行，每张有自己的真实任务号与父链。
+        // 不重试未知受理任务；后续失败不抹掉此前已完成的图片。
+        const slots = shouldEditTargetReference ? [null] : outputPlan.slots ?? [null];
+        const slotPrompts = slots.map((slot, index) => slot ? buildAssistantImageSlotPrompt({
+          prompt: slot.category && !isSameStyle ? categoryPrompts.get(slot.category)! : basePayload.prompt,
+          index, total: slots.length, category: slot.category, variantIds: slot.variantIds,
+          totalVariants: outputPlan.totalVariants, variantsPerImage: outputPlan.variantsPerImage, batchPlan,
+        }) : basePayload.prompt);
+        plannedSplitImages = slots.length > 1 ? slots.length : 0;
+        for (let slotIndex = 0; slotIndex < slots.length; slotIndex += 1) {
+          const slot = slots[slotIndex];
+          if (submissionSignal.aborted || referenceEpoch !== referenceSubmissionEpochRef.current) return;
+          const taskPayload: ImageGeneratorPayload = slot ? {
+            ...basePayload,
+            generationId: `${generationId}-part-${slotIndex + 1}`,
+            parentTaskId: generationId,
+            count: 1,
+            prompt: slotPrompts[slotIndex],
+          } : basePayload;
+          // 在 pending 事件触发恢复器之前登记创建归属。即使受理未知，也只能查同一任务，不能双发。
+          const payload: ImageGeneratorPayload = { ...taskPayload, backgroundStartedAt: Date.now() };
+          const taskExpectedCount = payload.count || 1;
+          finishPreparation.takeover(payload.generationId!, slot ? slotIndex : 0, taskExpectedCount);
           dispatchImageGenerationTask(
-            {
-              ...payload,
-              status: "failed",
-              error: "AI 未返回可用图片，请稍后重试",
-            },
+            { ...payload, status: "pending" },
             projectId
           );
-          throw new Error("AI 未返回可用图片，请稍后重试");
+          pendingImageTask = payload;
+          const result =
+            shouldEditTargetReference && targetReference
+              ? await editImageWithPrompt({
+                  imageSrc: targetReference.src,
+                  model: referenceEditModelId,
+                  prompt: payload.prompt,
+                  referencedAssets: sourceReferences,
+                  // 同上：锁底图真实比例，避免结果被上游吸附到错误档位后拉伸。
+                  targetWidth: referenceEditAspectLock.width,
+                  targetHeight: referenceEditAspectLock.height,
+                  preserveSourceSize:
+                    referenceEditAspectLock.preserveSourcePixels,
+                  generationId: payload.generationId,
+                })
+              : await generateAiImages({ ...payload, signal: submissionSignal });
+          const validImages = getValidGeneratedImages(
+            result.images,
+            taskExpectedCount
+          );
+          if (validImages.length === 0) {
+            pendingImageTask = null;
+            dispatchImageGenerationTask(
+              {
+                ...payload,
+                status: "failed",
+                error: "AI 未返回可用图片，请稍后重试",
+              },
+              projectId
+            );
+            throw new Error("AI 未返回可用图片，请稍后重试");
+          }
+          dispatchImageGenerationTask(
+            { ...payload, status: "completed", images: validImages },
+            projectId
+          );
+          pendingImageTask = null;
+          if (slot) completedSplitImages += validImages.length;
+          if (submissionSignal.aborted || referenceEpoch !== referenceSubmissionEpochRef.current) return;
+          setMessages(prev => [
+            ...prev,
+            {
+              id: `assistant-${payload.generationId}`,
+              role: "assistant",
+              /*
+                ⚠️ 这里只写一句状态，**不要**把 imagePrompt 拼进来。
+
+                2026-09-15 用户反馈：「每次生图之后不需要出现一堆过程推理的提示词，
+                就展示状态描述等基本信息即可，否则会导致对话框非常冗长」。
+                imagePrompt 是大模型把需求摊平后的完整画面描述（见 ai-intent.ts
+                的改写要求），动辄数百字，整段回显就是对话框被撑长的直接原因。
+
+                ⚠️⚠️ 但它只是**不展示**，绝不能不记录 —— 下面的 contextImagePrompt
+                仍原样保留。多轮追改（「这张再暗一点」）要在上一版提示词基础上做
+                增量修改，删掉它就等于把追改能力一起删了。
+                展示用的 content 与上下文用的 contextImagePrompt 是两回事。
+              */
+              content: slot
+                ? `已生成第 ${slotIndex + 1}/${slots.length} 张${slot.category ? `（${slot.category} 类方案）` : ""}`
+                : validImages.length < taskExpectedCount
+                  ? `本次要求 ${taskExpectedCount} 张，实际返回 ${validImages.length} 张；未自动补发付费请求。`
+                  : formatImageGeneratedStatus(validImages.length),
+              timestamp: new Date(),
+              /**
+               * 把刚生成的图沉淀进历史。
+               *
+               * 【2026-09-11 新增】此前这里只写一句文字，
+               * 图从未进入上下文，于是下一轮「这张再暗一点」无从指代。
+               * imagePrompt 也一并记下 —— 它可能已被大模型改写过，
+               * 后续追改要在它的基础上增量修改，而不是从用户原话重写。
+               */
+              contextImages: validImages.map((image, index) => ({
+                src: image.src,
+                title: `${rawSubmittedComposerPrompt.slice(0, 20)}${validImages.length > 1 ? ` (${index + 1})` : ""}`,
+              })),
+              contextImagePrompt: payload.prompt,
+              contextImageCategory: slot?.category,
+              contextImageBatchId: slot ? generationId : undefined,
+            },
+          ]);
         }
-        dispatchImageGenerationTask(
-          { ...payload, status: "completed", images: validImages },
-          projectId
-        );
-        pendingImageTask = null;
-        setMessages(prev => [
-          ...prev,
-          {
-            id: `assistant-${Date.now()}`,
-            role: "assistant",
-            /*
-              ⚠️ 这里只写一句状态，**不要**把 imagePrompt 拼进来。
-
-              2026-09-15 用户反馈：「每次生图之后不需要出现一堆过程推理的提示词，
-              就展示状态描述等基本信息即可，否则会导致对话框非常冗长」。
-              imagePrompt 是大模型把需求摊平后的完整画面描述（见 ai-intent.ts
-              的改写要求），动辄数百字，整段回显就是对话框被撑长的直接原因。
-
-              ⚠️⚠️ 但它只是**不展示**，绝不能不记录 —— 下面的 contextImagePrompt
-              仍原样保留。多轮追改（「这张再暗一点」）要在上一版提示词基础上做
-              增量修改，删掉它就等于把追改能力一起删了。
-              展示用的 content 与上下文用的 contextImagePrompt 是两回事。
-            */
-            content: formatImageGeneratedStatus(validImages.length),
-            timestamp: new Date(),
-            /**
-             * 把刚生成的图沉淀进历史。
-             *
-             * 【2026-09-11 新增】此前这里只写一句文字，
-             * 图从未进入上下文，于是下一轮「这张再暗一点」无从指代。
-             * imagePrompt 也一并记下 —— 它可能已被大模型改写过，
-             * 后续追改要在它的基础上增量修改，而不是从用户原话重写。
-             */
-            contextImages: validImages.map((image, index) => ({
-              src: image.src,
-              title: `${imagePrompt.slice(0, 20)}${validImages.length > 1 ? ` (${index + 1})` : ""}`,
-            })),
-            contextImagePrompt: imagePrompt,
-          },
-        ]);
       } else {
         const result = await callLLM({
           module: "right-ai-assistant-chat",
@@ -26597,7 +26803,7 @@ function CanvasAssistantPanel({
        * 用户点停止 → 轮询被 abort → 抛中止错误 → 一路冒泡到这里 →
        * 被当成普通失败弹给用户。用户点的是「停止」，看到的却是「失败」。
        */
-      if (isAiAbortError(error)) return;
+      if (isAiAbortError(error) || submissionSignal.aborted || referenceEpoch !== referenceSubmissionEpochRef.current) return;
       const message = error instanceof Error ? error.message : "请稍后重试";
       /**
        * 只对**计费拦截**收尾占位框：带上计费文案标 failed，
@@ -26616,8 +26822,11 @@ function CanvasAssistantPanel({
       pendingImageTask = null;
       if (explicitReferenceDecision &&
           (referenceEpoch !== referenceSubmissionEpochRef.current || submissionSignal.aborted)) return;
-      notifyAiFailure("AI 助手请求失败", message);
+      notifyAiFailure("AI 助手请求失败", plannedSplitImages > 0
+        ? `本批已完成 ${completedSplitImages}/${plannedSplitImages} 张；已停止提交后续图片，未自动重试。${message}`
+        : message);
     } finally {
+      finishPreparation();
       // ⚠️ 只清理「本轮」的状态。用户可能已经发起了新一轮提交，
       // 旧一轮的 finally 若无条件置 false，会把新一轮的 loading 态吃掉。
       if (explicitReferenceDecision && referenceEpoch === referenceSubmissionEpochRef.current) referenceSubmitLockRef.current = false;
@@ -29134,6 +29343,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     };
   }, []);
   // ── Edit-asset state: zoom in on canvas then show editing prompt bar ──
+  const assistantConversationSnapshotRef = useRef<{ projectId: string; messages: CanvasAssistantMessage[] }>({ projectId, messages: [] });
   const [editAsset, setEditAsset] = useState<{
     id: string;
     title: string;
@@ -29773,6 +29983,22 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     );
   }, [assetMorePanel?.nodeId, setNodes]);
   const containerRef = useRef<HTMLDivElement>(null);
+  const [assistantPreparationNodes, setAssistantPreparationNodes] = useState<Node[]>([]);
+  useEffect(() => {
+    setAssistantPreparationNodes([]);
+    const handlePreparation = (event: Event) => {
+      const detail = (event as CustomEvent<AssistantPreparationEvent>).detail;
+      if (!detail || detail.projectId !== projectId) return;
+      const rect = containerRef.current?.getBoundingClientRect();
+      const center = rect ? screenToFlowPosition({
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+      }) : { x: 120, y: 80 };
+      setAssistantPreparationNodes(current => updateAssistantPreparationNodes(current, detail, projectId, center));
+    };
+    window.addEventListener(ASSISTANT_PREPARATION_EVENT, handlePreparation);
+    return () => window.removeEventListener(ASSISTANT_PREPARATION_EVENT, handlePreparation);
+  }, [projectId, screenToFlowPosition]);
   const pinchScaleRef = useRef(1);
   const middlePanRef = useRef<{
     clientX: number;
@@ -39088,7 +39314,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         /** 局部框选区域（归一化 0~1）；有值时本次走「只改这一块」的局部重绘 */
         region?: RegionSelectRect | null;
       },
-      targetOverride?: { nodeId: string; title: string; src: string }
+      targetOverride?: { nodeId: string; title: string; src: string },
+      historySnapshot?: CanvasAssistantMessage[]
     ) => {
       const target = targetOverride || editAsset;
       if (!target) return;
@@ -39182,6 +39409,117 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       assetEditInFlightRef.current.add(target.nodeId);
       const releaseInFlight = () =>
         assetEditInFlightRef.current.delete(target.nodeId);
+      // 整图参考创作先完成严格规划；占位会触发恢复守护器，不能提前发布。
+      if (!payload.region) {
+        try {
+          const originalImageSrc = getLatestAssetImageSource(target.nodeId);
+          const currentReferences = [
+            { id: target.nodeId, title: target.title, src: originalImageSrc },
+            ...payload.references.map(reference => ({ ...reference })),
+          ];
+          if (currentReferences.some(reference => !reference.src?.trim())) {
+            throw new Error("引用图未完整载入，本次未提交图片任务。请重新引用后再试。");
+          }
+          const imageContext = resolveAssistantImageContext({
+            prompt: payload.prompt,
+            messages: historySnapshot ?? (assistantConversationSnapshotRef.current.projectId === projectId
+              ? assistantConversationSnapshotRef.current.messages : []),
+            referencedAssets: currentReferences,
+          });
+          if (imageContext.missingContext) {
+            throw new Error("这条延伸要求缺少可对应的历史上下文，请明确引用原图和要求后再生成。本次未提交图片任务。");
+          }
+          const submittedReferences = [...currentReferences];
+          for (const reference of imageContext.references) {
+            if (!submittedReferences.some(current => current.src === reference.src)) {
+              submittedReferences.push({ ...reference, title: reference.title || "历史参考图" });
+            }
+          }
+          const naturalSize = await getImageNaturalSize(originalImageSrc);
+          const aspectLock = resolveEditAspectLock({
+            sourceWidth: naturalSize?.width, sourceHeight: naturalSize?.height,
+            prompt: payload.prompt, selectedRatio: payload.ratio,
+          });
+          const { outputPlan, sizeDecision } = resolveAssistantConversationExecution({
+            prompt: payload.prompt, historyMessages: imageContext.historyMessages,
+            selectorCount: payload.count, selectorRatio: payload.ratio,
+            resolvedSelectorRatio: aspectLock.ratio,
+          });
+          const recentMessages = buildAssistantVisualRequirementContext(imageContext.historyMessages);
+          const categories = requestedImageCategories(payload.prompt);
+          const decision = payload.skill && categories.length === 0
+            ? await planSkillImageReferences({
+                module: "quick-edit-reference-router", model: DEFAULT_TEXT_MODEL,
+                prompt: payload.prompt, referencedAssets: submittedReferences, recentMessages,
+                batchRequirement: assistantBatchRequirement(outputPlan),
+              })
+            : await routeCreativeIntent({
+                module: "quick-edit-reference-router", model: DEFAULT_TEXT_MODEL,
+                prompt: payload.prompt, referencedAssets: submittedReferences, recentMessages,
+                requiredImageCategories: categories, forceModelDecision: true,
+                batchRequirement: assistantBatchRequirement(outputPlan),
+                preferImageWhenReferences: true, allowReferenceSearch: false,
+              });
+          requireValidatedImageReferences(submittedReferences.length, decision);
+          const batchPlan = prepareAssistantBatchPlan(outputPlan, decision);
+          const categoryPrompts = prepareAssistantCategoryPrompts({
+            categories, decision, referenceCount: submittedReferences.length,
+            userPrompt: payload.prompt,
+            sourcePrompt: imageContext.historyMessages.filter(message => message.role === "user").map(message => message.content).join("\n"),
+            sourceMessages: imageContext.historyMessages,
+          });
+          const contextualPrompt = buildAssistantImagePrompt({
+            userPrompt: payload.prompt, imagePrompt: "", historyMessages: imageContext.historyMessages,
+          });
+          const width = sizeDecision.width ?? aspectLock.width;
+          const height = sizeDecision.height ?? aspectLock.height;
+          const prompt = categoryPrompts.size > 0
+            ? buildAssistantCombinedCategoryPrompt(categoryPrompts)
+            : payload.skill ? buildSkillAppliedImagePrompt({
+                activeSkill: payload.skill, skillContext: buildSkillPromptContext(payload.skill),
+                userPrompt: contextualPrompt, imagePrompt: "",
+              }) : contextualPrompt;
+          const generationId = `image-quick-edit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const model = payload.model && payload.model !== AUTO_AI_MODEL.id ? payload.model : DEFAULT_IMAGE_AI_MODEL_ID;
+          const isSingleLocalEdit = !categories.length && shouldEditAssistantReferences({
+            prompt: payload.prompt, referenceCount: Math.max(2, submittedReferences.length),
+            count: outputPlan.count, isSameStyle: false,
+          });
+          if (isSingleLocalEdit) {
+            await runDerivedImageGeneration({
+              sourceNode, prompt, generationId, model, style: payload.skill?.name || "快捷编辑结果",
+              nextW: width, nextH: height, resultCount: 1, inPlaceRepaintNodeId: target.nodeId,
+              backgroundTaskInput: {
+                capability: "image_edit", operation: "edit", imageSrc: originalImageSrc,
+                prompt, model, images: submittedReferences.slice(1), skillId: payload.skill?.id,
+                targetWidth: width, targetHeight: height,
+                preserveSourceSize: sizeDecision.source !== "prompt" && aspectLock.preserveSourcePixels,
+              },
+              run: () => editImageWithPrompt({
+                generationId, imageSrc: originalImageSrc, prompt, model,
+                referencedAssets: submittedReferences.slice(1), skillId: payload.skill?.id,
+                targetWidth: width, targetHeight: height,
+              }),
+            });
+            return true;
+          }
+          await generatePlannedPromptImages({
+            projectId, generationId, prompt,
+            model,
+            ratio: sizeDecision.ratio, targetWidth: width, targetHeight: height,
+            count: outputPlan.count, style: payload.skill?.name || "快捷编辑结果",
+            referencesEnabled: true, referencedAssets: submittedReferences, skillId: payload.skill?.id,
+            placement: getDerivedImagePlacement(sourceNode, width, height),
+            displaySize: { w: width, h: height }, titleBase: payload.skill?.name || "快捷编辑结果",
+          }, outputPlan, categoryPrompts, batchPlan);
+        } catch (error) {
+          notifyAiFailure("快捷编辑失败", error instanceof Error ? error.message : "请稍后重试");
+          return false;
+        } finally {
+          releaseInFlight();
+        }
+        return true;
+      }
       const latestImageSrc =
         (await getVisibleAssetImageSource(target.nodeId)) || target.src;
       const sourceSize = getCanvasNodeSize(sourceNode);
@@ -39231,6 +39569,14 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           return;
         }
       }
+      try {
+        const regionPlan = planAssistantImageOutputs({ prompt: payload.prompt, selectorCount: payload.count });
+        if (assistantBatchRequirement(regionPlan)) throw new Error("选区编辑暂不支持整批方案分组，请取消选区后使用参考生成；本次未提交图片任务。");
+      } catch (error) {
+        notifyAiFailure("局部重绘失败", error instanceof Error ? error.message : "方案要求无效");
+        releaseInFlight();
+        return false;
+      }
       const skill = payload.skill || null;
       const skillRatio = getSkillPreferredRatio(skill, "");
       const selectedRatio =
@@ -39241,10 +39587,16 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         1,
         Math.min(Number(payload.count) || 1, 4)
       );
-      const skillContext = skill ? buildSkillPromptContext(skill) : "";
       const generationId = `image-quick-edit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const placeholderPrompt =
-        payload.prompt || `基于原图优化：${target.title}`;
+      const finalPrompt = [
+        VIEWPOINT_LOCK_PROMPT_ZH,
+        buildRegionEditPromptPrefix(regionRect),
+        buildSkillAppliedImagePrompt({
+          activeSkill: skill, skillContext: skill ? buildSkillPromptContext(skill) : "",
+          userPrompt: payload.prompt, imagePrompt: "",
+        }),
+      ].join("\n");
+      const placeholderPrompt = finalPrompt;
       const sourceBackgroundSrc = latestImageSrc;
       /**
        * 是否走「就地局部重绘」（2026-09-21）。
@@ -39338,47 +39690,6 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         projectId
       );
       try {
-        // ⚠️ 提示词优化是可选增强，失败不能拖垮出图（见
-        // optimizeImageEditPromptWithFallback 的事故说明）。
-        const optimizedText = await optimizeImageEditPromptWithFallback({
-          module: "image-quick-edit-prompt",
-          images: [
-            { src: latestImageSrc, title: target.title },
-            ...payload.references,
-          ],
-          prompt: [
-            "请理解主图和可选参考图，为图片模型生成一段中文生图提示词。",
-            ...VIEWPOINT_LOCK_REWRITE_RULES_ZH,
-            "只输出可直接给图片模型使用的提示词，不要解释。",
-            `用户要求：${payload.prompt || "请智能优化这张图片，保持主体识别一致。"}`,
-            ...(skill
-              ? [skillContext, "必须优先遵守上方 Skill 的能力说明与执行规则。"]
-              : []),
-          ].join("\n"),
-          fallback:
-            payload.prompt ||
-            `基于原图优化：${target.title}`,
-        });
-        /**
-         * 局部重绘时在优化后的提示词**前面**加一段硬约束。
-         *
-         * ⚠️⚠️⚠️ 顺序不能反。callLLM 那一步的提示词增强会把"保持 / 不要改变 X"
-         *    这类否定约束洗掉（记忆里的 cb247da）—— 所以约束必须加在增强
-         *    **之后**，让它原样进到图片模型。加在增强之前等于没加，且零报错。
-         *
-         * 这段文字承载的是用户那句「边缘要和整图完全融合，不要出现明显的
-         * 分割、割裂」—— 与蒙版羽化是两道并行防线，缺一都会露缝。
-         */
-        /*
-         * ⚠️⚠️⚠️ 视角 / 外形轮廓锁（2026-09-29）：框选与不框选**都要**加，
-         * 同样必须在增强之后。之前不框选时 finalPrompt = optimizedText，
-         * 没有任何硬约束 → 模型换视角、改轮廓，零报错。
-         */
-        const finalPrompt = [
-          VIEWPOINT_LOCK_PROMPT_ZH,
-          ...(regionRect ? [buildRegionEditPromptPrefix(regionRect)] : []),
-          `具体修改要求：${optimizedText}`,
-        ].join("\n");
         const runSingleEdit = async (index: number) =>
           editImageWithPrompt({
             generationId: `${generationId}-img${index}`,
@@ -39480,6 +39791,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     [
       editAsset,
       getDerivedImagePlacement,
+      getLatestAssetImageSource,
       getVisibleAssetImageSource,
       nodesRef,
       projectId,
@@ -39568,20 +39880,19 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         n => n.id === nodeId && n.type === "asset"
       );
       if (!sourceNode) return;
+      const historySnapshot = getExplicitReferenceSearchDecision(payload.prompt) ? []
+        : assistantConversationSnapshotRef.current.projectId === projectId
+          ? [...assistantConversationSnapshotRef.current.messages] : [];
       const title = getAssetNodeDisplayTitle(sourceNode);
-      const promptText = payload.prompt.trim();
-      const refText =
-        payload.references.length > 0
-          ? ` · 参考图 ${payload.references.length} 张`
-          : "";
-      const countText = payload.count > 1 ? ` · ${payload.count} 张` : "";
       if (!getExplicitReferenceSearchDecision(payload.prompt)) window.dispatchEvent(
         new CustomEvent("canvas-assistant-external-message", {
           detail: {
             role: "user",
-            content: TEXT_AI_MODELS.some(model => model.id === payload.model)
-              ? `关于「${title}」：${promptText || "请分析这张图片"}${refText}`
-              : `对「${title}」重新生成：${promptText || "智能优化"}${refText}${countText}`,
+            content: payload.prompt || (TEXT_AI_MODELS.some(model => model.id === payload.model) ? "请分析这张图片" : "智能优化"),
+            contextImages: [
+              { src: getLatestAssetImageSource(nodeId), title },
+              ...payload.references.map(reference => ({ src: reference.src, title: reference.title })),
+            ],
           },
         })
       );
@@ -39589,9 +39900,9 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         nodeId,
         title,
         src: getLatestAssetImageSource(nodeId),
-      });
+      }, historySnapshot);
     },
-    [getLatestAssetImageSource, handleAssetEditSubmit, nodesRef]
+    [getLatestAssetImageSource, handleAssetEditSubmit, nodesRef, projectId]
   );
   /**
    * 3D 画布悬浮框的提交（2026-10-30）：提示词 + 模型 + 3D 当前视角 → 一张新图。
@@ -41308,7 +41619,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
   //    extractedTextPanelOpen、reversePromptPanelOpen 都没接上，表现为
   //    「面板被旁边的图片压住」且零报错。现在收口到 floating-panel-layer，
   //    新增面板只需往 FLOATING_PANEL_FLAGS 加字段名，别再在这里写分支。
-  const displayNodes = orderNodesForFloatingPanels(displayNodesBase);
+  const displayNodes = orderNodesForFloatingPanels(mergeAssistantPreparationNodes(displayNodesBase, assistantPreparationNodes, projectId));
 
   return (
     <div
@@ -41860,6 +42171,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
 
       <CanvasAssistantPanel
         projectId={projectId}
+        conversationSnapshotRef={assistantConversationSnapshotRef}
         isDark={isDark}
         collapsed={isAssistantCollapsed}
         panelWidth={assistantPanelWidth}

@@ -91,13 +91,12 @@ describe("frame 后端真实像素输出（上游全部 mock）", () => {
     expect(input.targetWidth).toBe(4096);
     expect(fetch).not.toHaveBeenCalled();
   });
-  it("auto fallback 也统一 contain", async () => {
-    const png = await coloredEdges();
-    vi.mocked(vod.generateImageWithVod).mockRejectedValueOnce(new Error("mock gateway failure"))
-      .mockResolvedValue({ taskId: "fallback-frame", images: [{ src: `data:image/png;base64,${png.toString("base64")}` }] });
-    const out = await generateImages({ prompt: "完整构图", model: "auto", frameTarget: target });
-    expect(vod.generateImageWithVod).toHaveBeenCalledTimes(2);
-    await expectContained(out.images[0].src);
+  it("auto 上游失败必须原样失败关闭，不重复创建 frame 图片", async () => {
+    vi.mocked(vod.generateImageWithVod).mockRejectedValueOnce(new Error("mock gateway failure"));
+    await expect(generateImages({ prompt: "完整构图", model: "auto", frameTarget: target }))
+      .rejects.toThrow("mock gateway failure");
+    expect(vod.generateImageWithVod).toHaveBeenCalledTimes(1);
+    expect(fetch).not.toHaveBeenCalled();
   });
   it("中转出口及缺图补张同样 contain，补张不丢 frameTarget", async () => {
     vi.stubEnv("AI_IMAGE_API_KEY", "mock-key");
@@ -137,11 +136,23 @@ describe("frame 后端真实像素输出（上游全部 mock）", () => {
     expect(vod.generateImageWithVod).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
   });
+  it.each([
+    [undefined, undefined, false],
+    [false, undefined, false],
+    [true, undefined, true],
+    [true, target, false],
+  ] as const)("增强请求 %s、frame %j 实际为 %s", async (enhancePrompt, frameTarget, expected) => {
+    const src = `data:image/png;base64,${(await coloredEdges()).toString("base64")}`;
+    vi.mocked(vod.generateImageWithVod).mockResolvedValue({ images: [{ src, width: 40, height: 40 }] });
+    await generateImages({ prompt: "海报", model: "vod-og26-medium", enhancePrompt, frameTarget });
+    expect(vod.generateImageWithVod).toHaveBeenCalledWith(expect.objectContaining({ enhancePrompt: expected }));
+    expect(fetch).not.toHaveBeenCalled();
+  });
   it("普通生成不重编码、不改变上游尺寸或提示词增强默认值", async () => {
     const src = `data:image/png;base64,${(await coloredEdges()).toString("base64")}`;
     vi.mocked(vod.generateImageWithVod).mockResolvedValue({ images: [{ src, width: 40, height: 40 }] });
     const out = await generateImages({ prompt: "海报", model: "vod-og26-medium", ratio: "3:4" });
     expect(out.images).toEqual([{ src, width: 40, height: 40 }]);
-    expect(vod.generateImageWithVod).toHaveBeenCalledWith(expect.objectContaining({ aspectRatio: "3:4", resolution: "1K", enhancePrompt: true, prompt: "海报" }));
+    expect(vod.generateImageWithVod).toHaveBeenCalledWith(expect.objectContaining({ aspectRatio: "3:4", resolution: "1K", enhancePrompt: false, prompt: "海报" }));
   });
 });
