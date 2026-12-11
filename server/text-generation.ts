@@ -34,6 +34,8 @@ type TextGenerateInput = {
   model?: string;
   modelSelection?: "manual";
   module?: string;
+  /** 服务端规划入口专用；格式失败直接终止，不修补正文或请求下一模型。 */
+  outputContract?: "visual-planning-json";
   /** 服务端业务调用方验证最终正文；不合格时尝试下一候选，不降级成功标准。 */
   validateOutput?: (text: string) => boolean;
 };
@@ -44,7 +46,7 @@ type ChatCompletionResponse = {
   requestId?: string;
   task_id?: string;
   taskId?: string;
-  choices?: Array<{ message?: { content?: string } }>;
+  choices?: Array<{ message?: { content?: string }; finish_reason?: string | null }>;
   output_text?: string;
   usage?: { prompt_tokens?: number; completion_tokens?: number };
   error?: { message?: string };
@@ -62,6 +64,20 @@ function safeParseJson<T>(raw: string): T | null {
   } catch {
     return null;
   }
+}
+
+class VisualPlanningOutputError extends Error {
+  constructor() {
+    super("视觉规划未返回完整有效的JSON对象，已停止；未自动修补或重试，请重新发起。");
+  }
+}
+
+function assertVisualPlanningOutput(output: unknown, finishReason?: string | null): void {
+  if (finishReason != null && finishReason !== "stop") throw new VisualPlanningOutputError();
+  if (typeof output !== "string" || !output.trim()) throw new VisualPlanningOutputError();
+  let parsed: unknown;
+  try { parsed = JSON.parse(output); } catch { throw new VisualPlanningOutputError(); }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new VisualPlanningOutputError();
 }
 
 function getChatEndpoint(baseUrl: string) {
@@ -99,19 +115,38 @@ function redactFailure(error: unknown): string {
   return message.replace(/[\r\n\t]+/g, " ").slice(0, 400);
 }
 
+class TextRequestTimeoutError extends Error {
+  constructor(public readonly timeoutMs: number) {
+    super(`文本请求超时（${timeoutMs}ms）`);
+  }
+}
+
+function requiresVisualRequestBudget(input: TextGenerateInput): boolean {
+  return input.outputContract === "visual-planning-json" || Boolean(
+    input.images?.length || input.messages?.some(message =>
+      message.images?.length || (Array.isArray(message.content) &&
+        message.content.some(part => part.type === "image_url"))
+    )
+  );
+}
+
 async function withTextRequestTimeout<T>(
-  run: (signal: AbortSignal) => Promise<T>
+  run: (signal: AbortSignal) => Promise<T>,
+  visualRequest: boolean,
+  remainingBudgetMs = Infinity
 ): Promise<T> {
   const configured = Number(process.env.AI_TEXT_CANDIDATE_TIMEOUT_MS);
-  const timeoutMs =
+  const candidateBudgetMs =
     Number.isFinite(configured) && configured > 0
       ? Math.min(120_000, Math.max(1, Math.round(configured)))
-      : 30_000;
+      : visualRequest ? 120_000 : 30_000;
+  const timeoutMs = Math.min(candidateBudgetMs, remainingBudgetMs);
+  if (timeoutMs <= 0) throw new TextRequestTimeoutError(0);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      reject(new Error(`文本请求超时（${timeoutMs}ms）`));
+      reject(new TextRequestTimeoutError(timeoutMs));
       controller.abort();
     }, timeoutMs);
   });
@@ -154,7 +189,7 @@ function latestUserText(input: TextGenerateInput): string {
 
 /** 只收口直接身份问句，不把引用、翻译、写人物简介等业务请求截成模型名。 */
 function isDirectIdentityQuestion(input: TextGenerateInput): boolean {
-  if (input.validateOutput) return false;
+  if (input.validateOutput || input.outputContract) return false;
   const module = input.module || "general";
   if (!/^(?:general|chat|.*-chat|chat-node|workspace-chat-generation|帮助与反馈|帮助弹窗)$/.test(module)) return false;
   const text = latestUserText(input).trim().toLowerCase()
@@ -233,6 +268,15 @@ function buildMessages(input: TextGenerateInput, model: string): TextMessage[] {
       role: "system",
       content: `当前能力模块：${input.module || "general"}`,
     },
+    ...(input.outputContract === "visual-planning-json" ? [{
+      role: "system" as const,
+      content: [
+        "本次是结构化视觉规划：只返回一个完整的严格JSON对象，不要Markdown围栏、前后解释、数组或标量。",
+        "遵循用户请求中已有的字段及方案结构。所有键和字符串值使用JSON双引号；字符串内部的ASCII双引号、反斜杠和换行必须正确转义。",
+        '转义示例：{"reply":"保留文字\\"原文\\""}。示例仅说明序列化语法，不是画面内容，不得将示例文字加入规划。',
+        "在输出前检查JSON语法完整性；不得删改用户原话、引用内容、数量尺寸或批次字段来规避转义。",
+      ].join("\n"),
+    }] : []),
     ...imageContext,
     ...messages,
   ];
@@ -246,6 +290,7 @@ function buildMessages(input: TextGenerateInput, model: string): TextMessage[] {
  * Claude 与 Luna 共用文本 baseURL 和文本 key；DeepSeek 用独立 key、同 baseURL。
  * 当前及历史图片完整复用同一份 messages，不把视觉请求降成纯文本。
  * 单独 input.model / AI_TEXT_MODEL 不改序；每候选预算独立且最多三次请求。
+ * 视觉引用/结构化规划默认120秒、普通文本30秒；视觉等待超时不自动换模型补发。
  * 返回本次实际成功的型号，不记忆跨请求的选择或降级结果。
  */
 export async function generateText(
@@ -258,6 +303,10 @@ export async function generateText(
     throw new Error("Missing prompt");
   }
 
+  const visualRequest = requiresVisualRequestBudget(input);
+  // 候选共享240秒发送/等待预算，准备图片也消耗该预算，避免120秒叠成360秒。
+  // 文件解码和追踪落盘屏障不强行中断；这不是整个业务调用的硬截止时间。
+  const visualDeadline = visualRequest ? Date.now() + 240_000 : Infinity;
   const preparedInput = await prepareTextVisualInput(input);
   const identityQuestion = isDirectIdentityQuestion(input);
   const { apiKey, baseUrl } = getProviderConfig();
@@ -291,7 +340,7 @@ export async function generateText(
           body: JSON.stringify({
             model,
             messages: buildMessages(preparedInput, model),
-            temperature: 0.7,
+            temperature: input.outputContract === "visual-planning-json" ? 0 : 0.7,
           }),
         });
         const provider = new URL(baseUrl).host;
@@ -319,8 +368,16 @@ export async function generateText(
           throw new Error(`Chat HTTP ${response.status}${detail}`);
         }
 
-        const output =
-          data?.choices?.[0]?.message?.content || data?.output_text || "";
+        const strictPlanning = input.outputContract === "visual-planning-json";
+        // 严格规划先选协议，再校验原始正文；空/错误类型不能被另一字段掩盖。
+        if (strictPlanning && data?.error != null) throw new VisualPlanningOutputError();
+        const output = strictPlanning
+          ? (data && Object.prototype.hasOwnProperty.call(data, "choices")
+            ? data.choices?.[0]?.message?.content : data?.output_text)
+          : data?.choices?.[0]?.message?.content || data?.output_text || "";
+        if (input.outputContract === "visual-planning-json") {
+          assertVisualPlanningOutput(output, data?.choices?.[0]?.finish_reason);
+        }
         if (typeof output !== "string" || !output.trim()) {
           throw new Error("文本模型未返回正文");
         }
@@ -332,9 +389,16 @@ export async function generateText(
           model,
           usage: tokenUsage(data?.usage),
         };
-      });
+      }, visualRequest, visualDeadline - Date.now());
     } catch (error) {
       await assertAiTaskTracePersistence(error);
+      if (error instanceof VisualPlanningOutputError) throw error;
+      if (visualRequest && error instanceof TextRequestTimeoutError) {
+        // abort 只结束本站等待，不能证明上游未处理；不要自动再发给下一模型。
+        throw new Error(
+          `视觉理解/规划等待超时（${error.timeoutMs}ms，${getTextModelDisplayName(model)}），已停止，未自动切换其他模型。上游处理及计费状态未知；请先查看任务记录，避免立即重复提交。`
+        );
+      }
       failures.push(`${model}: ${redactFailure(error)}`);
     }
   }

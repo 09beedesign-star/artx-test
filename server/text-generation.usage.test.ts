@@ -1044,6 +1044,179 @@ describe("自有上传图在候选前准备为原字节", () => {
   });
 });
 
+describe("视觉等待预算与超时不补发", () => {
+  const reference = "data:image/jpeg;base64,offline-reference";
+  const visualInputs = [
+    { label: "当前附件", images: [{ src: reference }] },
+    { label: "历史附件", messages: [{ role: "user" as const, content: "保留参考图", images: [{ src: reference }] }] },
+    { label: "历史内联图", messages: [{ role: "user" as const, content: [{ type: "image_url" as const, image_url: { url: reference } }] }] },
+    { label: "无图严格规划", outputContract: "visual-planning-json" as const },
+  ];
+
+  it.each(visualInputs)("$label 不在30秒中断，45秒正文仍可成功且仅一次请求", async input => {
+    configureTextKeys();
+    vi.useFakeTimers();
+    const { calls } = setupFetch(() => new Promise<Response>(resolve => setTimeout(() => resolve(respond(
+      input.outputContract ? '{"ok":true}' : "保留参考图完成",
+      { usage: { prompt_tokens: 31, completion_tokens: 7 } },
+    )), 45_000)));
+    const generateText = await loadGenerateText();
+    const { label: _label, ...request } = input;
+    const pending = generateText({ prompt: "根据参考生成", ...request });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].init.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await pending).toMatchObject({ model: C, usage: { promptTokens: 31, completionTokens: 7 } });
+    const sent = JSON.parse(String(calls[0].init.body));
+    if (!input.outputContract) expect(JSON.stringify(sent.messages)).toContain(reference);
+    expect(calls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(visualInputs)("$label 默认120秒到期后立即停止，不发第二候选", async input => {
+    configureTextKeys();
+    vi.useFakeTimers();
+    const { calls } = setupFetch(() => new Promise<Response>(() => {}));
+    const generateText = await loadGenerateText();
+    const { label: _label, ...request } = input;
+    const pending = generateText({ prompt: "规划", ...request }).catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].init.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const error = await pending;
+    expect(error).toBeInstanceOf(Error);
+    expect(String(error)).toContain("视觉理解/规划等待超时（120000ms");
+    expect(String(error)).toContain("未自动切换其他模型");
+    expect(String(error)).toContain("计费状态未知");
+    expect(calls[0].init.signal?.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(500_000);
+    expect(calls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["fetch", "body"])("视觉%s停滞遵守显式40ms预算，不自动fallback", async stage => {
+    configureTextKeys();
+    vi.stubEnv("AI_TEXT_CANDIDATE_TIMEOUT_MS", "40");
+    vi.useFakeTimers();
+    const { calls } = setupFetch(() => stage === "fetch"
+      ? new Promise<Response>(() => {})
+      : { ok: true, status: 200, text: () => new Promise<string>(() => {}) } as Response);
+    const generateText = await loadGenerateText();
+    const pending = generateText({ prompt: "读图", images: [{ src: reference }] }).catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(39);
+    expect(calls[0].init.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(String(await pending)).toContain("等待超时（40ms");
+    expect(calls[0].init.signal?.aborted).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([C, L, D])("手动%s视觉超时不触发其余候选", async model => {
+    configureTextKeys();
+    vi.stubEnv("AI_TEXT_CANDIDATE_TIMEOUT_MS", "40");
+    vi.useFakeTimers();
+    const { models } = setupFetch(() => new Promise<Response>(() => {}));
+    const generateText = await loadGenerateText();
+    const pending = generateText({ prompt: "读图", images: [{ src: reference }], model, modelSelection: "manual" }).catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(40);
+    expect(String(await pending)).toContain(getTextModelDisplayName(model));
+    expect(models()).toEqual([model]);
+  });
+
+  it.each(["NaN", "0", "-1", "Infinity", "999999999"])("视觉无效/超大配置%s使用120秒有界预算", async configured => {
+    configureTextKeys();
+    vi.stubEnv("AI_TEXT_CANDIDATE_TIMEOUT_MS", configured);
+    vi.useFakeTimers();
+    const { calls } = setupFetch(() => new Promise<Response>(() => {}));
+    const generateText = await loadGenerateText();
+    const pending = generateText({ prompt: "规划", outputContract: "visual-planning-json" }).catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(calls[0].init.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(String(await pending)).toContain("等待超时（120000ms");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("多个慢HTTP失败不叠成360秒，视觉全链在240秒内终止", async () => {
+    configureTextKeys();
+    vi.useFakeTimers();
+    const { calls, models } = setupFetch((_u, _i, model) => model === D
+      ? new Promise<Response>(() => {})
+      : new Promise<Response>(resolve => setTimeout(() => resolve(fail(503)), 110_000)));
+    const generateText = await loadGenerateText();
+    const pending = generateText({ prompt: "规划", outputContract: "visual-planning-json" }).catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(220_000);
+    expect(models()).toEqual([C, L, D]);
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(calls[2].init.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(String(await pending)).toContain("等待超时（20000ms");
+    expect(calls[2].init.signal?.aborted).toBe(true);
+    expect(calls).toHaveLength(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("收到headers但body超时，已有供应商请求号仍保留", async () => {
+    configureTextKeys();
+    vi.stubEnv("AI_TEXT_CANDIDATE_TIMEOUT_MS", "40");
+    vi.useFakeTimers();
+    setupFetch(() => ({ ok: true, status: 200, headers: new Headers({ "x-request-id": "visual-header-id" }), text: () => new Promise<string>(() => {}) }) as Response);
+    const generateText = await loadGenerateText();
+    const { runWithAiTaskTrace, getAiTaskTraceSnapshot } = await import("./ai-task-context");
+    const context = {};
+    const pending = runWithAiTaskTrace(context, () => generateText({ prompt: "读图", images: [{ src: reference }] })).catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(40);
+    expect(String(await pending)).toContain("等待超时");
+    expect(getAiTaskTraceSnapshot(context).providerRequestIds).toEqual(["visual-header-id"]);
+  });
+
+  it("超时后原fetch迟到返回不触发正文解析或候选补发", async () => {
+    configureTextKeys();
+    vi.stubEnv("AI_TEXT_CANDIDATE_TIMEOUT_MS", "40");
+    vi.useFakeTimers();
+    let release!: (response: Response) => void;
+    const lateBody = vi.fn(async () => JSON.stringify({ choices: [{ message: { content: "迟到" } }] }));
+    const { calls } = setupFetch(() => new Promise<Response>(resolve => { release = resolve; }));
+    const generateText = await loadGenerateText();
+    const pending = generateText({ prompt: "读图", images: [{ src: reference }] }).catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(40);
+    expect(String(await pending)).toContain("等待超时");
+    release({ ok: true, status: 200, text: lateBody } as unknown as Response);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lateBody).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("视觉HTTP明确失败仍按原链兜底，不放宽JSON成功标准", async () => {
+    configureTextKeys();
+    const { models, calls, body } = setupFetch((_u, _i, model) => model === C ? fail(503) : respond('{"ok":true}'));
+    const generateText = await loadGenerateText();
+    await expect(generateText({ prompt: "规划", images: [{ src: reference }], outputContract: "visual-planning-json" }))
+      .resolves.toMatchObject({ model: L, text: '{"ok":true}' });
+    expect(models()).toEqual([C, L]);
+    expect(body(calls[0]).messages.slice(1)).toEqual(body(calls[1]).messages.slice(1));
+  });
+
+  it("追踪落盘失败仍优先阻止后续请求，不被友好超时提示掩盖", async () => {
+    configureTextKeys();
+    vi.stubEnv("AI_TEXT_CANDIDATE_TIMEOUT_MS", "40");
+    vi.useFakeTimers();
+    const { calls } = setupFetch(() => ({ ok: true, status: 200, headers: new Headers({ "x-request-id": "id-before-write-failure" }), text: () => new Promise<string>(() => {}) }) as Response);
+    const generateText = await loadGenerateText();
+    const { runWithAiTaskTrace } = await import("./ai-task-context");
+    const persistenceFailure = new Error("trace write failed");
+    const pending = runWithAiTaskTrace({ onProviderTrace: async () => { throw persistenceFailure; } }, () => generateText({ prompt: "读图", images: [{ src: reference }] })).catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await pending).toBe(persistenceFailure);
+    expect(calls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 describe("多模态与超时保护", () => {
   it.each([
     [C, [C, L, D]],

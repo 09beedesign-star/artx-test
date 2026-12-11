@@ -7,6 +7,7 @@
  * 4. Asset node double-click zoom is disabled; image download is available from the node context menu
  */
 import { getOwnedItem, ownerScopedKey } from "@/lib/owner-storage";
+import { useComposition } from "@/hooks/useComposition";
 import {
   useCallback,
   useState,
@@ -18670,6 +18671,23 @@ function AssetEditPromptBar({
     }
   };
 
+  const promptComposition = useComposition<HTMLTextAreaElement>({
+    onKeyDown: e => {
+      if (e.key !== "Enter" || e.shiftKey) return;
+      // 原生标记兜底；确认候选词时保留默认上屏，只阻止业务冒泡。
+      if (
+        e.nativeEvent.isComposing ||
+        e.nativeEvent.keyCode === 229 ||
+        e.keyCode === 229
+      ) {
+        e.stopPropagation();
+        return;
+      }
+      e.preventDefault();
+      handleSend();
+    },
+  });
+
   const handleUploadRefs = (files: FileList | null) => {
     if (!files?.length) return;
     const imageFiles = Array.from(files).filter(file =>
@@ -19001,12 +19019,9 @@ function AssetEditPromptBar({
           ref={textareaRef}
           value={prompt}
           onChange={e => setPrompt(e.target.value)}
-          onKeyDown={e => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              handleSend();
-            }
-          }}
+          onCompositionStart={promptComposition.onCompositionStart}
+          onCompositionEnd={promptComposition.onCompositionEnd}
+          onKeyDown={promptComposition.onKeyDown}
           className="w-full bg-transparent type-caption leading-relaxed resize-none outline-none"
           style={{ 
             color: text,

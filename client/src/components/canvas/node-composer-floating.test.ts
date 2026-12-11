@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ts from "typescript";
 import { getExplicitReferenceSearchDecision } from "@/lib/ai-intent";
 import { readFileSync } from "node:fs";
@@ -64,6 +64,109 @@ function productionClosure(component: string, name: string, context: Record<stri
   const code = ts.isFunctionDeclaration(node) ? `${node.getText(canvasAst)}; return ${name};` : `return (${node.getText(canvasAst)});`;
   const { outputText } = ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.None } });
   return new Function(...Object.keys(context), outputText)(...Object.values(context));
+}
+
+// 执行完整生产组件及真实 hook；仅替换 React 容器，不替换输入法状态与计时逻辑。
+function floatingImeHarness(options: { busy?: boolean; anchor?: boolean } = {}, componentSource = source) {
+  const canvasAst = ts.createSourceFile("InfiniteCanvas.tsx", componentSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const component = canvasAst.statements.filter((node): node is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(node) && node.name?.text === "AssetEditPromptBar");
+  expect(component).toHaveLength(1);
+  const cells: unknown[] = [];
+  let cursor = 0;
+  const useRef = (initial: unknown) => {
+    const index = cursor++;
+    if (!(index in cells)) cells[index] = { current: initial };
+    return cells[index];
+  };
+  const useState = (initial: unknown) => {
+    const index = cursor++;
+    if (!(index in cells)) cells[index] = initial;
+    return [cells[index], (value: unknown) => {
+      cells[index] = typeof value === "function" ? value(cells[index]) : value;
+    }];
+  };
+  const loadHook = (name: string, context: Record<string, unknown>) => {
+    const text = readFileSync(join(__dirname, "../../hooks", `${name}.ts`), "utf8");
+    const ast = ts.createSourceFile(`${name}.ts`, text, ts.ScriptTarget.Latest, true);
+    const matches = ast.statements.filter((node): node is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(node) && node.name?.text === name);
+    expect(matches, `真实 hook ${name} 必须唯一`).toHaveLength(1);
+    const { outputText } = ts.transpileModule(matches[0].getText(ast), {
+      compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.CommonJS },
+    });
+    return new Function(...Object.keys(context), "exports", `${outputText}; return ${name};`)(...Object.values(context), {});
+  };
+  const usePersistFn = loadHook("usePersistFn", { useRef });
+  const useComposition = loadHook("useComposition", { useRef, usePersistFn });
+  type Element = { type: string; props: Record<string, any>; children: unknown[] };
+  const createElement = (type: string, props: Record<string, any> | null, ...children: unknown[]): Element =>
+    ({ type, props: props || {}, children });
+  const context: Record<string, unknown> = {
+    React: { createElement }, useState, useRef, useComposition,
+    useCallback: (fn: unknown) => fn, useEffect: () => {}, useLayoutEffect: () => {},
+    NODE_COMPOSER_EDIT_AI_MODEL_ID: "vod-jimeng", NODE_COMPOSER_VIEWPORT_BOTTOM_GAP: 16,
+    PROMPT_BAR_FRONT_Z: 50, PROMPT_BAR_BACK_Z: 40,
+    COMPOSER_REF_TOKEN_SIZE: {}, getExplicitReferenceSearchDecision,
+    resolveImageCountFromPromptAndSelector: ({ selectorCount }: { selectorCount: number }) => ({ count: selectorCount }),
+    AUTO_AI_MODEL: { id: "auto" }, toast: vi.fn(),
+    window: { dispatchEvent: vi.fn() }, REGION_SELECT_MODE_EVENT: "region-select-mode",
+    CustomEvent: class { constructor(public type: string, public options?: unknown) {} },
+  };
+  const collectTags = (node: ts.Node) => {
+    if ((ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) && /^[A-Z]/.test(node.tagName.getText(canvasAst))) {
+      context[node.tagName.getText(canvasAst)] = node.tagName.getText(canvasAst);
+    }
+    ts.forEachChild(node, collectTags);
+  };
+  collectTags(component[0]);
+  const { outputText } = ts.transpileModule(component[0].getText(canvasAst), {
+    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.None, jsx: ts.JsxEmit.React },
+  });
+  const renderComponent = new Function(...Object.keys(context), `${outputText}; return AssetEditPromptBar;`)(...Object.values(context));
+  const onSubmit = vi.fn();
+  const onClose = vi.fn();
+  const props = {
+    asset: { id: "ime-asset", title: "原图", src: "data:image/png;base64,QQ==" },
+    isDark: false, canvasRightInset: 0, onSubmit, onClose,
+    anchor: options.anchor === false ? undefined : { left: 100, top: 100, width: 400 },
+    busyState: { busy: options.busy ?? false, title: "图片正在处理中" },
+  };
+  let tree: Element;
+  const render = () => { cursor = 0; tree = renderComponent(props); };
+  const find = (type: string) => {
+    const matches: Element[] = [];
+    const visit = (value: unknown) => {
+      if (Array.isArray(value)) return value.forEach(visit);
+      if (!value || typeof value !== "object" || !("type" in value)) return;
+      const element = value as Element;
+      if (element.type === type) matches.push(element);
+      element.children.forEach(visit);
+    };
+    visit(tree);
+    expect(matches, `真实组件中的 ${type} 必须唯一`).toHaveLength(1);
+    return matches[0].props;
+  };
+  render();
+  const change = (value: string) => { find("textarea").onChange({ target: { value } }); render(); };
+  change("把背景改成蓝色");
+  return {
+    onSubmit, onClose, props, render, change,
+    get textarea() { return find("textarea"); },
+    get send() { return find("SendActionButton"); },
+    start: () => find("textarea").onCompositionStart?.({}),
+    end: () => find("textarea").onCompositionEnd?.({}),
+    key: (overrides: Record<string, unknown> = {}) => {
+      const event = {
+        key: "Enter", shiftKey: false, keyCode: 13,
+        nativeEvent: { isComposing: false, keyCode: 13 },
+        preventDefault: vi.fn(), stopPropagation: vi.fn(), ...overrides,
+      };
+      find("textarea").onKeyDown(event);
+      render();
+      return event;
+    },
+  };
 }
 
 const referencePrompt = "帮我找几张森林参考图";
@@ -142,6 +245,134 @@ function sliceBetween(startMarker: string, endMarker: string): string {
   if (end === -1) throw new Error(`终止锚点失效，找不到：${endMarker}`);
   return source.slice(start, end);
 }
+
+describe("悬浮提示栏 IME：执行完整生产组件与真实 useComposition", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+  const expectConfirmationOnly = (h: ReturnType<typeof floatingImeHarness>, event: ReturnType<ReturnType<typeof floatingImeHarness>["key"]>) => {
+    expect(h.onSubmit).not.toHaveBeenCalled();
+    expect(h.onClose).not.toHaveBeenCalled();
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(event.stopPropagation).toHaveBeenCalledOnce();
+    expect(h.textarea.value).toBe("把背景改成蓝色");
+  };
+
+  it("组合输入中的 Enter 只上屏，不取消默认行为或提交", () => {
+    const h = floatingImeHarness();
+    h.start();
+    expectConfirmationOnly(h, h.key());
+  });
+
+  it.each([
+    ["原生 isComposing", { nativeEvent: { isComposing: true, keyCode: 13 } }],
+    ["原生 keyCode 229", { nativeEvent: { isComposing: false, keyCode: 229 } }],
+    ["合成事件 keyCode 229", { keyCode: 229 }],
+  ])("未收到 compositionstart 时仍以%s兜底", (_name, event) => {
+    const h = floatingImeHarness();
+    expectConfirmationOnly(h, h.key(event));
+  });
+
+  it("Safari 先 compositionend 后 false/13 的确认键在两层 timer 内仍只上屏", () => {
+    const h = floatingImeHarness();
+    h.start();
+    h.end();
+    expect(vi.getTimerCount()).toBe(1);
+    expectConfirmationOnly(h, h.key());
+    vi.runOnlyPendingTimers();
+    expect(vi.getTimerCount()).toBe(1);
+    expectConfirmationOnly(h, h.key());
+    vi.runOnlyPendingTimers();
+    expect(vi.getTimerCount()).toBe(0);
+    const submit = h.key();
+    expect(submit.preventDefault).toHaveBeenCalledOnce();
+    expect(h.onSubmit).toHaveBeenCalledOnce();
+    expect(h.onSubmit).toHaveBeenCalledWith(expect.objectContaining({ prompt: "把背景改成蓝色" }));
+    expect(h.textarea.value).toBe("");
+  });
+
+  it("确认键之后 onChange 上屏并继续编辑，草稿完整保留直到主动 Enter", () => {
+    const h = floatingImeHarness();
+    h.change("修改背景 English");
+    h.start();
+    h.end();
+    const confirm = h.key();
+    h.change("修改背景 English 中文");
+    vi.runAllTimers();
+    h.change("修改背景 English 中文继续补充");
+    expect(h.onSubmit).not.toHaveBeenCalled();
+    expect(confirm.preventDefault).not.toHaveBeenCalled();
+    expect(h.textarea.value).toBe("修改背景 English 中文继续补充");
+    h.key();
+    expect(h.onSubmit).toHaveBeenCalledWith(expect.objectContaining({ prompt: "修改背景 English 中文继续补充" }));
+  });
+
+  it("普通 Enter 提交，Shift+Enter 保留原生换行，其他按键不提交", () => {
+    const h = floatingImeHarness();
+    for (const event of [h.key({ shiftKey: true }), h.key({ key: "a" })]) {
+      expect(event.preventDefault).not.toHaveBeenCalled();
+      expect(event.stopPropagation).not.toHaveBeenCalled();
+    }
+    expect(h.onSubmit).not.toHaveBeenCalled();
+    h.change("第一行\n第二行");
+    h.key();
+    expect(h.onSubmit).toHaveBeenCalledWith(expect.objectContaining({ prompt: "第一行\n第二行" }));
+  });
+
+  it.each([
+    ["断开 compositionstart", "onCompositionStart={promptComposition.onCompositionStart}", "onCompositionStart={undefined}", "active"],
+    ["断开 compositionend", "onCompositionEnd={promptComposition.onCompositionEnd}", "onCompositionEnd={undefined}", "end"],
+    ["绕过 hook 键盘处理", "onKeyDown={promptComposition.onKeyDown}", "onKeyDown={e => { e.preventDefault(); handleSend(); }}", "active"],
+    ["删原生组合标记", "e.nativeEvent.isComposing ||", "false ||", "native"],
+    ["删原生 229", "e.nativeEvent.keyCode === 229 ||", "false ||", "native229"],
+    ["删合成事件 229", "e.keyCode === 229", "false", "synthetic229"],
+    ["错误阻止上屏", "e.stopPropagation();\n        return;", "e.preventDefault();\n        return;", "native"],
+  ])("内存变异自证：%s 必须破坏相应行为", (_label, from, to, scenario) => {
+    const start = source.indexOf("function AssetEditPromptBar(");
+    const end = source.indexOf("function ZoomControlBar(", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const block = source.slice(start, end);
+    expect(block.split(from)).toHaveLength(2);
+    const mutated = source.slice(0, start) + block.replace(from, to) + source.slice(end);
+    const h = floatingImeHarness({}, mutated);
+    if (scenario === "end") {
+      h.start(); h.end(); vi.runAllTimers(); h.key();
+      expect(() => expect(h.onSubmit).toHaveBeenCalledOnce()).toThrow();
+    } else {
+      if (scenario === "active") h.start();
+      const event = h.key(scenario === "native" ? { nativeEvent: { isComposing: true, keyCode: 13 } }
+        : scenario === "native229" ? { nativeEvent: { isComposing: false, keyCode: 229 } }
+        : scenario === "synthetic229" ? { keyCode: 229 } : {});
+      expect(() => expectConfirmationOnly(h, event)).toThrow();
+    }
+  });
+
+  it.each([true, false])("明确点击发送仍提交，anchor=%s 时沿用关闭规则", anchor => {
+    const h = floatingImeHarness({ anchor });
+    h.start();
+    h.send.onClick();
+    h.render();
+    expect(h.onSubmit).toHaveBeenCalledOnce();
+    expect(h.textarea.value).toBe("");
+    expect(h.onClose).toHaveBeenCalledTimes(anchor ? 0 : 1);
+  });
+
+  it("busy 时按钮禁用，真实 Enter 或显式调用点击都不提交或清草稿", () => {
+    const h = floatingImeHarness({ busy: true });
+    expect(h.send.disabled).toBe(true);
+    h.key();
+    h.send.onClick();
+    h.render();
+    expect(h.onSubmit).not.toHaveBeenCalled();
+    expect(h.textarea.value).toBe("把背景改成蓝色");
+    h.props.busyState.busy = false;
+    h.render();
+    expect(h.send.disabled).toBe(false);
+    h.key();
+    expect(h.onSubmit).toHaveBeenCalledOnce();
+  });
+});
 
 describe("参考搜索 Auto：执行实际画布生产闭包", () => {
   it.each([
@@ -780,7 +1011,7 @@ describe("需求 6（2026-09-21）：底部按钮区与全局提示词输入框�
 describe("需求 4：生成内容沉淀到右侧对话框", () => {
   const submit = sliceBetween(
     "const handleNodeComposerSubmit = useCallback(",
-    "[getLatestAssetImageSource, handleAssetEditSubmit, nodesRef]"
+    "[getLatestAssetImageSource, handleAssetEditSubmit, nodesRef, projectId]"
   );
 
   it("切片非空", () => {

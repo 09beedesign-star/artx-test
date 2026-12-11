@@ -17,6 +17,11 @@ export function usesExplicitVisualContent(
 ): boolean {
   if (capability && IMAGE_CONTENT_CAPABILITIES.has(capability)) return true;
   if (typeof input.capability === "string" && IMAGE_CONTENT_CAPABILITIES.has(input.capability)) return true;
+  return isVisualPlanningRequest(input);
+}
+
+/** 只识别已有结构化规划入口，不扩展到普通聊天或纯文本提示词优化。 */
+export function isVisualPlanningRequest(input: Record<string, unknown>): boolean {
   return [input.intent, input.operation, input.module].some(value =>
     typeof value === "string" && VISUAL_PLANNING_OPERATIONS.has(value),
   );

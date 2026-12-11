@@ -7,7 +7,7 @@ import { generateText, type TextMessage } from "./text-generation";
 import { prepareVisualPlanningInput } from "./image-reference-input";
 import { getSkill, matchSkill } from "./skill-registry";
 import { resolveModelRoute, type AiCapability } from "./model-router";
-import { usesExplicitVisualContent } from "./visual-content-policy";
+import { isVisualPlanningRequest, usesExplicitVisualContent } from "./visual-content-policy";
 
 export type OrchestrateRequest = {
   intent?: string;
@@ -214,6 +214,7 @@ export class AIOrchestrator {
           ? "manual"
           : undefined,
         module: capability,
+        outputContract: isVisualPlanningRequest(input) ? "visual-planning-json" : undefined,
         images: visualInput.images,
       });
       return {
