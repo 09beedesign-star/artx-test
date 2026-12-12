@@ -171,6 +171,7 @@ import {
   BadgeCheck,
   ScanSearch,
   SquareDashedMousePointer,
+  Lasso,
   Move,
   PanelTopOpen,
   ImageOff,
@@ -286,12 +287,24 @@ import { AnnotationMaskPreviewDialog } from "./AnnotationMaskPreviewDialog";
 import {
   REGION_SELECT_COMMIT_EVENT,
   REGION_SELECT_MODE_EVENT,
-  REGION_SELECT_MIN_RATIO,
   buildRegionEditPromptPrefix,
   createRegionSelectMask,
   cropRegionThumbnail,
-  type RegionSelectRect,
+  createLassoRegion,
+  appendLassoPoint,
+  isUsableRegionSelection,
+  regionSelectionSvgPoints,
+  type RegionSelection,
+  type RegionSelectPoint,
+  type RegionSelectTool,
 } from "./region-select-mask";
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from "@/components/ui/dropdown-menu";
+import { createRegionSelectTransform } from "./region-select-transform";
 import { Switch } from "@/components/ui/switch";
 import { SendActionButton } from "@/components/ui/send-action-button";
 import {
@@ -7073,6 +7086,8 @@ function AssetNodeComponent({
    */
   const isRegionSelecting = !!(data as { isRegionSelecting?: boolean })
     .isRegionSelecting;
+  const regionSelectTool: RegionSelectTool =
+    (data as { regionSelectTool?: string }).regionSelectTool === "lasso" ? "lasso" : "rect";
   const isExpanding = !!(data as { isExpanding?: boolean }).isExpanding;
   const isCameraViewAdjusting = !!(data as { isCameraViewAdjusting?: boolean })
     .isCameraViewAdjusting;
@@ -8443,8 +8458,12 @@ function AssetNodeComponent({
    *    传像素等于把当前缩放级别烤进数据，用户缩放后同一个框会落在不同位置，
    *    且零报错。比例则与缩放、与原图分辨率都无关。
    */
+  const regionSelectImageRef = useRef<HTMLImageElement | null>(null);
   const regionSelectRectRef = useRef<HTMLDivElement | null>(null);
-  const regionSelectStartRef = useRef<{ x: number; y: number } | null>(null);
+  const regionSelectStartRef = useRef<RegionSelectPoint | null>(null);
+  const regionSelectPointerRef = useRef<number | null>(null);
+  const regionSelectPointsRef = useRef<RegionSelectPoint[]>([]);
+  const [regionSelectLassoPreview, setRegionSelectLassoPreview] = useState<RegionSelectPoint[]>([]);
   const [regionSelectPreview, setRegionSelectPreview] = useState<{
     x: number;
     y: number;
@@ -8454,11 +8473,15 @@ function AssetNodeComponent({
 
   /** 退出框选模式时清掉预览框，避免下次进入时残留上一次的矩形 */
   useEffect(() => {
-    if (!isRegionSelecting) {
-      setRegionSelectPreview(null);
-      regionSelectStartRef.current = null;
-    }
-  }, [isRegionSelecting]);
+    const host = regionSelectRectRef.current;
+    const pointerId = regionSelectPointerRef.current;
+    regionSelectPointerRef.current = null;
+    if (host && pointerId !== null && host.hasPointerCapture(pointerId)) host.releasePointerCapture(pointerId);
+    setRegionSelectPreview(null);
+    regionSelectStartRef.current = null;
+    regionSelectPointsRef.current = [];
+    setRegionSelectLassoPreview([]);
+  }, [isRegionSelecting, regionSelectTool, displaySrc]);
 
   /** 屏幕坐标 → 相对图片的 0~1 比例（并夹取到边界内） */
   const getRegionSelectRatioPoint = useCallback(
@@ -8477,12 +8500,15 @@ function AssetNodeComponent({
 
   const handleRegionSelectPointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (!isRegionSelecting || event.button !== 0) return;
+      if (!isRegionSelecting || event.button !== 0 || regionSelectPointerRef.current !== null) return;
       event.preventDefault();
       event.stopPropagation();
       const point = getRegionSelectRatioPoint(event);
       if (!point) return;
       regionSelectStartRef.current = point;
+      regionSelectPointerRef.current = event.pointerId;
+      regionSelectPointsRef.current = [point];
+      setRegionSelectLassoPreview([point]);
       setRegionSelectPreview({ x: point.x, y: point.y, w: 0, h: 0 });
       event.currentTarget.setPointerCapture(event.pointerId);
     },
@@ -8492,11 +8518,18 @@ function AssetNodeComponent({
   const handleRegionSelectPointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       const start = regionSelectStartRef.current;
-      if (!start || !isRegionSelecting) return;
+      if (!start || !isRegionSelecting || regionSelectPointerRef.current !== event.pointerId) return;
       event.preventDefault();
       event.stopPropagation();
       const point = getRegionSelectRatioPoint(event);
       if (!point) return;
+      if (regionSelectTool === "lasso") {
+        const points = regionSelectPointsRef.current;
+        const rect = event.currentTarget.getBoundingClientRect();
+        regionSelectPointsRef.current = appendLassoPoint(points, point, rect.width, rect.height);
+        setRegionSelectLassoPreview(regionSelectPointsRef.current);
+        return;
+      }
       setRegionSelectPreview({
         x: Math.min(start.x, point.x),
         y: Math.min(start.y, point.y),
@@ -8504,44 +8537,64 @@ function AssetNodeComponent({
         h: Math.abs(point.y - start.y),
       });
     },
-    [getRegionSelectRatioPoint, isRegionSelecting]
+    [getRegionSelectRatioPoint, isRegionSelecting, regionSelectTool]
+  );
+
+  const handleRegionSelectPointerCancel = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (regionSelectPointerRef.current !== event.pointerId) return;
+      event.stopPropagation();
+      regionSelectPointerRef.current = null;
+      regionSelectStartRef.current = null;
+      regionSelectPointsRef.current = [];
+      setRegionSelectLassoPreview([]);
+      setRegionSelectPreview(null);
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    }, []
   );
 
   const handleRegionSelectPointerUp = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       const start = regionSelectStartRef.current;
-      if (!start) return;
+      if (!start || !isRegionSelecting || regionSelectPointerRef.current !== event.pointerId) return;
       event.preventDefault();
       event.stopPropagation();
-      regionSelectStartRef.current = null;
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
       const point = getRegionSelectRatioPoint(event);
+      const points = regionSelectPointsRef.current;
+      regionSelectStartRef.current = null;
+      regionSelectPointerRef.current = null;
+      regionSelectPointsRef.current = [];
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
       if (!point) return;
-      const region = {
-        x: Math.min(start.x, point.x),
-        y: Math.min(start.y, point.y),
-        w: Math.abs(point.x - start.x),
-        h: Math.abs(point.y - start.y),
-      };
-      /*
-       * ⚠️ 过小的框直接丢弃。用户在框选模式下**单击**（而非拖拽）会产生
-       *    w=h=0 的退化矩形；不拦的话会生成一张全黑蒙版（零编辑区），
-       *    上游照样跑一轮、照常计费，最后返回一张"什么都没改"的图 —— 零报错。
-       */
-      if (region.w < REGION_SELECT_MIN_RATIO || region.h < REGION_SELECT_MIN_RATIO) {
+      let region: RegionSelection | null = regionSelectTool === "lasso"
+        ? createLassoRegion(appendLassoPoint(points, point, event.currentTarget.getBoundingClientRect().width, event.currentTarget.getBoundingClientRect().height))
+        : { x: Math.min(start.x, point.x), y: Math.min(start.y, point.y), w: Math.abs(point.x - start.x), h: Math.abs(point.y - start.y) };
+      if (region && (flipX || rotation % 360 !== 0 || hasActiveCrop)) {
+        const host = event.currentTarget;
+        const image = regionSelectImageRef.current;
+        const bounds = host.getBoundingClientRect();
+        const transform = image ? createRegionSelectTransform({
+          frame: bounds,
+          frameSize: { width: host.clientWidth, height: host.clientHeight },
+          naturalWidth: image.naturalWidth, naturalHeight: image.naturalHeight,
+          crop: { x: cropX, y: cropY, w: cropW, h: cropH },
+          cssTransform: window.getComputedStyle(image).transform,
+          objectFit: "contain",
+        }) : null;
+        const screen = (p: RegionSelectPoint) => ({ x: bounds.left + p.x * bounds.width, y: bounds.top + p.y * bounds.height });
+        region = transform && (region.kind === "lasso"
+          ? transform.screenPolygonToSource(region.points.map(screen))
+          : transform.screenRectToSource({ x: bounds.left + region.x * bounds.width, y: bounds.top + region.y * bounds.height, w: region.w * bounds.width, h: region.h * bounds.height }));
+      }
+      if (!isUsableRegionSelection(region)) {
         setRegionSelectPreview(null);
-        toast("框选区域太小", { description: "请拖拽出一个更大的矩形范围" });
+        setRegionSelectLassoPreview([]);
+        toast("选区无效或太小", { description: "请拖拽圈出一个有面积的区域，松手后自动闭合" });
         return;
       }
-      window.dispatchEvent(
-        new CustomEvent(REGION_SELECT_COMMIT_EVENT, {
-          detail: { nodeId, region },
-        })
-      );
+      window.dispatchEvent(new CustomEvent(REGION_SELECT_COMMIT_EVENT, { detail: { nodeId, region } }));
     },
-    [getRegionSelectRatioPoint, nodeId]
+    [getRegionSelectRatioPoint, isRegionSelecting, nodeId, regionSelectTool, flipX, rotation, hasActiveCrop, cropX, cropY, cropW, cropH]
   );
 
   const getRenderedImagePayload = useCallback(async () => {
@@ -9311,6 +9364,7 @@ function AssetNodeComponent({
             </div>
           ) : displaySrc ? (
             <img
+              ref={regionSelectImageRef}
               src={displaySrc}
               alt={displayTitle}
               draggable={false}
@@ -10394,13 +10448,23 @@ function AssetNodeComponent({
               onPointerDown={handleRegionSelectPointerDown}
               onPointerMove={handleRegionSelectPointerMove}
               onPointerUp={handleRegionSelectPointerUp}
-              onPointerCancel={handleRegionSelectPointerUp}
+              onPointerCancel={handleRegionSelectPointerCancel}
+              onLostPointerCapture={handleRegionSelectPointerCancel}
               onClick={event => {
                 event.preventDefault();
                 event.stopPropagation();
               }}
             >
-              {regionSelectPreview && (
+              {regionSelectTool === "lasso" && regionSelectLassoPreview.length > 0 && (
+                <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="套索选区预览">
+                  <polygon
+                    points={regionSelectionSvgPoints({ kind: "lasso", points: regionSelectLassoPreview, x: 0, y: 0, w: 1, h: 1 })}
+                    fill="rgba(22,22,22,0.22)" fillRule="evenodd" stroke="#f5f6f8"
+                    strokeWidth="1.5" vectorEffect="non-scaling-stroke" strokeDasharray="5 3"
+                  />
+                </svg>
+              )}
+              {regionSelectTool === "rect" && regionSelectPreview && (
                 <div
                   className="pointer-events-none absolute"
                   style={{
@@ -10429,7 +10493,7 @@ function AssetNodeComponent({
                   fontSize: 12,
                 }}
               >
-                拖拽框选要修改的局部区域，按 Esc 取消
+                {regionSelectTool === "lasso" ? "按住拖动圈选，松手自动闭合；Esc 取消" : "拖拽框选要修改的局部区域，按 Esc 取消"}
               </div>
             </div>
           )}
@@ -18381,7 +18445,7 @@ function AssetEditPromptBar({
      * 局部框选区域（归一化 0~1）。有值 = 本次是「只改这一块」的局部重绘，
      * 提交链路会据此生成羽化蒙版并切到 preserveSource 模式。
      */
-    region?: RegionSelectRect | null;
+    region?: RegionSelection | null;
   }) => void;
 }) {
   const [prompt, setPrompt] = useState("");
@@ -18416,8 +18480,11 @@ function AssetEditPromptBar({
    *    直到用户发送或手动移除。写成一个状态会导致"标签一出现就又能拖框"。
    */
   const [regionSelecting, setRegionSelecting] = useState(false);
+  const [regionTool, setRegionTool] = useState<RegionSelectTool>("rect");
+  const [regionMenuOpen, setRegionMenuOpen] = useState(false);
+  const regionThumbnailVersion = useRef(0);
   const [regionRef, setRegionRef] = useState<{
-    region: RegionSelectRect;
+    region: RegionSelection;
     thumbnail: string;
   } | null>(null);
 
@@ -18451,7 +18518,7 @@ function AssetEditPromptBar({
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !regionMenuOpen && !e.defaultPrevented) onClose();
     };
     window.addEventListener("keydown", handler);
     /*
@@ -18466,7 +18533,7 @@ function AssetEditPromptBar({
       setTimeout(() => textareaRef.current?.focus(), 80);
     }
     return () => window.removeEventListener("keydown", handler);
-  }, [anchor, onClose]);
+  }, [anchor, onClose, regionMenuOpen]);
 
   /*
    * 前后层切换（2026-09-21）：与节点上的智能文案编辑面板互相压盖时，
@@ -18493,15 +18560,16 @@ function AssetEditPromptBar({
 
   /** 统一的模式设置出口：改 state 的同时把信号广播给节点，两边永不脱节 */
   const setRegionSelectMode = useCallback(
-    (active: boolean) => {
+    (active: boolean, tool: RegionSelectTool = regionTool) => {
       setRegionSelecting(active);
+      setRegionTool(tool);
       window.dispatchEvent(
         new CustomEvent(REGION_SELECT_MODE_EVENT, {
-          detail: { nodeId: asset.id, active },
+          detail: { nodeId: asset.id, active, tool },
         })
       );
     },
-    [asset.id]
+    [asset.id, regionTool]
   );
 
   /*
@@ -18512,24 +18580,31 @@ function AssetEditPromptBar({
    * 吞掉所有点击，用户只能刷新 —— 且零报错。所以复位收口在卸载副作用里。
    */
   useEffect(() => {
+    regionThumbnailVersion.current += 1;
+    setRegionRef(null);
+    setRegionSelectMode(false);
     return () => {
+      regionThumbnailVersion.current += 1;
       window.dispatchEvent(
         new CustomEvent(REGION_SELECT_MODE_EVENT, {
           detail: { nodeId: asset.id, active: false },
         })
       );
     };
-  }, [asset.id]);
+  }, [asset.id, asset.src]);
 
   /** 接收节点传来的框选结果：裁缩略图 → 生成局部引用标签 → 退出选区模式 */
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (
-        e as CustomEvent<{ nodeId?: string; region?: RegionSelectRect }>
+        e as CustomEvent<{ nodeId?: string; region?: RegionSelection }>
       ).detail;
-      if (!detail?.region || detail.nodeId !== asset.id) return;
+      if (!detail?.region || detail.nodeId !== asset.id || !isUsableRegionSelection(detail.region)) return;
       const region = detail.region;
+      const version = ++regionThumbnailVersion.current;
       setRegionSelectMode(false);
+      // 先保存几何，缩略图异步期间发送也不会退化为整图编辑。
+      setRegionRef({ region, thumbnail: "" });
       void (async () => {
         let thumbnail = "";
         try {
@@ -18542,8 +18617,9 @@ function AssetEditPromptBar({
            */
           thumbnail = "";
         }
+        if (regionThumbnailVersion.current !== version) return;
         setRegionRef({ region, thumbnail });
-        toast("已框选局部区域", {
+        toast(region.kind === "lasso" ? "已套索选中局部区域" : "已框选局部区域", {
           description: "在下方输入要如何修改这块区域",
         });
         setTimeout(() => textareaRef.current?.focus(), 60);
@@ -18556,7 +18632,7 @@ function AssetEditPromptBar({
 
   /** 框选模式下按 Esc 只退出框选，不关闭整个面板 */
   useEffect(() => {
-    if (!regionSelecting) return;
+    if (!regionSelecting || regionMenuOpen) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
@@ -18570,7 +18646,7 @@ function AssetEditPromptBar({
      */
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
-  }, [regionSelecting, setRegionSelectMode]);
+  }, [regionSelecting, regionMenuOpen, setRegionSelectMode]);
 
   const text = isDark ? "rgba(255,255,255,0.85)" : "rgba(20,20,36,0.85)";
   const subtext = isDark ? "rgba(255,255,255,0.71)" : "rgba(20,20,36,0.40)";
@@ -18605,16 +18681,28 @@ function AssetEditPromptBar({
    * 用户原话：「生成按钮必须要等图片生成完成之后才能继续点击，避免重复点击造成 crash」。
    * ⚠️ 草稿文字**不清**：用户可以边等边写下一条，完成后直接点发送。
    */
-  const canSendPrompt = hasPromptContent && !isTargetBusy;
+  const canSendPrompt = hasPromptContent && !isTargetBusy && !regionSelecting;
   const sendButtonTitle = isTargetBusy
     ? busyState?.title || "图片正在处理中"
-    : "发送";
+    : regionSelecting ? "请先完成选区，或按 Esc 取消" : "发送";
 
   const handleSend = () => {
     if (isTargetBusy) {
       toast(busyState?.title || "图片正在处理中", {
         description: busyState?.description,
       });
+      return;
+    }
+    if (regionSelecting) {
+      toast("请先完成选区", { description: "在图片上圈出修改范围，或按 Esc 取消选区模式" });
+      return;
+    }
+    if (regionRef && uploadedRefs.length > 0) {
+      toast("选区重绘暂不支持额外参考图", { description: "请移除额外参考图后再提交，或取消局部引用使用整图参考生成" });
+      return;
+    }
+    if (regionRef && TEXT_AI_MODELS.some(item => item.id === model)) {
+      toast("请选择图片模型进行局部重绘");
       return;
     }
     if (canSendPrompt) {
@@ -18655,6 +18743,7 @@ function AssetEditPromptBar({
        * 局部引用是**一次性**的：这一框对应的是这一条指令。
        * 留着不清会让用户下一条全图指令被悄悄限制在上次的框里，且零报错。
        */
+      regionThumbnailVersion.current += 1;
       setRegionRef(null);
       setRegionSelectMode(false);
       /*
@@ -18963,44 +19052,51 @@ function AssetEditPromptBar({
              别再写一个字面量，否则标签尺寸一改这里就对不齐了。
         */}
         {regionSelectEnabled && (
-        <button
-          type="button"
-          data-region-select-toggle
-          onClick={() => {
-            if (regionSelecting) {
-              setRegionSelectMode(false);
-              return;
-            }
-            setRegionSelectMode(true);
-            toast("框选局部区域", {
-              description: "在图片上拖拽出要修改的矩形范围",
-            });
-          }}
-          className="flex shrink-0 items-center justify-center rounded-[var(--radius-md-design)] transition-all active:scale-90"
-          style={{
-            width: 24,
-            height: 24,
-            marginLeft: 2,
-            background: regionSelecting
-              ? "rgba(22,22,22,0.20)"
-              : "transparent",
-            color: regionSelecting
-              ? isDark
-                ? "#f5f6f8"
-                : "#161616"
-              : subtext,
-          }}
-          title={regionSelecting ? "退出框选 (Esc)" : "框选局部区域"}
-          aria-label="框选局部区域"
-          aria-pressed={regionSelecting}
-        >
-          <AiDecoratedIcon
-            size={COMPOSER_REF_TOKEN_SIZE.iconSize}
-            cutoutBg={isDark ? "#161616" : "#f5f6f8"}
-          >
-            <SquareDashedMousePointer size={COMPOSER_REF_TOKEN_SIZE.iconSize} />
-          </AiDecoratedIcon>
-        </button>
+          <DropdownMenu open={regionMenuOpen} onOpenChange={setRegionMenuOpen} modal={false}>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                data-region-select-toggle
+                disabled={isTargetBusy}
+                className="nodrag nopan flex shrink-0 items-center justify-center gap-0.5 rounded-[var(--radius-md-design)] transition-all active:scale-90"
+                onPointerDown={event => event.stopPropagation()}
+                onMouseDown={event => event.stopPropagation()}
+                onClick={event => event.stopPropagation()}
+                style={{ width: 34, height: 24, marginLeft: 2, background: regionSelecting ? "rgba(22,22,22,0.20)" : "transparent", color: regionSelecting ? (isDark ? "#f5f6f8" : "#161616") : subtext }}
+                title="选择局部重绘选区方式"
+                aria-label="选择局部重绘选区方式"
+              >
+                <AiDecoratedIcon size={COMPOSER_REF_TOKEN_SIZE.iconSize} cutoutBg={isDark ? "#161616" : "#f5f6f8"}>
+                  {regionTool === "lasso" ? <Lasso size={COMPOSER_REF_TOKEN_SIZE.iconSize} /> : <SquareDashedMousePointer size={COMPOSER_REF_TOKEN_SIZE.iconSize} />}
+                </AiDecoratedIcon>
+                <ChevronDown size={10} />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align="start" sideOffset={6}
+              className="nodrag nopan min-w-32"
+              style={{ zIndex: 10080, background: isDark ? "#242428" : "#ffffff", color: isDark ? "#f5f6f8" : "#202024" }}
+              onCloseAutoFocus={event => event.preventDefault()}
+              onPointerDown={event => event.stopPropagation()}
+              onClick={event => event.stopPropagation()}
+            >
+              {(["lasso", "rect"] as const).map(tool => (
+                <DropdownMenuItem key={tool} data-region-select-tool={tool}
+                  style={{ color: isDark ? "#f5f6f8" : "#202024" }}
+                  className={isDark ? "[&_svg]:!text-current" : "focus:!bg-black/5 [&_svg]:!text-current"}
+                  onSelect={() => {
+                  regionThumbnailVersion.current += 1;
+                  setRegionSelectMode(true, tool);
+                  toast(tool === "lasso" ? "套索选区" : "框选区域", { description: tool === "lasso" ? "按住鼠标圈出要修改的区域，松手自动闭合；Esc 取消" : "在图片上拖出要修改的矩形范围；Esc 取消" });
+                }}>
+                  {tool === "lasso" ? <Lasso size={15} /> : <SquareDashedMousePointer size={15} />}
+                  {tool === "lasso" ? "套索" : "框选"}
+                  {regionSelecting && regionTool === tool && <Check size={13} className="ml-auto" />}
+                </DropdownMenuItem>
+              ))}
+              {regionSelecting && <DropdownMenuItem style={{ color: isDark ? "#f5f6f8" : "#202024" }} className={isDark ? "" : "focus:!bg-black/5"} onSelect={() => setRegionSelectMode(false)}>退出选区</DropdownMenuItem>}
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
         <div className="flex-1" />
         <button
@@ -19057,7 +19153,7 @@ function AssetEditPromptBar({
                 }`,
                 color: isDark ? "#d4d4d4" : "#444444",
               }}
-              title={`局部区域 ${(regionRef.region.w * 100).toFixed(0)}% × ${(
+              title={`${regionRef.region.kind === "lasso" ? "套索选区（包围范围）" : "局部区域"} ${(regionRef.region.w * 100).toFixed(0)}% × ${(
                 regionRef.region.h * 100
               ).toFixed(0)}%`}
             >
@@ -19082,12 +19178,12 @@ function AssetEditPromptBar({
                 className="type-caption truncate"
                 style={{ maxWidth: COMPOSER_REF_TOKEN_SIZE.labelMaxWidth }}
               >
-                局部引用
+                {regionRef.region.kind === "lasso" ? "套索引用" : "局部引用"}
               </span>
               <button
                 type="button"
                 aria-label="移除局部引用"
-                onClick={() => setRegionRef(null)}
+                onClick={() => { regionThumbnailVersion.current += 1; setRegionRef(null); }}
                 className="flex shrink-0 items-center justify-center transition-opacity hover:opacity-70"
                 style={{ width: 12, height: 12, color: "inherit" }}
               >
@@ -32333,7 +32429,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (
-        e as CustomEvent<{ nodeId?: string; active?: boolean }>
+        e as CustomEvent<{ nodeId?: string; active?: boolean; tool?: RegionSelectTool }>
       ).detail;
       const active = Boolean(detail?.active);
       const nodeId = detail?.nodeId;
@@ -32342,8 +32438,9 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           if (n.type !== "asset") return n;
           const data = n.data as Record<string, unknown>;
           const nextActive = active && n.id === nodeId;
-          if (Boolean(data.isRegionSelecting) === nextActive) return n;
-          return { ...n, data: { ...data, isRegionSelecting: nextActive } };
+          const nextTool = nextActive && detail.tool === "lasso" ? "lasso" : "rect";
+          if (Boolean(data.isRegionSelecting) === nextActive && data.regionSelectTool === nextTool) return n;
+          return { ...n, data: { ...data, isRegionSelecting: nextActive, regionSelectTool: nextTool } };
         })
       );
     };
@@ -39327,7 +39424,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         count: number;
         skill: PendingSkillLoad | null;
         /** 局部框选区域（归一化 0~1）；有值时本次走「只改这一块」的局部重绘 */
-        region?: RegionSelectRect | null;
+        region?: RegionSelection | null;
       },
       targetOverride?: { nodeId: string; title: string; src: string },
       historySnapshot?: CanvasAssistantMessage[]
@@ -39345,6 +39442,10 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
        * 抢同一个节点（generationId 被覆盖、撤销快照错乱），用户侧表现为 crash。
        * 判定与面板提示条同源：getAssetBusyState。
        */
+      if (payload.region && (!isUsableRegionSelection(payload.region) || payload.references.length > 0)) {
+        notifyAiFailure("局部重绘未提交", "请使用有效选区并移除额外参考图后重试");
+        return;
+      }
       const referenceEpoch = assetReferenceEpochRef.current;
       const referenceDecision = getExplicitReferenceSearchDecision(payload.prompt);
       if (referenceDecision) {
@@ -39388,6 +39489,10 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       }
       const selectedTextModel = TEXT_AI_MODELS.find(model => model.id === payload.model);
       if (selectedTextModel) {
+        if (payload.region) {
+          notifyAiFailure("局部重绘未提交", "请选择图片模型进行选区重绘");
+          return;
+        }
         if (assetEditInFlightRef.current.has(target.nodeId)) return;
         assetEditInFlightRef.current.add(target.nodeId);
         try {
@@ -39535,8 +39640,15 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         }
         return true;
       }
-      const latestImageSrc =
-        (await getVisibleAssetImageSource(target.nodeId)) || target.src;
+      let latestImageSrc: string;
+      try {
+        latestImageSrc = (await getVisibleAssetImageSource(target.nodeId)) || target.src;
+        if (!latestImageSrc) throw new Error("无法读取待编辑图片");
+      } catch (error) {
+        releaseInFlight();
+        notifyAiFailure("局部重绘未提交", error instanceof Error ? error.message : "无法读取待编辑图片");
+        return false;
+      }
       const sourceSize = getCanvasNodeSize(sourceNode);
       /*
        * 节点框与主助手面板共用的取值口径：
@@ -39889,6 +40001,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         ratio: CanvasAssistantImageRatio;
         count: number;
         skill: PendingSkillLoad | null;
+        region?: RegionSelection | null;
       }
     ) => {
       const sourceNode = nodesRef.current.find(

@@ -1,73 +1,208 @@
-/**
- * 局部框选重绘 —— 选区 / 蒙版的**唯一事实源**（2026-09-23）。
- *
- * 需求（用户原话）：
- *   「点击该 icon 后鼠标变成选区状态，可以在该图片当中框选对应的内容。
- *     框选完内容之后，悬浮提示词输入框会出现该框选的内容的局部引用标签……
- *     必须保持局部引用标签内容的边缘在修改后要和整图的边缘完全融合在一起，
- *     不要出现明显的分割、割裂的效果。」
- *
- * 📌 为什么单独开文件而不是塞进 InfiniteCanvas.tsx：
- *    这些常量与纯函数被**三方**消费 —— 节点（画选框）、悬浮面板（画标签、
- *    生成蒙版）、测试。写在 3.7 万行的巨文件里，第二个消费方几乎必然会
- *    照抄一份数字出来，于是同一个"羽化半径"有了两个值且永远对不上。
- */
-
-/** 框选完成事件：节点 → 悬浮提示词面板。detail: { nodeId, region } */
+/** 局部编辑的选区几何、缩略图与蒙版共用同一份归一化坐标。 */
 export const REGION_SELECT_COMMIT_EVENT = "asset-region-select-commit";
-
-/** 进入 / 退出框选模式事件：悬浮提示词面板 → 画布。detail: { nodeId, active } */
 export const REGION_SELECT_MODE_EVENT = "asset-region-select-mode";
-
-/**
- * 有效选区的最小边长（占图片短边的比例）。
- *
- * ⚠️ 低于这个值一律判为「误点」而不是「小选区」：
- *    用户在框选模式下单击会产生 w=h=0 的退化矩形，生成出来是一张
- *    **零编辑区**的全黑蒙版。上游不会因此报错 —— 它会照常跑完、照常计费，
- *    然后返回一张和原图一模一样的结果。用户只会觉得"点了没反应"。
- */
 export const REGION_SELECT_MIN_RATIO = 0.02;
-
-/**
- * ⭐⭐⭐ 蒙版边缘羽化半径（占图片短边的比例）。
- *
- * 这是「边缘完全融合、不割裂」这条需求的**技术承载点**。
- *
- * 后端 `__testCompositeSourcePreservingImageEdit` 的贴回是
- * 逐像素按蒙版 alpha 做**加权混合**：
- *     输出 = 原图 × alpha + 模型输出 × (1 - alpha)
- * 所以蒙版边缘只要是硬边（alpha 从 255 直接跳到 0），贴回结果就会在
- * 选框边界上出现一条**一像素宽的硬切缝** —— 正是用户说的"明显的分割、割裂"。
- *
- * 羽化后 alpha 在边界上是连续渐变的，混合结果自然过渡，肉眼找不到接缝。
- *
- * 📌 判据：**羽化不是"美化"，是这条需求能否成立的前提。**
- *    去掉它功能照样跑通、照样出图、零报错 —— 只是每张图都带一圈框痕。
- */
 export const REGION_SELECT_FEATHER_RATIO = 0.04;
-
-/** 羽化半径的像素上下限：太小看得见缝，太大会把选区外的内容也卷进来 */
 export const REGION_SELECT_FEATHER_MIN_PX = 8;
 export const REGION_SELECT_FEATHER_MAX_PX = 96;
+export const REGION_SELECT_MAX_LASSO_POINTS = 512;
 
 export type RegionSelectRect = {
-  /** 左上角 x，占图片宽度的比例（0~1） */
   x: number;
-  /** 左上角 y，占图片高度的比例（0~1） */
   y: number;
-  /** 宽度，占图片宽度的比例（0~1） */
   w: number;
-  /** 高度，占图片高度的比例（0~1） */
   h: number;
 };
+export type RegionSelectPoint = { x: number; y: number };
+export type RegionSelectTool = "rect" | "lasso";
+export type RegionSelection = RegionSelectRect &
+  (
+    | { kind?: "rect"; points?: never }
+    | { kind: "lasso"; points: RegionSelectPoint[] }
+  );
 
-/**
- * 计算羽化半径（像素）。
- *
- * ⚠️ 额外用**选区自身尺寸**夹一道上限：小选区若套用大羽化，渐变带会吃掉
- *    整个选区，中心点的 alpha 都到不了 0 —— 表现是"框了但几乎没改"，零报错。
- */
+const validPoint = (point: RegionSelectPoint) =>
+  !!point &&
+  Number.isFinite(point.x) &&
+  Number.isFinite(point.y) &&
+  point.x >= 0 &&
+  point.x <= 1 &&
+  point.y >= 0 &&
+  point.y <= 1;
+
+/** 屏幕像素去抖；到达上限后均匀抽稀旧轨迹，不丢失后续轨迹或改变首点。 */
+export function appendLassoPoint(
+  points: RegionSelectPoint[],
+  point: RegionSelectPoint,
+  width: number,
+  height: number
+): RegionSelectPoint[] {
+  if (
+    !point ||
+    !Number.isFinite(point.x) ||
+    !Number.isFinite(point.y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return points;
+  }
+  const next = {
+    x: Math.max(0, Math.min(1, point.x)),
+    y: Math.max(0, Math.min(1, point.y)),
+  };
+  const last = points[points.length - 1];
+  if (
+    last &&
+    Math.hypot((next.x - last.x) * width, (next.y - last.y) * height) < 2
+  ) {
+    return points;
+  }
+  if (points.length >= REGION_SELECT_MAX_LASSO_POINTS) {
+    const stride = Math.ceil(
+      points.length / (REGION_SELECT_MAX_LASSO_POINTS / 2)
+    );
+    const sampled: RegionSelectPoint[] = [];
+    for (let index = 0; index < points.length; index += stride)
+      sampled.push(points[index]);
+    return [...sampled, next];
+  }
+  return [...points, next];
+}
+
+function polygonBounds(points: RegionSelectPoint[]): RegionSelectRect {
+  let x = 1,
+    y = 1,
+    right = 0,
+    bottom = 0;
+  for (const point of points) {
+    x = Math.min(x, point.x);
+    y = Math.min(y, point.y);
+    right = Math.max(right, point.x);
+    bottom = Math.max(bottom, point.y);
+  }
+  return { x, y, w: right - x, h: bottom - y };
+}
+
+/** 按奇偶规则测量面积，也支持有交叉、代数面积相互抵消的轨迹。 */
+function polygonHasArea(points: RegionSelectPoint[], bounds: RegionSelectRect) {
+  let area = 0;
+  const rows = 128;
+  const step = bounds.h / rows;
+  for (let row = 0; row < rows; row++) {
+    const y = bounds.y + (row + 0.5) * step;
+    const crossings: number[] = [];
+    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+      const a = points[j],
+        b = points[i];
+      if (a.y > y !== b.y > y) {
+        crossings.push(a.x + ((y - a.y) * (b.x - a.x)) / (b.y - a.y));
+      }
+    }
+    crossings.sort((a, b) => a - b);
+    for (let i = 0; i + 1 < crossings.length; i += 2) {
+      area += (crossings[i + 1] - crossings[i]) * step;
+    }
+  }
+  return area >= REGION_SELECT_MIN_RATIO ** 2 / 2;
+}
+
+export function createLassoRegion(
+  points: RegionSelectPoint[]
+): RegionSelection | null {
+  if (
+    !Array.isArray(points) ||
+    points.length < 3 ||
+    points.length > REGION_SELECT_MAX_LASSO_POINTS ||
+    !points.every(validPoint)
+  )
+    return null;
+  const cleaned = points
+    .filter(
+      (point, index) =>
+        index === 0 ||
+        point.x !== points[index - 1].x ||
+        point.y !== points[index - 1].y
+    )
+    .map(point => ({ ...point }));
+  if (
+    cleaned.length > 1 &&
+    cleaned[0].x === cleaned[cleaned.length - 1].x &&
+    cleaned[0].y === cleaned[cleaned.length - 1].y
+  )
+    cleaned.pop();
+  if (cleaned.length < 3) return null;
+  const bounds = polygonBounds(cleaned);
+  if (!isUsableRegionSelectRect(bounds) || !polygonHasArea(cleaned, bounds))
+    return null;
+  return { ...bounds, kind: "lasso", points: cleaned };
+}
+
+export function isUsableRegionSelectRect(
+  region: RegionSelectRect | null | undefined
+) {
+  if (!region) return false;
+  return (
+    [region.x, region.y, region.w, region.h].every(Number.isFinite) &&
+    region.x >= 0 &&
+    region.y >= 0 &&
+    region.w >= REGION_SELECT_MIN_RATIO &&
+    region.h >= REGION_SELECT_MIN_RATIO &&
+    region.x + region.w <= 1 + 1e-10 &&
+    region.y + region.h <= 1 + 1e-10
+  );
+}
+
+export function isUsableRegionSelection(
+  region: RegionSelection | null | undefined
+): boolean {
+  if (!isUsableRegionSelectRect(region) || !region) return false;
+  if (region.kind === undefined || region.kind === "rect")
+    return region.points === undefined;
+  if (region.kind !== "lasso") return false;
+  const canonical = createLassoRegion(region.points);
+  return (
+    !!canonical &&
+    ["x", "y", "w", "h"].every(
+      key =>
+        Math.abs(
+          region[key as keyof RegionSelectRect] -
+            canonical[key as keyof RegionSelectRect]
+        ) < 1e-8
+    )
+  );
+}
+
+/** SVG viewBox="0 0 100 100" 使用的整图百分比坐标，不是包围盒坐标。 */
+export function regionSelectionSvgPoints(region: RegionSelection): string {
+  // 实时轨迹尚未闭合、没有有效包围盒时仍要可见；提交入口另做完整校验。
+  if (
+    !region ||
+    (region.kind === "lasso"
+      ? !Array.isArray(region.points) ||
+        region.points.length > REGION_SELECT_MAX_LASSO_POINTS ||
+        !region.points.every(validPoint)
+      : !isUsableRegionSelection(region))
+  )
+    return "";
+  const points =
+    region.kind === "lasso"
+      ? region.points
+      : [
+          { x: region.x, y: region.y },
+          { x: region.x + region.w, y: region.y },
+          { x: region.x + region.w, y: region.y + region.h },
+          { x: region.x, y: region.y + region.h },
+        ];
+  return points
+    .map(
+      point =>
+        `${Math.max(0, Math.min(100, point.x * 100))},${Math.max(0, Math.min(100, point.y * 100))}`
+    )
+    .join(" ");
+}
+
 export function resolveRegionFeatherPx(
   imageWidth: number,
   imageHeight: number,
@@ -87,146 +222,239 @@ export function resolveRegionFeatherPx(
   );
 }
 
-/** 选区是否有效（两边都达到最小比例） */
-export function isUsableRegionSelectRect(region: RegionSelectRect | null) {
-  if (!region) return false;
-  return (
-    region.w >= REGION_SELECT_MIN_RATIO && region.h >= REGION_SELECT_MIN_RATIO
-  );
+function selectionPath(
+  ctx: CanvasRenderingContext2D,
+  region: RegionSelection,
+  width: number,
+  height: number
+) {
+  ctx.beginPath();
+  if (region.kind === "lasso") {
+    region.points.forEach((point, index) => {
+      if (index === 0) ctx.moveTo(point.x * width, point.y * height);
+      else ctx.lineTo(point.x * width, point.y * height);
+    });
+    ctx.closePath();
+  } else
+    ctx.rect(
+      region.x * width,
+      region.y * height,
+      region.w * width,
+      region.h * height
+    );
 }
 
-/**
- * 把选区渲染成后端可用的蒙版 data URL。
- *
- * ⚠️⚠️⚠️ 蒙版语义必须与后端逐字一致：**黑色不透明 = 保留原图，
- *    透明 = 允许 AI 重绘**。这与直觉相反（直觉是"白色 = 要改的区域"），
- *    写反了不会报错 —— 只会把整张图的"选区之外"全部交给模型重画。
- *    口径来源：AnnotationMaskPreviewDialog 的 onConfirm 注释 + 后端
- *    buildInpaintMask 按 alpha < 250 判编辑区。
- *
- * 羽化实现：先用 destination-out 挖出实心矩形，再用 canvas filter 做高斯模糊，
- * 让矩形边界的 alpha 连续过渡。
- */
-export async function createRegionSelectMask(
-  imageSrc: string,
-  region: RegionSelectRect
-): Promise<{ maskSrc: string; width: number; height: number }> {
+function readImage(imageSrc: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const image = new Image();
     image.crossOrigin = "anonymous";
-    image.onload = () => {
-      const width = Math.max(1, image.naturalWidth || image.width || 1024);
-      const height = Math.max(1, image.naturalHeight || image.height || 1024);
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        reject(new Error("无法创建局部框选蒙版"));
-        return;
-      }
-
-      // 底：全黑不透明 = 整图默认保留
-      ctx.clearRect(0, 0, width, height);
-      ctx.fillStyle = "rgba(0,0,0,1)";
-      ctx.fillRect(0, 0, width, height);
-
-      const feather = resolveRegionFeatherPx(width, height, region);
-      const rectX = region.x * width;
-      const rectY = region.y * height;
-      const rectW = region.w * width;
-      const rectH = region.h * height;
-
-      /*
-       * 挖洞 = 把选区内的 alpha 打到 0（允许重绘）。
-       * filter 的模糊作用在"被挖的形状"上，于是洞的边缘 alpha 连续过渡。
-       *
-       * ⚠️ 挖之前把矩形**内缩**一个羽化半径：模糊会让影响范围向外扩散
-       *    约一个半径，不内缩的话实际可编辑区会比用户框的大一圈，
-       *    用户会觉得"AI 改到框外面去了"。
-       */
-      const inset = feather / 2;
-      const innerX = rectX + inset;
-      const innerY = rectY + inset;
-      const innerW = Math.max(1, rectW - inset * 2);
-      const innerH = Math.max(1, rectH - inset * 2);
-
-      ctx.save();
-      ctx.globalCompositeOperation = "destination-out";
-      ctx.filter = `blur(${feather / 2}px)`;
-      ctx.fillStyle = "rgba(0,0,0,1)";
-      ctx.fillRect(innerX, innerY, innerW, innerH);
-      ctx.restore();
-
-      resolve({
-        maskSrc: canvas.toDataURL("image/png"),
-        width,
-        height,
-      });
-    };
+    image.onload = () => resolve(image);
     image.onerror = () => reject(new Error("无法读取待框选的图片"));
     image.src = imageSrc;
   });
 }
 
-/**
- * 把选区裁成一张缩略图，供「局部引用标签」显示。
- *
- * 📌 标签里必须显示**框选到的那块内容**，而不是整图缩略图 —— 否则用户
- *    框了三次会看到三个一模一样的标签，分不清哪个是哪个。
- */
-export async function cropRegionThumbnail(
-  imageSrc: string,
-  region: RegionSelectRect,
-  maxEdge = 96
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const image = new Image();
-    image.crossOrigin = "anonymous";
-    image.onload = () => {
-      const width = Math.max(1, image.naturalWidth || image.width || 1024);
-      const height = Math.max(1, image.naturalHeight || image.height || 1024);
-      const sx = Math.round(region.x * width);
-      const sy = Math.round(region.y * height);
-      const sw = Math.max(1, Math.round(region.w * width));
-      const sh = Math.max(1, Math.round(region.h * height));
-      const scale = Math.min(1, maxEdge / Math.max(sw, sh));
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(sw * scale));
-      canvas.height = Math.max(1, Math.round(sh * scale));
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        reject(new Error("无法裁剪局部缩略图"));
-        return;
-      }
-      ctx.drawImage(image, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-      resolve(canvas.toDataURL("image/png"));
-    };
-    image.onerror = () => reject(new Error("无法读取待裁剪的图片"));
-    image.src = imageSrc;
-  });
+function imageDimensions(image: HTMLImageElement) {
+  const width = image.naturalWidth || image.width;
+  const height = image.naturalHeight || image.height;
+  if (
+    !Number.isSafeInteger(width) ||
+    !Number.isSafeInteger(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width * height > 32_000_000
+  )
+    throw new Error("图片尺寸无效或过大，无法创建局部选区");
+  return { width, height };
 }
 
 /**
- * 局部重绘提示词前缀。
- *
- * ⚠️⚠️⚠️ 这段约束**不能只靠蒙版**。实测（记忆：VOD 12 模型横评）上游模型
- *    普遍不真正遵守蒙版，会整图重绘；蒙版只在**本地贴回**那一步才真正生效。
- *    所以提示词侧也要说清"只改这一小块"，两道防线各挡一半：
- *      · 提示词：让模型尽量别乱改 → 减少贴回时的内容冲突
- *      · 蒙版贴回：模型真乱改了，框外也会被原图盖回来
- *
- * 📌 判据：「上游承诺了约束」永远不能替代「自己再还原一次」。
+ * 蒙版 alpha=255 保留、alpha=0 编辑。套索以 evenodd 栅格化后计算内部距离，
+ * 羽化只消费轮廓内部像素；凹口、空洞与外部像素始终完全不透明。
  */
-export function buildRegionEditPromptPrefix(region: RegionSelectRect) {
+export async function createRegionSelectMask(
+  imageSrc: string,
+  region: RegionSelection
+): Promise<{ maskSrc: string; width: number; height: number }> {
+  if (!isUsableRegionSelection(region))
+    throw new Error("局部选区无效，请重新选择");
+  const image = await readImage(imageSrc);
+  const { width, height } = imageDimensions(image);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("无法创建局部框选蒙版");
+  const feather = resolveRegionFeatherPx(width, height, region);
+  if (region.kind !== "lasso") {
+    ctx.fillStyle = "rgba(0,0,0,1)";
+    ctx.fillRect(0, 0, width, height);
+    const rectX = region.x * width,
+      rectY = region.y * height;
+    const rectW = region.w * width,
+      rectH = region.h * height;
+    const inset = feather / 2;
+    ctx.save();
+    // 仅允许完整落在矩形内的像素被编辑，避免模糊扩散到矩形外。
+    ctx.beginPath();
+    ctx.rect(
+      Math.ceil(rectX),
+      Math.ceil(rectY),
+      Math.max(0, Math.floor(rectX + rectW) - Math.ceil(rectX)),
+      Math.max(0, Math.floor(rectY + rectH) - Math.ceil(rectY))
+    );
+    ctx.clip();
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.filter = `blur(${feather / 2}px)`;
+    ctx.fillStyle = "rgba(0,0,0,1)";
+    ctx.fillRect(
+      rectX + inset,
+      rectY + inset,
+      Math.max(1, rectW - inset * 2),
+      Math.max(1, rectH - inset * 2)
+    );
+    ctx.restore();
+  } else {
+    selectionPath(ctx, region, width, height);
+    ctx.fillStyle = "black";
+    ctx.fill("evenodd");
+    const pixels = ctx.getImageData(0, 0, width, height);
+    const left = Math.max(0, Math.floor(region.x * width) - 1);
+    const top = Math.max(0, Math.floor(region.y * height) - 1);
+    const right = Math.min(width, Math.ceil((region.x + region.w) * width) + 1);
+    const bottom = Math.min(
+      height,
+      Math.ceil((region.y + region.h) * height) + 1
+    );
+    const stride = right - left + 2,
+      rows = bottom - top + 2;
+    const distance = new Float32Array(stride * rows);
+    for (let y = top; y < bottom; y++) {
+      for (let x = left; x < right; x++) {
+        if (pixels.data[(y * width + x) * 4 + 3] === 255) {
+          distance[(y - top + 1) * stride + x - left + 1] = Infinity;
+        }
+      }
+    }
+    // 双向八邻域距离变换；有界 O(像素数)，不随顶点数乘法增长。
+    const diagonal = Math.SQRT2;
+    for (let y = 1; y < rows - 1; y++) {
+      for (let x = 1; x < stride - 1; x++) {
+        const i = y * stride + x;
+        if (distance[i])
+          distance[i] = Math.min(
+            distance[i],
+            distance[i - 1] + 1,
+            distance[i - stride] + 1,
+            distance[i - stride - 1] + diagonal,
+            distance[i - stride + 1] + diagonal
+          );
+      }
+    }
+    let maxDistance = 0;
+    for (let y = rows - 2; y >= 1; y--) {
+      for (let x = stride - 2; x >= 1; x--) {
+        const i = y * stride + x;
+        if (distance[i])
+          distance[i] = Math.min(
+            distance[i],
+            distance[i + 1] + 1,
+            distance[i + stride] + 1,
+            distance[i + stride - 1] + diagonal,
+            distance[i + stride + 1] + diagonal
+          );
+        maxDistance = Math.max(maxDistance, distance[i]);
+      }
+    }
+    if (!maxDistance) throw new Error("套索选区没有可编辑像素，请扩大选区");
+    const innerFeather = Math.min(feather, (maxDistance - 0.5) * 0.75);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        const d =
+          x >= left && x < right && y >= top && y < bottom
+            ? distance[(y - top + 1) * stride + x - left + 1]
+            : 0;
+        const t = Math.min(1, Math.max(0, d - 0.5) / innerFeather);
+        pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = 0;
+        pixels.data[i + 3] = Math.round(255 * (1 - t * t * (3 - 2 * t)));
+      }
+    }
+    ctx.putImageData(pixels, 0, 0);
+  }
+  const output = ctx.getImageData(0, 0, width, height).data;
+  let hasEditablePixel = false;
+  for (let i = 3; i < output.length; i += 4) {
+    if (output[i] < 250) {
+      hasEditablePixel = true;
+      break;
+    }
+  }
+  if (!hasEditablePixel) throw new Error("选区没有可编辑像素，请扩大选区");
+  return { maskSrc: canvas.toDataURL("image/png"), width, height };
+}
+
+/** 先分别 round 两端再求尺寸，确保源图裁剪绝不越界。 */
+export async function cropRegionThumbnail(
+  imageSrc: string,
+  region: RegionSelection,
+  maxEdge = 96
+): Promise<string> {
+  if (!isUsableRegionSelection(region))
+    throw new Error("局部选区无效，请重新选择");
+  if (!Number.isFinite(maxEdge) || maxEdge <= 0 || maxEdge > 4096)
+    throw new Error("缩略图尺寸无效");
+  const image = await readImage(imageSrc);
+  const { width, height } = imageDimensions(image);
+  const sx = Math.max(0, Math.min(width - 1, Math.round(region.x * width)));
+  const sy = Math.max(0, Math.min(height - 1, Math.round(region.y * height)));
+  const ex = Math.max(
+    sx + 1,
+    Math.min(width, Math.round((region.x + region.w) * width))
+  );
+  const ey = Math.max(
+    sy + 1,
+    Math.min(height, Math.round((region.y + region.h) * height))
+  );
+  const sw = ex - sx,
+    sh = ey - sy;
+  const scale = Math.min(1, maxEdge / Math.max(sw, sh));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(sw * scale));
+  canvas.height = Math.max(1, Math.round(sh * scale));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("无法裁剪局部缩略图");
+  if (region.kind === "lasso") {
+    ctx.save();
+    ctx.scale(canvas.width / sw, canvas.height / sh);
+    ctx.translate(-sx, -sy);
+    selectionPath(ctx, region, width, height);
+    ctx.restore();
+    ctx.clip("evenodd");
+  }
+  ctx.drawImage(image, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/png");
+}
+
+export function buildRegionEditPromptPrefix(region: RegionSelection) {
+  if (!isUsableRegionSelection(region))
+    throw new Error("局部选区无效，请重新选择");
   const centerX = (region.x + region.w / 2) * 100;
   const centerY = (region.y + region.h / 2) * 100;
+  const lasso = region.kind === "lasso";
   return [
     "你正在执行图片的局部编辑，不是重新生成一张新图。",
-    "必须把原图作为唯一基础画布，只在用户框选的矩形区域内做修改。",
+    lasso
+      ? "必须把原图作为唯一基础画布，只在用户套索的闭合轮廓内部做修改，按照奇偶规则处理交叉与空洞。"
+      : "必须把原图作为唯一基础画布，只在用户框选的矩形区域内做修改。",
     `框选区域：左上角 x=${(region.x * 100).toFixed(1)}%、y=${(region.y * 100).toFixed(1)}%，` +
       `宽 ${(region.w * 100).toFixed(1)}%、高 ${(region.h * 100).toFixed(1)}%，` +
       `中心点 x=${centerX.toFixed(1)}%、y=${centerY.toFixed(1)}%。`,
+    ...(lasso
+      ? [
+          `上述矩形仅为定位包围盒，不是编辑区域。套索闭合轮廓顶点（整图百分比 x,y）：${regionSelectionSvgPoints(region)}。包围盒内但轮廓外的内容同样禁止修改。`,
+        ]
+      : []),
     "框选区域之外的所有内容——人物、文字、构图、背景、镜头、比例、光影、颜色、风格——必须逐像素保持不变。",
     "修改区域的边缘必须与周围原图自然衔接：光照方向、色温、噪点颗粒、材质纹理、透视关系都要延续周围像素，",
     "不允许出现可见的矩形边框、拼接缝、色块边界、明暗突变或任何割裂感，让人看不出这里被单独修改过。",

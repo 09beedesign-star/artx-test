@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import ts from "typescript";
+import { appendLassoPoint, createLassoRegion, isUsableRegionSelection, REGION_SELECT_COMMIT_EVENT } from "./region-select-mask";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -38,6 +40,182 @@ function sliceBetween(startMarker: string, endMarker: string): string {
   if (end === -1) throw new Error(`终止锚点失效，找不到：${endMarker}`);
   return source.slice(start, end);
 }
+
+function syntaxMatches<T extends ts.Node>(text: string, predicate: (node: ts.Node) => node is T): { ast: ts.SourceFile; nodes: T[] } {
+  const ast = ts.createSourceFile("region.tsx", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const nodes: T[] = [];
+  const visit = (node: ts.Node) => {
+    if (predicate(node)) nodes.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return { ast, nodes };
+}
+
+function selectionToggle(header: string) {
+  const { nodes, ast } = syntaxMatches(`const header = <>${header}</>;`, (node): node is ts.JsxElement =>
+    ts.isJsxElement(node) && node.openingElement.tagName.getText() === "button" &&
+    node.openingElement.attributes.properties.some(attribute => ts.isJsxAttribute(attribute) && attribute.name.getText() === "data-region-select-toggle"));
+  expect(nodes, "选区入口按钮必须唯一").toHaveLength(1);
+  return { button: nodes[0], ast };
+}
+
+function assertSelectionToggleName(header: string) {
+  const { button, ast } = selectionToggle(header);
+  const label = button.openingElement.attributes.properties.filter((attribute): attribute is ts.JsxAttribute =>
+    ts.isJsxAttribute(attribute) && attribute.name.getText(ast) === "aria-label");
+  expect(label).toHaveLength(1);
+  expect(label[0].initializer?.getText(ast)).toBe('"选择局部重绘选区方式"');
+}
+
+function assertSelectionToggleSizes(header: string) {
+  const { button, ast } = selectionToggle(header);
+  const icons: Record<string, string[]> = {};
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const name = node.tagName.getText(ast);
+      if (["AiDecoratedIcon", "Lasso", "SquareDashedMousePointer"].includes(name)) {
+        const size = node.attributes.properties.filter((attribute): attribute is ts.JsxAttribute =>
+          ts.isJsxAttribute(attribute) && attribute.name.getText(ast) === "size");
+        expect(size, `${name} 的 size 必须唯一`).toHaveLength(1);
+        (icons[name] ??= []).push(size[0].initializer?.getText(ast) ?? "");
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(button);
+  expect(icons).toEqual({
+    AiDecoratedIcon: ["{COMPOSER_REF_TOKEN_SIZE.iconSize}"],
+    Lasso: ["{COMPOSER_REF_TOKEN_SIZE.iconSize}"],
+    SquareDashedMousePointer: ["{COMPOSER_REF_TOKEN_SIZE.iconSize}"],
+  });
+}
+
+function pointerClosure(name: string, context: Record<string, unknown>, text = source) {
+  const { ast, nodes } = syntaxMatches(text, (node): node is ts.VariableDeclaration =>
+    ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name);
+  expect(nodes, `指针闭包 ${name} 必须唯一`).toHaveLength(1);
+  const initializer = nodes[0].initializer;
+  if (!initializer || !ts.isCallExpression(initializer)) throw new Error(`缺少 ${name} 的 useCallback`);
+  const { outputText } = ts.transpileModule(`return (${initializer.arguments[0].getText(ast)});`, {
+    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.None },
+  });
+  return new Function(...Object.keys(context), outputText)(...Object.values(context));
+}
+
+function assertPointerOutcome(name: string, point: { x: number; y: number }, commits: number, text = source) {
+  const context = {
+    regionSelectPointerRef: { current: 7 as number | null },
+    regionSelectStartRef: { current: { x: 0.2, y: 0.2 } as { x: number; y: number } | null },
+    regionSelectPointsRef: { current: [{ x: 0.2, y: 0.2 }] },
+    setRegionSelectPreview: vi.fn(), setRegionSelectLassoPreview: vi.fn(),
+    isRegionSelecting: true, regionSelectTool: "rect", nodeId: "region-node",
+    flipX: false, rotation: 0, hasActiveCrop: false,
+    getRegionSelectRatioPoint: () => point, isUsableRegionSelection, appendLassoPoint, createLassoRegion,
+    toast: vi.fn(), window: { dispatchEvent: vi.fn<(event: unknown) => void>() }, REGION_SELECT_COMMIT_EVENT,
+    CustomEvent: class { constructor(public type: string, public options: unknown) {} },
+  };
+  const event = { pointerId: 7, preventDefault: vi.fn(), stopPropagation: vi.fn(),
+    currentTarget: { hasPointerCapture: () => true, releasePointerCapture: vi.fn() } };
+  pointerClosure(name, context, text)(event);
+  expect(context.regionSelectPointerRef.current).toBeNull();
+  expect(context.regionSelectStartRef.current).toBeNull();
+  expect(context.regionSelectPointsRef.current).toEqual([]);
+  expect(event.currentTarget.releasePointerCapture).toHaveBeenCalledWith(7);
+  expect(context.window.dispatchEvent).toHaveBeenCalledTimes(commits);
+  if (commits) {
+    expect(context.window.dispatchEvent.mock.calls[0][0]).toMatchObject({
+      type: REGION_SELECT_COMMIT_EVENT,
+      options: { detail: { nodeId: "region-node", region: { x: 0.2, y: 0.2, w: point.x - 0.2, h: point.y - 0.2 } } },
+    });
+  } else {
+    expect(context.setRegionSelectPreview).toHaveBeenCalledWith(null);
+    expect(context.setRegionSelectLassoPreview).toHaveBeenCalledWith([]);
+    if (name === "handleRegionSelectPointerUp") expect(context.toast).toHaveBeenCalledWith("选区无效或太小", expect.any(Object));
+  }
+}
+
+function assertPointerBindings(overlay: string) {
+  const { ast, nodes } = syntaxMatches(`const overlay = <>${overlay}</>;`, (node): node is ts.JsxOpeningElement =>
+    ts.isJsxOpeningElement(node) && node.attributes.properties.some(attribute =>
+      ts.isJsxAttribute(attribute) && attribute.name.getText() === "onPointerDown"));
+  expect(nodes, "选区叠层必须唯一绑定指针事件").toHaveLength(1);
+  for (const [event, handler] of Object.entries({
+    onPointerDown: "handleRegionSelectPointerDown", onPointerMove: "handleRegionSelectPointerMove",
+    onPointerUp: "handleRegionSelectPointerUp", onPointerCancel: "handleRegionSelectPointerCancel",
+    onLostPointerCapture: "handleRegionSelectPointerCancel",
+  })) {
+    const attributes = nodes[0].attributes.properties.filter((attribute): attribute is ts.JsxAttribute =>
+      ts.isJsxAttribute(attribute) && attribute.name.getText(ast) === event);
+    expect(attributes, `${event} 绑定必须唯一`).toHaveLength(1);
+    expect(attributes[0].initializer?.getText(ast)).toBe(`{${handler}}`);
+  }
+}
+
+function assertRectPreview(overlay: string) {
+  const { ast, nodes } = syntaxMatches(`const overlay = <>${overlay}</>;`, (node): node is ts.JsxExpression =>
+    ts.isJsxExpression(node) && !!node.expression && ts.isBinaryExpression(node.expression) &&
+    node.expression.left.getText().includes("regionSelectPreview") && !node.expression.left.getText().includes("regionSelectPreview.w * 100") &&
+    node.expression.right.getText().includes("regionSelectPreview.w * 100"));
+  expect(nodes, "矩形预览表达式必须唯一").toHaveLength(1);
+  const { outputText } = ts.transpileModule(`return (${nodes[0].expression!.getText(ast)});`, {
+    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.None, jsx: ts.JsxEmit.React },
+  });
+  const render = new Function("regionSelectTool", "regionSelectPreview", "React", outputText);
+  const React = { createElement: (type: string, props: unknown) => ({ type, props }) };
+  const region = { x: 0.2, y: 0.3, w: 0.4, h: 0.5 };
+  expect(render("rect", region, React)).toMatchObject({ type: "div", props: { style: { left: "20%", top: "30%", width: "40%", height: "50%" } } });
+  expect(render("lasso", region, React)).toBeFalsy();
+  expect(render("rect", null, React)).toBeFalsy();
+}
+
+function mutateOnce(text: string, from: string, to: string) {
+  expect(countOf(text, from), `内存变异锚点必须唯一：${from}`).toBe(1);
+  return text.replace(from, to);
+}
+
+describe("套索兼容重锚：内存变异自证", () => {
+  const header = sliceBetween("{/* Header: asset chip + close */}", "{/* Prompt textarea */}");
+  const overlay = sliceBetween("{isRegionSelecting && !isAiProcessingImage && (", "{isErasing && !isAiProcessingImage && (");
+
+  it("入口可访问名退回旧操作名必须抓红", () => {
+    const mutated = mutateOnce(header, 'aria-label="选择局部重绘选区方式"', 'aria-label="框选局部区域"');
+    expect(() => assertSelectionToggleName(mutated)).toThrow(/expected/);
+  });
+  it.each(["AiDecoratedIcon", "Lasso", "SquareDashedMousePointer"])("%s 尺寸硬编码必须由该元素断言抓红", icon => {
+    const mutated = mutateOnce(header, `<${icon} size={COMPOSER_REF_TOKEN_SIZE.iconSize}`, `<${icon} size={18}`);
+    expect(() => assertSelectionToggleSizes(mutated)).toThrow(/expected/);
+  });
+  it.each(["onPointerCancel", "onLostPointerCapture"])("%s 错接提交 handler 必须由该元素绑定断言抓红", event => {
+    const mutated = mutateOnce(overlay, `${event}={handleRegionSelectPointerCancel}`, `${event}={handleRegionSelectPointerUp}`);
+    expect(() => assertPointerBindings(mutated)).toThrow(/expected/);
+  });
+  it("矩形预览丢失工具判别必须由渲染行为抓红", () => {
+    const mutated = mutateOnce(overlay, 'regionSelectTool === "rect" && regionSelectPreview && (', 'regionSelectPreview && (');
+    expect(() => assertRectPreview(mutated)).toThrow(/expected/);
+  });
+  it("矩形预览丢失空选区保护必须抓红", () => {
+    const mutated = mutateOnce(overlay, 'regionSelectTool === "rect" && regionSelectPreview && (', 'regionSelectTool === "rect" && (');
+    expect(() => assertRectPreview(mutated)).toThrow();
+  });
+  it.each([
+    ["取消后错误提交", "setRegionSelectPreview(null);", "setRegionSelectPreview(null); window.dispatchEvent(new CustomEvent(REGION_SELECT_COMMIT_EVENT, {}));"],
+    ["取消未清开始点", "regionSelectStartRef.current = null;", "void regionSelectStartRef.current;"],
+    ["取消未清指针", "regionSelectPointerRef.current = null;", "void regionSelectPointerRef.current;"],
+    ["取消未清轨迹", "regionSelectPointsRef.current = [];", "void regionSelectPointsRef.current;"],
+  ])("%s 必须由取消行为断言抓红", (_label, from, to) => {
+    const start = source.indexOf("const handleRegionSelectPointerCancel = useCallback(");
+    const end = source.indexOf("const handleRegionSelectPointerUp = useCallback(", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const mutated = source.slice(0, start) + mutateOnce(source.slice(start, end), from, to) + source.slice(end);
+    expect(() => assertPointerOutcome("handleRegionSelectPointerCancel", { x: 0.7, y: 0.8 }, 0, mutated)).toThrow(/expected/);
+  });
+  it("跳过 isUsableRegionSelection 必须由退化矩形行为抓红", () => {
+    const mutated = mutateOnce(source, "if (!isUsableRegionSelection(region)) {", "if (false) {");
+    expect(() => assertPointerOutcome("handleRegionSelectPointerUp", { x: 0.2, y: 0.2 }, 0, mutated)).toThrow(/expected/);
+  });
+});
 
 describe("局部框选：锚点前置保障", () => {
   it.each([
@@ -94,24 +272,12 @@ describe("需求 ①：入口 icon 落在紫色「已引用」标签右侧的悬
   });
 
   it("入口必须有可访问名，否则浏览器点测无从定位", () => {
-    expect(stripComments(header)).toContain('aria-label="框选局部区域"');
+    assertSelectionToggleName(header);
   });
 
   it("入口图标尺寸必须与引用标签同源，不能写死字面量", () => {
-    /*
-     * 变异自证补的断言（M25 曾存活）：把 size={COMPOSER_REF_TOKEN_SIZE.iconSize}
-     * 改成 size={18} 本文件原先一条都不红 —— 因为尺寸计数断言写在
-     * node-composer-floating.test.ts 里，本文件视角看不到。
-     * 📌 判据：「别的文件管着呢」不能当作本文件不管的理由 ——
-     *    功能的回归锁要能独立成立，否则那个文件一重构这条就无声失守。
-     */
-    const toggleCode = stripComments(
-      header.slice(header.indexOf("data-region-select-toggle"))
-    );
-    expect(
-      countOf(toggleCode, "COMPOSER_REF_TOKEN_SIZE.iconSize"),
-      "入口图标尺寸要与引用标签缩略图同源（外层 AiDecoratedIcon + 内层图标各一次）"
-    ).toBe(2);
+    // 分别锁定装饰图标与矩形、套索两条分支，避免菜单图标或兄弟节点顶包。
+    assertSelectionToggleSizes(header);
   });
 });
 
@@ -133,18 +299,12 @@ describe("需求 ②：点击后鼠标变成选区状态，可在图片内拖拽
   });
 
   it("三个指针事件必须齐全，且 cancel 也要走收尾", () => {
-    const code = stripComments(overlay);
-    expect(code).toContain("onPointerDown={handleRegionSelectPointerDown}");
-    expect(code).toContain("onPointerMove={handleRegionSelectPointerMove}");
-    expect(code).toContain("onPointerUp={handleRegionSelectPointerUp}");
-    expect(
-      code,
-      "指针被系统取消时不收尾，start ref 会残留，下次进来直接画出一个错位的框"
-    ).toContain("onPointerCancel={handleRegionSelectPointerUp}");
+    assertPointerBindings(overlay);
+    assertPointerOutcome("handleRegionSelectPointerCancel", { x: 0.7, y: 0.8 }, 0);
   });
 
   it("拖拽过程中必须有实时预览框（用户得看得见自己框了多大）", () => {
-    expect(stripComments(overlay)).toContain("{regionSelectPreview && (");
+    assertRectPreview(overlay);
   });
 });
 
@@ -181,11 +341,11 @@ describe("选区必须是 0~1 比例，不能是像素", () => {
      * 不拦的话：生成一张零编辑区的全黑蒙版 → 上游照常跑完、照常扣积分 →
      * 返回一张和原图一模一样的图。用户看到的只是"点了没反应"，全程零报错。
      */
-    expect(code).toContain("region.w < REGION_SELECT_MIN_RATIO");
-    expect(code).toContain("region.h < REGION_SELECT_MIN_RATIO");
-    expect(code, "拦下时必须告诉用户为什么，不能静默吞掉").toContain(
-      "框选区域太小"
-    );
+    expect(code).toContain("if (!isUsableRegionSelection(region)) {");
+    for (const point of [{ x: 0.2, y: 0.2 }, { x: 0.21, y: 0.7 }, { x: 0.7, y: 0.21 }]) {
+      assertPointerOutcome("handleRegionSelectPointerUp", point, 0);
+    }
+    assertPointerOutcome("handleRegionSelectPointerUp", { x: 0.7, y: 0.8 }, 1);
   });
 
   it("有效选区才通过事件交给面板", () => {

@@ -24,7 +24,8 @@ const source = readFileSync(SOURCE_PATH, "utf8");
 
 // 只抽取生产闭包本体，useCallback 依赖数组及组件渲染不属于本次执行范围。
 const canvasAst = ts.createSourceFile("InfiniteCanvas.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-function productionClosure(component: string, name: string, context: Record<string, unknown>) {
+function productionClosure(component: string, name: string, context: Record<string, unknown>, componentSource = source) {
+  const canvasAst = ts.createSourceFile("InfiniteCanvas.tsx", componentSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const owners: ts.FunctionDeclaration[] = [];
   const visit = (node: ts.Node) => {
     if (ts.isFunctionDeclaration(node) && node.name?.text === component) owners.push(node);
@@ -109,7 +110,7 @@ function floatingImeHarness(options: { busy?: boolean; anchor?: boolean } = {}, 
     PROMPT_BAR_FRONT_Z: 50, PROMPT_BAR_BACK_Z: 40,
     COMPOSER_REF_TOKEN_SIZE: {}, getExplicitReferenceSearchDecision,
     resolveImageCountFromPromptAndSelector: ({ selectorCount }: { selectorCount: number }) => ({ count: selectorCount }),
-    AUTO_AI_MODEL: { id: "auto" }, toast: vi.fn(),
+    AUTO_AI_MODEL: { id: "auto" }, TEXT_AI_MODELS: [{ id: "manual-text" }], toast: vi.fn(),
     window: { dispatchEvent: vi.fn() }, REGION_SELECT_MODE_EVENT: "region-select-mode",
     CustomEvent: class { constructor(public type: string, public options?: unknown) {} },
   };
@@ -128,19 +129,19 @@ function floatingImeHarness(options: { busy?: boolean; anchor?: boolean } = {}, 
   const onClose = vi.fn();
   const props = {
     asset: { id: "ime-asset", title: "原图", src: "data:image/png;base64,QQ==" },
-    isDark: false, canvasRightInset: 0, onSubmit, onClose,
+    isDark: false, canvasRightInset: 0, onSubmit, onClose, regionSelectEnabled: true,
     anchor: options.anchor === false ? undefined : { left: 100, top: 100, width: 400 },
     busyState: { busy: options.busy ?? false, title: "图片正在处理中" },
   };
   let tree: Element;
   const render = () => { cursor = 0; tree = renderComponent(props); };
-  const find = (type: string) => {
+  const find = (type: string, predicate: (element: Element) => boolean = () => true) => {
     const matches: Element[] = [];
     const visit = (value: unknown) => {
       if (Array.isArray(value)) return value.forEach(visit);
       if (!value || typeof value !== "object" || !("type" in value)) return;
       const element = value as Element;
-      if (element.type === type) matches.push(element);
+      if (element.type === type && predicate(element)) matches.push(element);
       element.children.forEach(visit);
     };
     visit(tree);
@@ -152,6 +153,10 @@ function floatingImeHarness(options: { busy?: boolean; anchor?: boolean } = {}, 
   change("把背景改成蓝色");
   return {
     onSubmit, onClose, props, render, change,
+    selectRegion: (tool: "lasso" | "rect") => {
+      find("DropdownMenuItem", element => element.props["data-region-select-tool"] === tool).onSelect();
+      render();
+    },
     get textarea() { return find("textarea"); },
     get send() { return find("SendActionButton"); },
     start: () => find("textarea").onCompositionStart?.({}),
@@ -245,6 +250,127 @@ function sliceBetween(startMarker: string, endMarker: string): string {
   if (end === -1) throw new Error(`终止锚点失效，找不到：${endMarker}`);
   return source.slice(start, end);
 }
+
+function assertCanSendPromptCondition(componentSource = source) {
+  const ast = ts.createSourceFile("InfiniteCanvas.tsx", componentSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const component = ast.statements.filter((node): node is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(node) && node.name?.text === "AssetEditPromptBar");
+  expect(component).toHaveLength(1);
+  const declarations = component[0].body!.statements.flatMap(statement =>
+    ts.isVariableStatement(statement) ? Array.from(statement.declarationList.declarations) : [])
+    .filter(declaration => ts.isIdentifier(declaration.name) && declaration.name.text === "canSendPrompt");
+  expect(declarations, "发送条件必须在真实面板内唯一定义").toHaveLength(1);
+  expect(declarations[0].initializer).toBeDefined();
+  const evaluate = new Function("hasPromptContent", "isTargetBusy", "regionSelecting", `return (${declarations[0].initializer!.getText(ast)});`);
+  for (const hasPromptContent of [false, true]) {
+    for (const isTargetBusy of [false, true]) {
+      for (const regionSelecting of [false, true]) {
+        expect(evaluate(hasPromptContent, isTargetBusy, regionSelecting)).toBe(hasPromptContent && !isTargetBusy && !regionSelecting);
+      }
+    }
+  }
+}
+
+function assertSendPromptGate(componentSource = source) {
+  for (const [canSendPrompt, regionSelecting] of [[false, false], [true, false], [true, true]]) {
+    const context = {
+      isTargetBusy: false, regionSelecting, regionRef: null, uploadedRefs: [], canSendPrompt,
+      prompt: "把背景改成蓝色", model: "manual-image", imageCount: 1, imageRatio: "auto",
+      getExplicitReferenceSearchDecision, AUTO_AI_MODEL: { id: "auto" }, TEXT_AI_MODELS: [],
+      resolveImageCountFromPromptAndSelector: () => ({ count: 1 }),
+      onSubmit: vi.fn(), toast: vi.fn(), setModel: vi.fn(), setPrompt: vi.fn(), setUploadedRefs: vi.fn(),
+      setImageCount: vi.fn(), setImageRatio: vi.fn(), setRegionRef: vi.fn(), setRegionSelectMode: vi.fn(),
+      regionThumbnailVersion: { current: 0 }, anchor: {}, onClose: vi.fn(),
+    };
+    productionClosure("AssetEditPromptBar", "handleSend", context, componentSource)();
+    const expectedSubmissions = canSendPrompt && !regionSelecting ? 1 : 0;
+    expect(context.onSubmit).toHaveBeenCalledTimes(expectedSubmissions);
+    expect(context.setPrompt).toHaveBeenCalledTimes(expectedSubmissions);
+    expect(context.regionThumbnailVersion.current).toBe(expectedSubmissions);
+  }
+}
+
+function assertSelectingSubmissionBlocked(componentSource = source) {
+  for (const tool of ["lasso", "rect"] as const) {
+    const h = floatingImeHarness({}, componentSource);
+    expect(h.send.disabled).toBe(false);
+    h.selectRegion(tool);
+    expect(h.send.disabled).toBe(true);
+    h.key();
+    h.send.onClick();
+    h.render();
+    expect(h.onSubmit).not.toHaveBeenCalled();
+    expect(h.textarea.value).toBe("把背景改成蓝色");
+  }
+}
+
+function assertToggleIconSizes(componentSource = source) {
+  const ast = ts.createSourceFile("InfiniteCanvas.tsx", componentSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const buttons: ts.JsxElement[] = [];
+  const collect = (node: ts.Node) => {
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(ast) === "button" &&
+      node.openingElement.attributes.properties.some(attribute => ts.isJsxAttribute(attribute) && attribute.name.getText(ast) === "data-region-select-toggle")) buttons.push(node);
+    ts.forEachChild(node, collect);
+  };
+  collect(ast);
+  expect(buttons, "选区入口必须唯一").toHaveLength(1);
+  const icons: Record<string, string[]> = {};
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const name = node.tagName.getText(ast);
+      if (["AiDecoratedIcon", "Lasso", "SquareDashedMousePointer"].includes(name)) {
+        const sizes = node.attributes.properties.filter((attribute): attribute is ts.JsxAttribute =>
+          ts.isJsxAttribute(attribute) && attribute.name.getText(ast) === "size");
+        expect(sizes, `${name} 必须有唯一 size`).toHaveLength(1);
+        (icons[name] ??= []).push(sizes[0].initializer?.getText(ast) ?? "");
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(buttons[0]);
+  expect(icons).toEqual({ AiDecoratedIcon: ["{COMPOSER_REF_TOKEN_SIZE.iconSize}"], Lasso: ["{COMPOSER_REF_TOKEN_SIZE.iconSize}"], SquareDashedMousePointer: ["{COMPOSER_REF_TOKEN_SIZE.iconSize}"] });
+}
+
+describe("悬浮提示栏重锚断言的内存变异自证", () => {
+  it("两种选区工具均使真实按钮禁用且阻止 Enter 和点击提交", () => {
+    assertSelectingSubmissionBlocked();
+    assertSendPromptGate();
+  });
+  it("移除选区状态的按钮禁用限制必须由真实组件抓红", () => {
+    const from = "const canSendPrompt = hasPromptContent && !isTargetBusy && !regionSelecting;";
+    expect(source.split(from)).toHaveLength(2);
+    expect(() => assertSelectingSubmissionBlocked(source.replace(from, "const canSendPrompt = hasPromptContent && !isTargetBusy;"))).toThrow(/expected/);
+  });
+  it("移除选区早退必须由真实闭包抓红", () => {
+    const from = "if (regionSelecting) {";
+    const start = source.indexOf("const handleSend = () => {");
+    const end = source.indexOf("const promptComposition =", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const block = source.slice(start, end);
+    expect(block.split(from)).toHaveLength(2);
+    const mutated = source.slice(0, start) + block.replace(from, "if (false) {") + source.slice(end);
+    expect(() => assertSendPromptGate(mutated)).toThrow(/expected/);
+  });
+  it.each([
+    ["空草稿", "hasPromptContent && !isTargetBusy && !regionSelecting", "!isTargetBusy && !regionSelecting"],
+    ["busy", "hasPromptContent && !isTargetBusy && !regionSelecting", "hasPromptContent && !regionSelecting"],
+    ["选区中", "hasPromptContent && !isTargetBusy && !regionSelecting", "hasPromptContent && !isTargetBusy"],
+  ])("移除%s保护必须由真实条件真值表抓红", (_label, from, to) => {
+    expect(source.split(from)).toHaveLength(2);
+    expect(() => assertCanSendPromptCondition(source.replace(from, to))).toThrow(/expected/);
+  });
+  it("绕过 canSendPrompt 会被真实提交行为抓到", () => {
+    const from = "if (canSendPrompt) {";
+    expect(source.split(from)).toHaveLength(2);
+    expect(() => assertSendPromptGate(source.replace(from, "if (true) {"))).toThrow(/expected/);
+  });
+  it.each(["AiDecoratedIcon", "Lasso", "SquareDashedMousePointer"])("%s 尺寸硬编码必须单独抓红", icon => {
+    const from = `<${icon} size={COMPOSER_REF_TOKEN_SIZE.iconSize}`;
+    expect(source.split(from)).toHaveLength(2);
+    expect(() => assertToggleIconSizes(source.replace(from, `<${icon} size={18}`))).toThrow(/expected/);
+  });
+});
 
 describe("悬浮提示栏 IME：执行完整生产组件与真实 useComposition", () => {
   beforeEach(() => vi.useFakeTimers());
@@ -499,6 +625,7 @@ describe("参考搜索 Auto：执行实际画布生产闭包", () => {
       setSending: vi.fn(), setModel: vi.fn(), onSubmit: vi.fn(async () => true),
       setPrompt: vi.fn(), setUploadedRefs: vi.fn(), setImageCount: vi.fn(), setImageRatio: vi.fn(),
       setRegionRef: vi.fn(), setRegionSelectMode: vi.fn(), regionRef: null,
+      regionSelecting: false, regionThumbnailVersion: { current: 0 },
       anchor: { left: 10, top: 20, width: 400 }, onClose: vi.fn(),
     };
     await productionClosure("AssetEditPromptBar", "handleSend", context)();
@@ -990,21 +1117,9 @@ describe("需求 6（2026-09-21）：底部按钮区与全局提示词输入框�
       // 2026-09-29：目标图片重绘中也不能发，busy 并入同一个事实源
       "const hasPromptContent =\n    prompt.trim().length > 0 || uploadedRefs.length > 0;"
     );
-    expect(source).toContain(
-      "const canSendPrompt = hasPromptContent && !isTargetBusy;"
-    );
+    assertCanSendPromptCondition();
     expect(bottomBar, "按钮没绑禁用态").toContain("disabled={!canSendPrompt}");
-    // handleSend 必须复用同一个变量，而不是另写一遍条件
-    const sendFn = (() => {
-      const at = source.indexOf("const handleSend = () => {");
-      // 2026-09-29：前面加了 busy 早退分支，窗口放宽
-      return at === -1 ? "" : source.slice(at, at + 400);
-    })();
-    expect(sendFn.length, "handleSend 锚点失效").toBeGreaterThan(50);
-    expect(
-      sendFn,
-      "handleSend 另写了一遍放行条件 —— 会出现「按钮亮着点了没反应」"
-    ).toContain("if (canSendPrompt) {");
+    assertSendPromptGate();
   });
 });
 
@@ -1114,11 +1229,9 @@ describe("需求 7（2026-09-21）：引用标签尺寸对齐 + 底部按钮行 
       countIn(chipCode),
       "紫色引用标签的尺寸常量引用次数异常 —— 可能某处又写回了硬编码尺寸"
     ).toBe(7);
-    // 框选按钮：AiDecoratedIcon 的 size + 内层图标的 size = 2（与标签缩略图同源）
-    expect(
-      countIn(toggleCode),
-      "框选按钮的图标尺寸必须与引用标签缩略图同源，不能写字面量"
-    ).toBe(2);
+    // 框选入口含外层装饰、套索和矩形两个分支，各自必须绑定同一尺寸。
+    expect(countIn(toggleCode), "三个图标必须共用引用尺寸常量").toBe(3);
+    assertToggleIconSizes();
   });
 
   it("「智能优化此图片」文案必须移除", () => {

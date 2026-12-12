@@ -3587,11 +3587,12 @@ function resolveVodReferenceRatio(width: number, height: number) {
 // mode="add"（加物体）：编辑区向上扩展约 45% 高度作为新物体（帽子/头饰）的生成空间，
 // 并整体膨胀+羽化，让 OG 生成的新物体有足够区域并自然融合（否则只涂头顶会生硬塞入）。
 // mode="edit"（换色/换材质）：只做轻度膨胀+羽化，避免编辑溢出到目标区域之外。
+// mode="exact"（选区编辑）：逐像素反相原 alpha，不扩展、二值化或额外羽化。
 async function createOgdEditMaskDataUrl(
   maskBuffer: Buffer,
   width: number,
   height: number,
-  mode: "add" | "edit" = "edit",
+  mode: "add" | "edit" | "exact" = "edit",
   editPrompt: string = "",
 ): Promise<{ dataUrl: string; compositeMaskBuffer: Buffer }> {
   const sharp = (await import("sharp")).default;
@@ -3601,6 +3602,27 @@ async function createOgdEditMaskDataUrl(
     .ensureAlpha()
     .raw()
     .toBuffer();
+  if (mode === "exact") {
+    const output = Buffer.alloc(width * height * 4);
+    let hasEditablePixel = false;
+    for (let index = 0; index < output.length; index += 4) {
+      const value = 255 - maskPixels[index + 3];
+      if (value > 0) hasEditablePixel = true;
+      output[index] = value;
+      output[index + 1] = value;
+      output[index + 2] = value;
+      output[index + 3] = 255;
+    }
+    if (!hasEditablePixel) throw new Error("蒙版没有任何可编辑区域");
+    const png = await sharp(output, {
+      raw: { width, height, channels: 4 },
+      limitInputPixels: false,
+    }).png().toBuffer();
+    return {
+      dataUrl: `data:image/png;base64,${png.toString("base64")}`,
+      compositeMaskBuffer: maskBuffer,
+    };
+  }
   const editBinary = new Uint8Array(width * height); // 1 = 可编辑
   let minX = width;
   let minY = height;
@@ -3724,6 +3746,8 @@ async function createOgdEditMaskDataUrl(
     compositeMaskBuffer,
   };
 }
+
+export const __testCreateOgdEditMaskDataUrl = createOgdEditMaskDataUrl;
 
 async function hasVisibleLocalEdit(
   sourceBuffer: Buffer,
@@ -4839,7 +4863,15 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
   const sourceImageDimensions = await getImageBufferDimensions(sourceImageData.buffer);
   const targetWidth = sourceImageDimensions.width;
   const targetHeight = sourceImageDimensions.height;
-  const annotationBasePrompt = input.promptKind === "edit"
+  const annotationBasePrompt = input.regionSelectEdit === true
+    ? [
+        "This is a precise local image edit within the user-selected region.",
+        "Use the uploaded source image as the ONLY canvas.",
+        "Edit only inside the transparent area of the uploaded mask, respecting its exact contour and alpha weights.",
+        "Apply the user's requested modification, including adding, removing, replacing, or changing existing content when requested.",
+        "Preserve all unrequested details and blend naturally with the surrounding image. Do not render the guide or mask.",
+      ]
+    : input.promptKind === "edit"
     ? [
         "This is a STRICT local image edit for ArtX smart annotation.",
         "Use the uploaded source image as the ONLY canvas.",
@@ -4873,7 +4905,17 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
   // 📌 通用教训：早退分支插在函数中部时，要检查它引用的闭包函数是否依赖后面才声明的
   // const —— TypeScript 不报错，运行时才炸（2026-09-10 因此出过一次"能力全线失效"）。
   const { apiKey, baseUrl, model } = getProviderConfig();
-  const selectedModel = resolveSmartAnnotationEditModel(input.model, model);
+  const selectedModel = input.regionSelectEdit === true
+    ? normalizeImageModelId(input.model) || "vod-jimeng"
+    : resolveSmartAnnotationEditModel(input.model, model);
+  if (input.regionSelectEdit === true) {
+    if (!isSupportedImageModelId(selectedModel) || !isVodMaskEditModel(selectedModel)) {
+      throw new Error(`当前模型 ${selectedModel} 不支持局部选区蒙版编辑，请选择支持的图片模型。`);
+    }
+    if (!isVodAigcConfigured()) {
+      throw new Error(`局部选区编辑模型 ${selectedModel} 未配置，不能切换其他模型继续生成。`);
+    }
+  }
   const editSize = getEditSizeForAspect(targetWidth, targetHeight);
 
   const createBody = (withResponseFormat: boolean) => {
@@ -4963,7 +5005,9 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
     // 原图比例 2:3 (~0.67) 与 9:16 (~0.56) 相差较远，与源图相近的比例能减少 VOD 参考图生成时的构图漂移。
     const ratio = resolveVodReferenceRatio(targetWidth, targetHeight);
     const promptType = classifyAnnotationPrompt(input.prompt || "");
-    const fallbackModels = getSmartAnnotationReferenceEditModels(selectedModel, input.prompt || "");
+    const fallbackModels = input.regionSelectEdit === true
+      ? [selectedModel]
+      : getSmartAnnotationReferenceEditModels(selectedModel, input.prompt || "");
     // OG（GPT-Image2）支持 mask 蒙版编辑（白=编辑区），生成反相后的蒙版供其使用。
     // 明确是「新增物件」时才大幅扩展蒙版给新物体留空间；
     // 改属性（换色/换材质/修瑕疵）以及判断不出时都只做轻度膨胀，避免改色溢出。
@@ -4971,7 +5015,7 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
       maskImageData.buffer,
       targetWidth,
       targetHeight,
-      promptType === "add-object" ? "add" : "edit",
+      input.regionSelectEdit === true ? "exact" : promptType === "add-object" ? "add" : "edit",
       input.prompt || "",
     );
     const ogMaskDataUrl = ogMask.dataUrl;
@@ -5002,23 +5046,29 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
       const userRequest = extractUserRequest(userPrompt);
       const isHatRequest = /(帽|hat\b|cap\b|bonnet|visor|beret|贝雷帽|鸭舌帽|针织帽|棒球帽|毛线帽)/i.test(userRequest);
       const isGlassesRequest = /(眼镜|glasses|sunglasses|墨镜|goggles|镜框|镜片|一副眼镜|一副墨镜)/i.test(userRequest);
-      const baseVodMaskLines = [
+      const baseVodMaskLines = input.regionSelectEdit === true ? [
+        userRequest,
+        "参考图 1 是唯一的原始画布，参考图 2 仅是编辑位置指引，独立蒙版的白色区域允许编辑、黑色区域必须保持原样，灰度表示原始羽化权重。",
+        "严格遵守用户选区的实际轮廓，只在蒙版允许范围内按用户要求局部修改；可以按要求添加、删除、替换内容或改变属性，不限于新增物件。不得填满选区包围盒或扩展选区。",
+        "未要求修改的细节保持不变，边缘与原图的透视、光影和纹理自然融合。不得把彩色指引或蒙版画入结果。",
+        "蒙版之外的内容必须完全不变，最终将按原始蒙版 alpha 逐像素贴回。",
+      ] : [
         userPrompt,
         "参考图 1 是原图，必须作为目标画布。参考图 2 是编辑意图标注图（红橙色半透明覆盖区域表示用户指定的编辑位置）。参考图 3 是精确蒙版：白色区域为可编辑/可添加物体的区域，黑色区域必须保持原样。",
         "只允许在白色蒙版区域内完成用户请求（例如给人物添加帽子、眼镜等新物体），新物体的颜色、款式、材质必须严格遵循用户请求。",
         "新物体必须与人物自然融合：底部要紧贴发际线/头皮/对应部位轮廓，不能悬浮在头部上方，注意透视、遮挡、比例和光影一致，边缘过渡自然。",
         "蒙版之外的内容、人物身份、姿势、场景、光线与整体风格必须保持完全不变。",
       ];
-      if (isHatRequest) {
+      if (input.regionSelectEdit !== true && isHatRequest) {
         baseVodMaskLines.push("如果请求是帽子，必须严格按用户描述的款式生成：棒球帽（baseball cap）必须有硬帽檐（visor）并遮住前额、紧贴发际线；不能是针织帽/毛线帽/贝雷帽/无檐帽。");
       }
-      if (isGlassesRequest) {
+      if (input.regionSelectEdit !== true && isGlassesRequest) {
         baseVodMaskLines.push("如果请求是眼镜/墨镜，必须严格按用户描述的款式生成：镜框左右对称、镜腿自然架在耳朵上，镜片按描述透明或着色，不得遮挡、扭曲或重绘眼睛、眉毛、鼻子和脸颊轮廓。");
       }
       const vodMaskAnnotationPrompt = baseVodMaskLines.join("\n");
       // 不支持 mask 的 VOD 模型（GEM 等）：只接受单张参考图，不要复用含 mask 指令的提示词，
       // 否则会因看不到 mask 而过度保守。直接用用户请求 + 保持原图约束即可。
-      const vodAnnotationPrompt = [
+      const vodAnnotationPrompt = input.regionSelectEdit === true ? annotationPrompt : [
         input.prompt.trim(),
         "保持原图的人物、姿势、服装、背景、光线和整体构图完全不变，只按上述请求进行修改。",
       ].join("\n");
@@ -5033,7 +5083,9 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
                   "Reference image 1 is the exact source image and must be treated as the target canvas.",
                   "Reference image 2 is only an orange visual guide for the editable annotation area. The orange guide must not appear in the result.",
                   "Make the requested change only in the guided area. Preserve identity, pose, scene, lens, lighting, style, and all unmentioned details.",
-                  "Do not leave the guided area unchanged. If the user asks for an accessory such as glasses or sunglasses, add it clearly on the same subject inside the guided area.",
+                  input.regionSelectEdit === true
+                    ? "Follow the exact selected contour, not its bounding box, and apply the requested local modification."
+                    : "Do not leave the guided area unchanged. If the user asks for an accessory such as glasses or sunglasses, add it clearly on the same subject inside the guided area.",
                 ].join("\n\n"),
           model: fallbackModel,
           ratio,
@@ -5041,7 +5093,7 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
           preferImageApiForReferences: true,
           enhancePrompt: false,
           // VOD OG mask 编辑用 negativePrompt 排除易混淆款式和面部伪影
-          negativePrompt: isVodMaskModel
+          negativePrompt: isVodMaskModel && input.regionSelectEdit !== true
             ? [
                 "distorted face, deformed facial features, extra face, face artifacts, blurry face, watermark, text, logo, signature, low quality",
                 isHatRequest ? "beanie, knit cap, toque, winter hat, skull cap, woolen cap, beret, bucket hat, flat cap" : "",
