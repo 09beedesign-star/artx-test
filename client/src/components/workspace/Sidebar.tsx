@@ -88,7 +88,7 @@ export default function Sidebar({ activeProjectId, onProjectSelect, activeNav, o
           }}
         >
           <Sparkles size={15} className="shrink-0" />
-          <span className="flex-1 font-medium text-[13px]">创意社区</span>
+          <span className="flex-1 font-medium text-[13px]">作品社区</span>
         </button>
       </div>
 

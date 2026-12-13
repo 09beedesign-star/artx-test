@@ -791,6 +791,73 @@ describe("本人作品编辑删除真实 HTTP", () => {
     expect((await request("GET", "/my/posts", "artist")).body).toHaveLength(22);
   });
 
+  it.each([
+    { isLiked: false, isFavorited: false },
+    { isLiked: true, isFavorited: false },
+    { isLiked: false, isFavorited: true },
+    { isLiked: true, isFavorited: true },
+  ])("我的作品按当前会话附加互动状态 %j，包含下架作品但不泄漏他人列表", async state => {
+    const active = await ownPost();
+    const removed = await ownPost();
+    const other = await ownPost({ userId: "other", username: "other@example.test" });
+    await store.toggleLike(active.id, "other");
+    await store.toggleFavorite(active.id, "other");
+    await store.toggleLike(other.id, "artist");
+    await store.toggleFavorite(other.id, "artist");
+    if (state.isLiked) await store.toggleLike(active.id, "artist");
+    if (state.isFavorited) await store.toggleFavorite(active.id, "artist");
+    if (!state.isLiked) await store.toggleLike(removed.id, "artist");
+    if (!state.isFavorited) await store.toggleFavorite(removed.id, "artist");
+    await store.removePost(removed.id, "admin", "测试下架");
+    const snapshot = structuredClone(persistence.documents);
+
+    const mine = await request("GET", "/my/posts?userId=other&status=active&limit=1", "artist");
+    expect(mine.status).toBe(200);
+    expect(mine.body).toHaveLength(2);
+    expect(mine.body.every((post: any) => post.userId === "artist")).toBe(true);
+    const activeResult = mine.body.find((post: any) => post.id === active.id);
+    expect(activeResult).toMatchObject({
+      ...active, ...state, likes: 1 + Number(state.isLiked), favoritesCount: 1 + Number(state.isFavorited),
+      updatedAt: expect.any(String),
+    });
+    expect(mine.body.find((post: any) => post.id === removed.id)).toMatchObject({
+      id: removed.id, status: "removed", isLiked: !state.isLiked, isFavorited: !state.isFavorited,
+    });
+    const publicList = await request("GET", "/posts?userId=artist", "artist");
+    expect(publicList).toEqual({ status: 200, body: [activeResult] });
+    expect(await request("GET", "/my/posts?userId=artist", "other")).toEqual({
+      status: 200, body: [{ ...other, likes: 1, favoritesCount: 1, isLiked: false, isFavorited: false, updatedAt: expect.any(String) }],
+    });
+    expect(persistence.documents).toEqual(snapshot);
+  });
+
+  it.each([undefined, "invalid-session"])("我的作品拒绝无效会话 %s，即使指定作者也返回 401", async token => {
+    await ownPost();
+    expect(await request("GET", "/my/posts?userId=artist", token)).toEqual({
+      status: 401, body: { error: "未登录" },
+    });
+  });
+
+  it("本人点赞收藏切换后重新读取列表，状态与原计数协议一致", async () => {
+    const post = await ownPost();
+    for (const enabled of [true, false]) {
+      expect(await request("POST", `/posts/${post.id}/like`, "artist")).toEqual({
+        status: 200, body: { liked: enabled, count: Number(enabled) },
+      });
+      expect(await request("POST", `/posts/${post.id}/favorite`, "artist")).toEqual({
+        status: 200, body: { favorited: enabled, count: Number(enabled) },
+      });
+      for (const route of ["/my/posts", "/posts?userId=artist"]) {
+        const list = await request("GET", route, "artist");
+        expect(list.status).toBe(200);
+        expect(list.body).toEqual([{
+          ...post, likes: Number(enabled), favoritesCount: Number(enabled), isLiked: enabled, isFavorited: enabled,
+          updatedAt: expect.any(String),
+        }]);
+      }
+    }
+  });
+
   it.each(["includeRemoved=true", "status=removed", "status=pending"])("%s 只允许超管读取，匿名和普通用户无法绕过 active", async query => {
     const active = await ownPost();
     await ownPost({ status: "removed" });

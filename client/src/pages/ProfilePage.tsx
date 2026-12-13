@@ -4,14 +4,14 @@
  */
 import { getOwnedItem, ownerScopedKey } from "@/lib/owner-storage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Camera, Heart, KeyRound, LogOut, Mail, MapPin, Pencil, Sparkles, Star, Upload, UserRound, X, Bell, Image, Trash2, Copy } from "lucide-react";
+import { Camera, Heart, KeyRound, LogOut, Mail, MapPin, Pencil, Sparkles, Star, Upload, UserRound, X, Bell, Image, Trash2 } from "lucide-react";
 import { useLocation } from "wouter";
 import { InspirationCard } from "@/components/inspiration/InspirationCard";
 import UploadDialog from "@/components/community/UploadDialog";
 import EditPostDialog from "@/components/community/EditPostDialog";
 import DeletePostDialog from "@/components/community/DeletePostDialog";
-import * as ArtworkDialog from "@radix-ui/react-dialog";
-import { CommunityPromotionBadge } from "@/components/community/CommunityBadges";
+import PostDetailModal from "@/components/community/PostDetailModal";
+import CommunityPostCard from "@/components/community/CommunityPostCard";
 import { InspirationReactionButton } from "@/components/inspiration/InspirationReactionButton";
 import { useInspirationReactions } from "@/hooks/useInspirationReactions";
 import type { InspirationReactionItem } from "@/lib/inspiration-reactions";
@@ -20,7 +20,7 @@ import { BG_GLOW } from "@/lib/workspace-data";
 import { useTheme } from "@/contexts/ThemeContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { toast } from "sonner";
-import { communityAuthHeaders, readCommunityToken } from "@/lib/community-client";
+import { communityAuthHeaders, readCommunityToken, toggleCommunityReaction } from "@/lib/community-client";
 import type { CommunityPost } from "@/shared/community-types";
 import {
   AlertDialog,
@@ -160,7 +160,7 @@ function ArtistInvitationNotice({
           >
             <div style={{ flex: 1, minWidth: 200 }}>
               <p className="type-body" style={{ color: textPrimary }}>
-                {item.status === "pending" && `${item.invitedByUsername} 邀请你开通创意社区的作品上传权限`}
+                {item.status === "pending" && `${item.invitedByUsername} 邀请你开通作品社区的作品上传权限`}
                 {item.status === "accepted" && "你已接受邀请，正在等待管理员确认通过"}
                 {item.status === "granted" && "艺术家上传权限已生效，现在可以上传作品了"}
               </p>
@@ -310,21 +310,103 @@ export default function ProfilePage() {
   const [myPostsError, setMyPostsError] = useState("");
   /**
    * 个人中心「我的作品」就地打开上传面板。
-   * ⚠️ 复用与创作历史 / 创意社区完全同一个 UploadDialog（含 prefilledData 协议），
+   * ⚠️ 复用与创作历史 / 作品社区完全同一个 UploadDialog（含 prefilledData 协议），
    *    不跳转、不复制一份 UI —— 否则批量多图（一次最多 6 张）的能力会在这里静默缺位。
    */
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
 
-  const [previewPost, setPreviewPost] = useState<CommunityPost | null>(null);
-  const previewOpener = useRef<HTMLElement | null>(null);
+  const [selectedPost, setSelectedPost] = useState<CommunityPost | null>(null);
+  const [detailMode, setDetailMode] = useState<"detail" | "comments">("detail");
   const [editingPost, setEditingPost] = useState<CommunityPost | null>(null);
   const [deletingPost, setDeletingPost] = useState<CommunityPost | null>(null);
   const postsToken = readCommunityToken();
-  const postsSession = useMemo(() => ({ userId: user?.id, token: postsToken }), [user?.id, postsToken]);
+  const postsSession = useMemo(() => ({ userId: user?.id, token: postsToken, active: true }), [user?.id, postsToken]);
   const currentPostsSession = useRef(postsSession);
   currentPostsSession.current = postsSession;
   const postsRequest = useRef(0);
   const postsAbort = useRef<AbortController | null>(null);
+  const detailSession = useRef<typeof postsSession | null>(null);
+  const reactionRequests = useRef(new Map<string, typeof postsSession>());
+  const [pendingReactions, setPendingReactions] = useState<Set<string>>(new Set());
+  const [applyingSameStyle, setApplyingSameStyle] = useState(false);
+
+  const isCurrentPostsSession = () => postsSession.active && currentPostsSession.current === postsSession && readCommunityToken() === postsSession.token;
+
+  function invalidatePostsSnapshot() {
+    ++postsRequest.current;
+    postsAbort.current?.abort();
+    setMyPostsLoading(false);
+  }
+
+  async function handleCommunityReaction(postId: string, kind: "like" | "favorite") {
+    if (!isCurrentPostsSession()) return;
+    if (!postsSession.userId || !postsSession.token) {
+      toast.error("请先登录");
+      return;
+    }
+    const key = `${postId}:${kind}`;
+    if (reactionRequests.current.get(key) === postsSession) return;
+    reactionRequests.current.set(key, postsSession);
+    setPendingReactions(previous => new Set(previous).add(key));
+    try {
+      const patch = await toggleCommunityReaction(postId, kind, postsSession.token);
+      if (!isCurrentPostsSession()) return;
+      invalidatePostsSnapshot();
+      setMyPosts(previous => previous.map(post => post.id === postId ? { ...post, ...patch } : post));
+      setSelectedPost(previous => previous?.id === postId ? { ...previous, ...patch } : previous);
+    } catch (error) {
+      if (isCurrentPostsSession()) toast.error(error instanceof Error ? error.message : "操作失败，请重试");
+    } finally {
+      if (reactionRequests.current.get(key) === postsSession) reactionRequests.current.delete(key);
+      if (isCurrentPostsSession()) {
+        setPendingReactions(previous => {
+          const next = new Set(previous);
+          next.delete(key);
+          return next;
+        });
+      }
+    }
+  }
+
+  function handleCommentAdded(postId: string) {
+    if (!isCurrentPostsSession()) return;
+    invalidatePostsSnapshot();
+    const increment = (post: CommunityPost) => post.id === postId ? { ...post, commentsCount: (post.commentsCount || 0) + 1 } : post;
+    setMyPosts(previous => previous.map(increment));
+    setSelectedPost(previous => previous ? increment(previous) : previous);
+  }
+
+  function handlePostClick(post: CommunityPost) {
+    if (!isCurrentPostsSession()) return;
+    detailSession.current = postsSession;
+    setSelectedPost(post);
+    setDetailMode("detail");
+  }
+
+  function handleCommentsClick(post: CommunityPost) {
+    if (!isCurrentPostsSession()) return;
+    detailSession.current = postsSession;
+    setSelectedPost(post);
+    setDetailMode("comments");
+  }
+
+  function handleCopyPrompt(prompt: string) {
+    sessionStorage.setItem("communityPrompt", prompt);
+    navigate("/workspace");
+  }
+
+  async function handleCardSameStyle(post: CommunityPost) {
+    if (!isCurrentPostsSession() || applyingSameStyle) return;
+    setApplyingSameStyle(true);
+    try {
+      await applyInspirationSameStyle(
+        { title: post.title || "社区作品", imageUrl: post.imageUrl },
+        navigate
+      );
+    } finally {
+      setApplyingSameStyle(false);
+    }
+  }
 
   const loadMyPosts = useCallback(async () => {
     if (currentPostsSession.current !== postsSession) return;
@@ -338,7 +420,7 @@ export default function ProfilePage() {
     const controller = new AbortController();
     postsAbort.current = controller;
     const request = ++postsRequest.current;
-    const isCurrent = () => currentPostsSession.current === postsSession &&
+    const isCurrent = () => postsSession.active && currentPostsSession.current === postsSession &&
       readCommunityToken() === postsSession.token && request === postsRequest.current && !controller.signal.aborted;
     setMyPostsLoading(true);
     setMyPostsError("");
@@ -350,7 +432,15 @@ export default function ProfilePage() {
       if (!response.ok) throw new Error("作品列表暂时无法读取，请稍后重试");
       const data = await response.json();
       if (!Array.isArray(data)) throw new Error("作品列表返回异常，请稍后重试");
-      if (isCurrent()) setMyPosts(data);
+      if (isCurrent()) {
+        const posts: CommunityPost[] = data.map((post: CommunityPost & { isLiked?: boolean; isFavorited?: boolean }) => ({
+          ...post,
+          hasLiked: post.isLiked ?? post.hasLiked,
+          hasFavorited: post.isFavorited ?? post.hasFavorited,
+        }));
+        setMyPosts(posts);
+        setSelectedPost(previous => previous ? posts.find(post => post.id === previous.id) ?? null : null);
+      }
     } catch (error) {
       if (isCurrent()) setMyPostsError(error instanceof Error ? error.message : "作品列表暂时无法读取，请稍后重试");
     } finally {
@@ -359,13 +449,18 @@ export default function ProfilePage() {
   }, [postsSession]);
 
   useEffect(() => {
+    postsSession.active = true;
     setMyPosts([]);
-    setPreviewPost(null);
+    setSelectedPost(null);
+    setDetailMode("detail");
+    reactionRequests.current.clear();
+    setPendingReactions(new Set());
     setEditingPost(null);
     setDeletingPost(null);
     setMyPostsError("");
     setMyPostsLoading(false);
     return () => {
+      postsSession.active = false;
       ++postsRequest.current;
       postsAbort.current?.abort();
     };
@@ -380,8 +475,18 @@ export default function ProfilePage() {
     ++postsRequest.current;
     postsAbort.current?.abort();
     setMyPostsLoading(false);
-    setMyPosts(previous => previous.map(item => item.id === updated.id ? updated : item));
-    setPreviewPost(previous => previous?.id === updated.id ? updated : previous);
+    // 编辑接口返回作品内容，不携带当前账号的互动标记；保留已确认的状态与计数。
+    const mergeSavedPost = (previous: CommunityPost): CommunityPost => ({
+      ...previous,
+      ...updated,
+      hasLiked: previous.hasLiked,
+      hasFavorited: previous.hasFavorited,
+      likes: previous.likes,
+      favoritesCount: previous.favoritesCount,
+      commentsCount: previous.commentsCount,
+    });
+    setMyPosts(previous => previous.map(item => item.id === updated.id ? mergeSavedPost(item) : item));
+    setSelectedPost(previous => previous?.id === updated.id ? mergeSavedPost(previous) : previous);
     toast.success("作品已保存，社区内容同步更新");
   };
 
@@ -390,7 +495,7 @@ export default function ProfilePage() {
     postsAbort.current?.abort();
     setMyPostsLoading(false);
     setMyPosts(previous => previous.filter(item => item.id !== id));
-    setPreviewPost(previous => previous?.id === id ? null : previous);
+    setSelectedPost(previous => previous?.id === id ? null : previous);
     toast.success("该作品已删除并从社区下架");
   };
 
@@ -758,7 +863,7 @@ export default function ProfilePage() {
                 >
                   <p className="type-body-sm" style={{ color: textPrimary, fontWeight: 620 }}>还没有上传过作品</p>
                   <p className="type-caption mt-2" style={{ color: textSecondary, letterSpacing: 0, textTransform: "none" }}>
-                    去创意社区上传你的第一个作品吧
+                    去作品社区上传你的第一个作品吧
                   </p>
                   <button
                     type="button"
@@ -772,79 +877,50 @@ export default function ProfilePage() {
               ) : (
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
                   {myPosts.map(post => (
-                    <div
+                    <CommunityPostCard
                       key={post.id}
-                      data-artx-own-post={post.id}
-                      className="relative flex flex-col rounded-[var(--radius-lg-design)] overflow-hidden cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4"
-                      style={{ background: cardBg, border: `1px solid ${border}` }}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`全屏查看作品：${post.title || "未命名作品"}`}
-                      onClick={event => { previewOpener.current = event.currentTarget; setPreviewPost(post); }}
-                      onKeyDown={event => {
-                        if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
-                          event.preventDefault();
-                          previewOpener.current = event.currentTarget;
-                          setPreviewPost(post);
-                        }
-                      }}
-                    >
-                      <div className="relative aspect-[4/3] overflow-hidden">
-                        <img 
-                          src={post.imageUrl} 
-                          alt={post.title || "作品"} 
-                          className="w-full h-full object-cover"
-                        />
-                        <CommunityPromotionBadge post={post} />
-                      </div>
-                      <div className="p-4">
-                        {post.title && (
-                          <h3 className="type-body-sm mb-2" style={{ color: textPrimary, fontWeight: 560 }}>
-                            {post.title}
-                          </h3>
-                        )}
-                        {post.description && (
-                          <p className="type-caption mb-3 line-clamp-2" style={{ color: textSecondary }}>
-                            {post.description}
-                          </p>
-                        )}
-                        <div className="flex items-center gap-4 type-caption" style={{ color: textMuted }}>
-                          <span className="flex items-center gap-1">
-                            <Heart size={14} /> {post.likes}
-                          </span>
-                          <span className="flex items-center gap-1">
-                            <Star size={14} /> {post.favoritesCount}
-                          </span>
+                      post={post}
+                      isDark={isDark}
+                      owner
+                      pendingLike={pendingReactions.has(`${post.id}:like`)}
+                      pendingFavorite={pendingReactions.has(`${post.id}:favorite`)}
+                      applyingSameStyle={applyingSameStyle}
+                      onOpen={handlePostClick}
+                      onComments={handleCommentsClick}
+                      onReaction={handleCommunityReaction}
+                      onApplySameStyle={handleCardSameStyle}
+                      ownerMeta={
+                        <>
                           <span>{post.viewsCount} 浏览</span>
-                        </div>
-                        <div className="mt-2 type-caption" style={{ color: textMuted }}>
-                          {new Date(post.createdAt).toLocaleDateString("zh-CN")}
+                          <span className="ml-3">{new Date(post.createdAt).toLocaleDateString("zh-CN")}</span>
                           {post.status === "removed" && <span className="ml-2">已下架</span>}
-                        </div>
-                      </div>
-                      <div className="mt-auto flex justify-end gap-2 px-4 pb-4">
-                        <button
-                          type="button"
-                          aria-label={`编辑作品：${post.title || "未命名作品"}`}
-                          onClick={event => { event.stopPropagation(); setEditingPost(post); }}
-                          onKeyDown={event => event.stopPropagation()}
-                          className="inline-flex items-center gap-1.5 rounded-[var(--radius-md-design)] px-3 py-2 type-caption"
-                          style={{ color: textPrimary, background: inputBg, border: `1px solid ${border}` }}
-                        >
-                          <Pencil size={14} />编辑
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`删除作品：${post.title || "未命名作品"}`}
-                          onClick={event => { event.stopPropagation(); setDeletingPost(post); }}
-                          onKeyDown={event => event.stopPropagation()}
-                          className="inline-flex items-center gap-1.5 rounded-[var(--radius-md-design)] px-3 py-2 type-caption"
-                          style={{ color: isDark ? "#ff9090" : "#b43131", background: inputBg, border: `1px solid ${border}` }}
-                        >
-                          <Trash2 size={14} />删除
-                        </button>
-                      </div>
-                    </div>
+                        </>
+                      }
+                      ownerActions={
+                        <>
+                          <button
+                            type="button"
+                            aria-label={`编辑作品：${post.title || "未命名作品"}`}
+                            onClick={event => { event.stopPropagation(); setEditingPost(post); }}
+                            onKeyDown={event => event.stopPropagation()}
+                            className="inline-flex items-center gap-1.5 rounded-[var(--radius-md-design)] px-3 py-2 type-caption"
+                            style={{ color: textPrimary, background: inputBg, border: `1px solid ${border}` }}
+                          >
+                            <Pencil size={14} />编辑
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`删除作品：${post.title || "未命名作品"}`}
+                            onClick={event => { event.stopPropagation(); setDeletingPost(post); }}
+                            onKeyDown={event => event.stopPropagation()}
+                            className="inline-flex items-center gap-1.5 rounded-[var(--radius-md-design)] px-3 py-2 type-caption"
+                            style={{ color: isDark ? "#ff9090" : "#b43131", background: inputBg, border: `1px solid ${border}` }}
+                          >
+                            <Trash2 size={14} />删除
+                          </button>
+                        </>
+                      }
+                    />
                   ))}
                 </div>
               )
@@ -928,28 +1004,16 @@ export default function ProfilePage() {
         }}
       />
 
-      <ArtworkDialog.Root open={!!previewPost && previewPost.userId === user?.id} onOpenChange={open => { if (!open) setPreviewPost(null); }}>
-        <ArtworkDialog.Portal>
-          <ArtworkDialog.Overlay style={{ position: "fixed", inset: 0, background: isDark ? "#111" : "#f5f5f5", zIndex: 9998 }} />
-          <ArtworkDialog.Content
-            aria-describedby={undefined}
-            data-artx-artwork-fullscreen
-            onCloseAutoFocus={event => {
-              event.preventDefault();
-              if (previewOpener.current?.isConnected) previewOpener.current.focus({ preventScroll: true });
-            }}
-            style={{ position: "fixed", inset: 0, zIndex: 9999, background: isDark ? "#111" : "#f5f5f5", color: textPrimary, display: "flex", flexDirection: "column", height: "100dvh", outline: "none" }}
-          >
-            <header className="flex shrink-0 items-center justify-between gap-4 px-5 py-4" style={{ borderBottom: `1px solid ${border}` }}>
-              <ArtworkDialog.Title className="type-body-strong truncate">{previewPost?.title || "作品全屏预览"}</ArtworkDialog.Title>
-              <ArtworkDialog.Close aria-label="关闭全屏预览" className="shrink-0 rounded-lg p-2" style={{ color: textPrimary }}><X size={24} /></ArtworkDialog.Close>
-            </header>
-            <div style={{ flex: 1, minHeight: 0, minWidth: 0, padding: 16, display: "flex", alignItems: "center", justifyContent: "center" }}>
-              {previewPost && <img src={previewPost.imageUrl} alt={previewPost.title || "作品完整预览"} data-artx-fullscreen-image style={{ width: "100%", height: "100%", minHeight: 0, objectFit: "contain", display: "block" }} />}
-            </div>
-          </ArtworkDialog.Content>
-        </ArtworkDialog.Portal>
-      </ArtworkDialog.Root>
+      <PostDetailModal
+        post={detailSession.current === postsSession ? selectedPost : null}
+        open={!!selectedPost && detailSession.current === postsSession && selectedPost.userId === user?.id}
+        mode={detailMode}
+        onOpenChange={open => { if (!open) setSelectedPost(null); }}
+        onCommentAdded={handleCommentAdded}
+        isDark={isDark}
+        onCopyPrompt={handleCopyPrompt}
+        onApplySameStyle={handleCardSameStyle}
+      />
       <EditPostDialog
         post={editingPost?.userId === user?.id ? editingPost : null}
         open={!!editingPost && editingPost.userId === user?.id}

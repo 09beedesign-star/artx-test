@@ -25,7 +25,7 @@ describe("个人中心「我的作品」多图上传与创作历史同源", () =
     expect(src).toContain("<UploadDialog");
   });
 
-  it("就地挂载与创作历史 / 创意社区完全同一个 UploadDialog", () => {
+  it("就地挂载与创作历史 / 作品社区完全同一个 UploadDialog", () => {
     const component = profileComponent();
     expect(src).toContain('import UploadDialog from "@/components/community/UploadDialog"');
     expect(component).toContain("<UploadDialog");

@@ -1054,7 +1054,7 @@ export default function AppShell({ children, hideSidebar = false }: AppShellProp
         <IconRailBtn icon={Home}       label="首页"      path="/"                  tourId={TOUR_ANCHORS.navHome} />
         <IconRailBtn icon={Sparkles}   label="灵感模板"  path="/inspiration"        tourId={TOUR_ANCHORS.navInspiration} />
         <IconRailBtn icon={Network}    label="思维导图"  path="/mindmap"             />
-        <IconRailBtn icon={Users}      label="画布社区"   path="/community"          />
+        <IconRailBtn icon={Users}      label="作品社区"   path="/community"          />
         {isCommunityAdmin && <IconRailBtn icon={Shield} label="社区管理" path="/admin-community" />}
         <IconRailBtn icon={History}    label="创作历史"   path="/creation-history"   />
         <IconRailBtn icon={FolderOpen} label="工作台"    path="/workspace"           tourId={TOUR_ANCHORS.navWorkspace} />
@@ -1134,7 +1134,7 @@ export default function AppShell({ children, hideSidebar = false }: AppShellProp
           <div className="flex flex-col gap-0.5 mb-4">
             <PanelNavItem icon={Sparkles}   label="灵感模板"  path="/inspiration"   tourId={TOUR_ANCHORS.navInspiration} />
             <PanelNavItem icon={Network}    label="思维导图"  path="/mindmap"        />
-            <PanelNavItem icon={Users}      label="画布社区"  path="/community"     />
+            <PanelNavItem icon={Users}      label="作品社区"  path="/community"     />
             {isCommunityAdmin && <PanelNavItem icon={Shield} label="社区管理" path="/admin-community" />}
             <PanelNavItem icon={History}    label="创作历史"  path="/creation-history" />
           </div>

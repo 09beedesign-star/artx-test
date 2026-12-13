@@ -1,5 +1,5 @@
 /**
- * AdminCommunityPage — 创意社区管理后台
+ * AdminCommunityPage — 作品社区管理后台
  * 超级管理员功能: 艺术家授权邀请（异步三方确认）、下架作品、冻结账号、应急开关
  */
 import { useState, useEffect, type CSSProperties } from "react";
@@ -365,7 +365,7 @@ export default function AdminCommunityPage() {
       <div style={{ padding: "var(--space-lg)", borderBottom: `1px solid ${border}`, position: "relative", zIndex: 1 }}>
         <div style={{ display: "flex", alignItems: "center", gap: "var(--space-sm)" }}>
           <Shield size={24} style={{ color: text }} />
-          <h1 className="type-headline" style={{ color: text }}>创意社区管理</h1>
+          <h1 className="type-headline" style={{ color: text }}>作品社区管理</h1>
         </div>
       </div>
 

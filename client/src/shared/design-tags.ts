@@ -1,5 +1,5 @@
 /**
- * 设计标签库 - 创意社区作品分类
+ * 设计标签库 - 作品社区作品分类
  */
 
 export interface DesignTag {

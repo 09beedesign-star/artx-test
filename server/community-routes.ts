@@ -325,7 +325,15 @@ router.delete("/posts/:id", requireLogin, async (req, res) => {
 router.get("/my/posts", requireLogin, async (req, res) => {
   try {
     const user = (req as any).user as StoredUser;
-    return res.json(await listPosts({ userId: user.id }));
+    const posts = await listPosts({ userId: user.id });
+    const postsWithStatus = await Promise.all(
+      posts.map(async post => ({
+        ...post,
+        isLiked: await hasUserLiked(post.id, user.id),
+        isFavorited: await hasUserFavorited(post.id, user.id),
+      }))
+    );
+    return res.json(postsWithStatus);
   } catch (error) {
     console.error("获取本人作品失败:", error);
     return res.status(500).json({ error: "服务器错误" });

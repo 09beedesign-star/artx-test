@@ -1,17 +1,18 @@
 /**
- * CommunityPage — 创意社区
+ * CommunityPage — 作品社区
  */
 import { useState, useEffect, useMemo, useRef } from "react";
-import { communityAuthHeaders } from "@/lib/community-client";
+import { communityAuthHeaders, readCommunityToken, toggleCommunityReaction } from "@/lib/community-client";
+import { toast } from "sonner";
 import { useTheme } from "@/contexts/ThemeContext";
 import { useAuth } from "@/contexts/AuthContext";
-import { Users, Upload, Heart, MessageCircle, Star, AlertCircle } from "lucide-react";
+import { Users, Upload, AlertCircle } from "lucide-react";
 import { BG_GLOW } from "@/lib/workspace-data";
 import { useLocation } from "wouter";
 import UploadDialog from "@/components/community/UploadDialog";
 import PostDetailModal from "@/components/community/PostDetailModal";
-import CommunityBadges, { CommunityPromotionBadge } from "@/components/community/CommunityBadges";
-import { COMMUNITY_CARD_ROWS } from "@/components/community/community-card-layout";
+import CommunityPostCard from "@/components/community/CommunityPostCard";
+import BackToTopButton, { scrollPageToTop } from "@/components/ui/BackToTopButton";
 import { applyInspirationSameStyle } from "@/lib/inspiration-same-style";
 
 import type { CommunityPost } from "@/shared/community-types";
@@ -23,24 +24,30 @@ export default function CommunityPage() {
   const [, navigate] = useLocation();
   const isDark = resolvedTheme === "dark";
   const bg = isDark ? "#161616" : "var(--design-surface-soft)";
-  const cardBg = isDark ? "#1e1e1e" : "#ffffff";
   const text = isDark ? "#e5e5e5" : "#161616";
   const subText = isDark ? "#999" : "#666";
   const border = isDark ? "#2a2a2a" : "#e5e5e5";
 
+  const postsScrollRef = useRef<HTMLDivElement>(null);
   const [posts, setPosts] = useState<CommunityPost[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [emergencyMode, setEmergencyMode] = useState(false);
   const [checkingUpload, setCheckingUpload] = useState(false);
-  const account = useMemo(() => ({ userId: user?.id, active: true }), [user?.id]);
+  const token = readCommunityToken();
+  const account = useMemo(() => ({ userId: user?.id, token, active: true }), [user?.id, token]);
   const currentAccount = useRef(account);
   currentAccount.current = account;
   const settingsRequest = useRef(0);
+  const postsRequest = useRef(0);
   const uploadAttempt = useRef<typeof account | null>(null);
   const [permissionError, setPermissionError] = useState("");
   const [selectedPost, setSelectedPost] = useState<CommunityPost | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
+  const [detailMode, setDetailMode] = useState<"detail" | "comments">("detail");
+  const detailAccount = useRef<typeof account | null>(null);
+  const reactionRequests = useRef(new Map<string, typeof account>());
+  const [pendingReactions, setPendingReactions] = useState<Set<string>>(new Set());
   const [applyingSameStyle, setApplyingSameStyle] = useState(false);
 
   const uploadDialogAccount = useRef<typeof account | null>(null);
@@ -51,6 +58,13 @@ export default function CommunityPage() {
     setCheckingUpload(false);
     setPermissionError("");
     setEmergencyMode(false);
+    setPosts([]);
+    setLoading(true);
+    setSelectedPost(null);
+    setDetailOpen(false);
+    setDetailMode("detail");
+    reactionRequests.current.clear();
+    setPendingReactions(new Set());
     void loadPosts();
     const refresh = () => {
       if (uploadAttempt.current === account) return;
@@ -83,24 +97,34 @@ export default function CommunityPage() {
   }, [account]);
 
   async function loadPosts() {
+    const request = ++postsRequest.current;
+    const isCurrent = () => isCurrentAccount(account) && request === postsRequest.current;
     try {
       const response = await fetch("/api/community/posts", {
         headers: communityAuthHeaders(),
       });
       if (response.ok) {
         const data = await response.json();
-        if (!isCurrentAccount(account)) return;
-        setPosts((Array.isArray(data) ? data : data.posts || []).map((post: CommunityPost & { isLiked?: boolean; isFavorited?: boolean }) => ({ ...post, hasLiked: post.isLiked ?? post.hasLiked, hasFavorited: post.isFavorited ?? post.hasFavorited })));
+        if (!isCurrent()) return;
+        const nextPosts: CommunityPost[] = (Array.isArray(data) ? data : data.posts || []).map((post: CommunityPost & { isLiked?: boolean; isFavorited?: boolean }) => ({ ...post, hasLiked: post.isLiked ?? post.hasLiked, hasFavorited: post.isFavorited ?? post.hasFavorited }));
+        setPosts(nextPosts);
+        setSelectedPost(previous => previous ? nextPosts.find(post => post.id === previous.id) ?? null : null);
       }
     } catch (error) {
       console.error("Failed to load posts:", error);
     } finally {
-      if (isCurrentAccount(account)) setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }
 
+  function invalidatePostsSnapshot() {
+    // 已成功的互动比在途 GET 快照更新；旧列表不能撤销本地确认状态。
+    ++postsRequest.current;
+    setLoading(false);
+  }
+
   function isCurrentAccount(requestAccount: typeof account) {
-    return requestAccount.active && currentAccount.current === requestAccount;
+    return requestAccount.active && currentAccount.current === requestAccount && readCommunityToken() === requestAccount.token;
   }
 
   async function checkArtistStatus(requestAccount: typeof account) {
@@ -121,34 +145,42 @@ export default function CommunityPage() {
     return data as { isArtist: boolean; emergencySwitch: boolean };
   }
 
-  async function toggleLike(postId: string) {
+  async function handleReaction(postId: string, kind: "like" | "favorite") {
+    if (!isCurrentAccount(account)) return;
+    if (!account.userId || !account.token) {
+      toast.error("请先登录");
+      return;
+    }
+    const key = `${postId}:${kind}`;
+    if (reactionRequests.current.get(key) === account) return;
+    reactionRequests.current.set(key, account);
+    setPendingReactions(previous => new Set(previous).add(key));
     try {
-      const response = await fetch(`/api/community/posts/${postId}/like`, {
-        method: "POST",
-        headers: communityAuthHeaders(),
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setPosts(prev => prev.map(p => p.id === postId ? { ...p, likes: data.count, hasLiked: data.liked } : p));
-      }
+      const patch = await toggleCommunityReaction(postId, kind, account.token);
+      if (!isCurrentAccount(account)) return;
+      invalidatePostsSnapshot();
+      setPosts(previous => previous.map(post => post.id === postId ? { ...post, ...patch } : post));
+      setSelectedPost(previous => previous?.id === postId ? { ...previous, ...patch } : previous);
     } catch (error) {
-      console.error("Failed to toggle like:", error);
+      if (isCurrentAccount(account)) toast.error(error instanceof Error ? error.message : "操作失败，请重试");
+    } finally {
+      if (reactionRequests.current.get(key) === account) reactionRequests.current.delete(key);
+      if (isCurrentAccount(account)) {
+        setPendingReactions(previous => {
+          const next = new Set(previous);
+          next.delete(key);
+          return next;
+        });
+      }
     }
   }
 
-  async function toggleFavorite(postId: string) {
-    try {
-      const response = await fetch(`/api/community/posts/${postId}/favorite`, {
-        method: "POST",
-        headers: communityAuthHeaders(),
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setPosts(prev => prev.map(p => p.id === postId ? { ...p, favoritesCount: data.count, hasFavorited: data.favorited } : p));
-      }
-    } catch (error) {
-      console.error("Failed to toggle favorite:", error);
-    }
+  function handleCommentAdded(postId: string) {
+    if (!isCurrentAccount(account)) return;
+    invalidatePostsSnapshot();
+    const increment = (post: CommunityPost) => post.id === postId ? { ...post, commentsCount: (post.commentsCount || 0) + 1 } : post;
+    setPosts(previous => previous.map(increment));
+    setSelectedPost(previous => previous ? increment(previous) : previous);
   }
 
   async function handleUploadClick() {
@@ -183,7 +215,18 @@ export default function CommunityPage() {
   }
 
   function handlePostClick(post: CommunityPost) {
+    if (!isCurrentAccount(account)) return;
+    detailAccount.current = account;
     setSelectedPost(post);
+    setDetailMode("detail");
+    setDetailOpen(true);
+  }
+
+  function handleCommentsClick(post: CommunityPost) {
+    if (!isCurrentAccount(account)) return;
+    detailAccount.current = account;
+    setSelectedPost(post);
+    setDetailMode("comments");
     setDetailOpen(true);
   }
 
@@ -232,7 +275,7 @@ export default function CommunityPage() {
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <div style={{ display: "flex", alignItems: "center", gap: "var(--space-sm)" }}>
             <Users size={24} style={{ color: text }} />
-            <h1 className="type-headline" style={{ color: text }}>创意社区</h1>
+            <h1 className="type-headline" style={{ color: text }}>作品社区</h1>
           </div>
           {user && !emergencyMode && (
             <button
@@ -261,7 +304,7 @@ export default function CommunityPage() {
       </div>
 
       {/* Posts Grid */}
-      <div className="flex-1 overflow-y-auto" style={{ position: "relative", zIndex: 1, padding: "var(--space-lg)" }}>
+      <div ref={postsScrollRef} className="min-h-0 flex-1 overflow-y-auto" style={{ position: "relative", zIndex: 1, padding: "var(--space-lg)", paddingBottom: "calc(88px + env(safe-area-inset-bottom, 0px))" }}>
         {posts.length === 0 ? (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", height: "100%", gap: "var(--space-md)" }}>
             <Users size={48} style={{ color: subText }} />
@@ -270,124 +313,24 @@ export default function CommunityPage() {
         ) : (
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gap: "var(--space-lg)" }}>
             {posts.map(post => (
-              <div
+              <CommunityPostCard
                 key={post.id}
-                data-artx-community-card={post.id}
-                onClick={() => handlePostClick(post)}
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  background: cardBg,
-                  borderRadius: "var(--radius-lg)",
-                  overflow: "hidden",
-                  border: `1px solid ${border}`,
-                  cursor: "pointer",
-                  transition: "transform 0.2s ease, box-shadow 0.2s ease",
-                }}
-                onMouseEnter={e => {
-                  const el = e.currentTarget as HTMLElement;
-                  el.style.transform = "translateY(-4px)";
-                  el.style.boxShadow = isDark ? "0 8px 24px rgba(0, 0, 0, 0.4)" : "0 8px 24px rgba(0, 0, 0, 0.1)";
-                }}
-                onMouseLeave={e => {
-                  const el = e.currentTarget as HTMLElement;
-                  el.style.transform = "translateY(0)";
-                  el.style.boxShadow = "none";
-                }}
-              >
-                {/* Image */}
-                <div 
-                  style={{ position: "relative", paddingTop: "100%", flexShrink: 0, background: "#f5f5f5" }}
-                >
-                  <img
-                    src={post.imageUrl}
-                    alt={post.title || ""}
-                    style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", objectFit: "cover" }}
-                  />
-                  <CommunityPromotionBadge post={post} />
-                </div>
-                
-                {/* 空文本不占位；剩余空间放在底部操作区上方，确保按钮始终贴底。 */}
-                <div data-artx-community-card-content style={{ padding: "12px var(--space-md)", display: "flex", flexDirection: "column", flex: 1 }}>
-                  {post.title?.trim() && (
-                    <div data-artx-community-title style={{ height: COMMUNITY_CARD_ROWS.titleHeight, overflow: "hidden", display: "flex", alignItems: "center" }}>
-                      <h3 className="type-body-strong" style={{ color: text, margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{post.title}</h3>
-                    </div>
-                  )}
-                  {post.description?.trim() && (
-                    <div data-artx-community-description style={{ height: COMMUNITY_CARD_ROWS.descriptionHeight, overflow: "hidden", display: "flex", alignItems: "center" }}>
-                      <p className="type-caption" style={{ color: subText, margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {post.description}
-                      </p>
-                    </div>
-                  )}
-
-                  {/* Metadata：共享标签行，单行 + 超出「…」 */}
-                  <div style={{ marginBottom: "var(--space-sm)" }}>
-                    <CommunityBadges post={post} />
-                  </div>
-
-                  {/* Actions */}
-                  <div style={{ display: "flex", gap: "var(--space-md)", alignItems: "center", height: COMMUNITY_CARD_ROWS.actionsHeight }}>
-                    <button
-                      onClick={() => toggleLike(post.id)}
-                      style={{ display: "flex", alignItems: "center", gap: "var(--space-xs)", background: "none", border: "none", cursor: "pointer", color: post.hasLiked ? "#ef4444" : subText }}
-                    >
-                      <Heart size={16} fill={post.hasLiked ? "#ef4444" : "none"} />
-                      <span className="type-caption">{post.likes}</span>
-                    </button>
-                    <button
-                      style={{ display: "flex", alignItems: "center", gap: "var(--space-xs)", background: "none", border: "none", cursor: "pointer", color: subText }}
-                    >
-                      <MessageCircle size={16} />
-                      <span className="type-caption">{post.commentsCount}</span>
-                    </button>
-                    <button
-                      onClick={() => toggleFavorite(post.id)}
-                      style={{ display: "flex", alignItems: "center", gap: "var(--space-xs)", background: "none", border: "none", cursor: "pointer", color: post.hasFavorited ? "#eab308" : subText }}
-                    >
-                      <Star size={16} fill={post.hasFavorited ? "#eab308" : "none"} />
-                      <span className="type-caption">{post.favoritesCount}</span>
-                    </button>
-                  </div>
-
-                  <div data-artx-community-card-footer style={{ marginTop: "auto", paddingTop: "var(--space-sm)", flexShrink: 0 }}>
-                    {/* Author */}
-                    <div style={{ paddingTop: "var(--space-sm)", borderTop: `1px solid ${border}`, height: COMMUNITY_CARD_ROWS.authorHeight + 12, boxSizing: "border-box" }}>
-                      <p className="type-micro" style={{ color: subText, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>by {post.username}</p>
-                    </div>
-
-                    {/* Persistent "一键复刻" Button */}
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleCardSameStyle(post);
-                      }}
-                      disabled={applyingSameStyle}
-                      className="type-body-strong"
-                      style={{
-                        width: "100%",
-                        minHeight: COMMUNITY_CARD_ROWS.buttonHeight,
-                        padding: "var(--space-sm)",
-                        marginTop: "var(--space-md)",
-                        background: applyingSameStyle ? "#999" : "#161616",
-                        color: "#ffffff",
-                        border: "none",
-                        borderRadius: "var(--radius-md)",
-                        cursor: applyingSameStyle ? "not-allowed" : "pointer",
-                        transition: "background 0.2s ease",
-                        opacity: applyingSameStyle ? 0.6 : 1,
-                      }}
-                    >
-                      {applyingSameStyle ? "处理中..." : "一键复刻"}
-                    </button>
-                  </div>
-                </div>
-              </div>
+                post={post}
+                isDark={isDark}
+                pendingLike={pendingReactions.has(`${post.id}:like`)}
+                pendingFavorite={pendingReactions.has(`${post.id}:favorite`)}
+                applyingSameStyle={applyingSameStyle}
+                onOpen={handlePostClick}
+                onComments={handleCommentsClick}
+                onReaction={handleReaction}
+                onApplySameStyle={handleCardSameStyle}
+              />
             ))}
           </div>
         )}
       </div>
+
+      <BackToTopButton isDark={isDark} onClick={() => scrollPageToTop(postsScrollRef.current)} />
 
       {/* Upload Dialog */}
       <UploadDialog
@@ -405,8 +348,10 @@ export default function CommunityPage() {
 
       {/* Post Detail Modal */}
       <PostDetailModal
-        post={selectedPost}
-        open={detailOpen}
+        post={detailAccount.current === account ? selectedPost : null}
+        open={detailOpen && detailAccount.current === account}
+        mode={detailMode}
+        onCommentAdded={handleCommentAdded}
         onOpenChange={setDetailOpen}
         isDark={isDark}
         onCopyPrompt={handleCopyPrompt}

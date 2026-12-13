@@ -1,12 +1,12 @@
 /**
  * PostDetailModal — 作品详情浮窗
  */
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { DESIGN_TAGS } from "@/shared/design-tags";
 import { X, MessageSquare, Copy } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
-import { communityAuthHeaders } from "@/lib/community-client";
+import { communityAuthHeaders, readCommunityToken } from "@/lib/community-client";
 import type { CommunityPost } from "@/pages/CommunityPage";
 import CommunityBadges, { CommunityPromotionBadge } from "@/components/community/CommunityBadges";
 
@@ -27,6 +27,8 @@ interface PostDetailModalProps {
   isDark: boolean;
   onCopyPrompt: (prompt: string) => void;
   onApplySameStyle?: (post: CommunityPost) => void;
+  mode?: "detail" | "comments";
+  onCommentAdded?: (postId: string) => void;
 }
 
 export default function PostDetailModal({
@@ -36,9 +38,28 @@ export default function PostDetailModal({
   isDark,
   onCopyPrompt,
   onApplySameStyle,
+  mode = "detail",
+  onCommentAdded,
 }: PostDetailModalProps) {
   const { user } = useAuth();
+  const commentsOnly = mode === "comments";
+  const token = readCommunityToken();
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  const commentInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const requestScopeRef = useRef<object | null>(null);
+  const submittingScopeRef = useRef<object | null>(null);
+  const accountScopeRef = useRef<object | null>(null);
+  const currentViewRef = useRef({ open, postId: post?.id, userId: user?.id, token });
+  // 账号作用域不随面板关闭而失效，但换号、换 token 或卸载后永久失效，避免切回时复用旧请求。
+  useLayoutEffect(() => {
+    accountScopeRef.current = {};
+    return () => { accountScopeRef.current = null; };
+  }, [user?.id, token]);
+  useLayoutEffect(() => {
+    currentViewRef.current = { open, postId: post?.id, userId: user?.id, token };
+    requestScopeRef.current = null;
+    return () => { requestScopeRef.current = null; };
+  }, [open, post?.id, user?.id, token]);
   const [comments, setComments] = useState<Comment[]>([]);
   const [newComment, setNewComment] = useState("");
   const [loadingComments, setLoadingComments] = useState(false);
@@ -51,72 +72,106 @@ export default function PostDetailModal({
   const border = isDark ? "#2a2a2a" : "#e5e5e5";
   const inputBg = isDark ? "#2a2a2a" : "#f9f9f9";
 
-  // 在浮窗打开时加载评论
+  const isCurrentRequest = (scope: object, postId: string, userId: string | undefined, requestToken: string) => {
+    const current = currentViewRef.current;
+    return requestScopeRef.current === scope && current.open && current.postId === postId
+      && current.userId === userId && current.token === requestToken && readCommunityToken() === requestToken;
+  };
+
+  // 每次切换作品或登录态都建立新作用域；即使请求忽略 abort，也不能写回旧页面。
   useEffect(() => {
+    setComments([]);
+    setNewComment("");
+    setSubmittingComment(false);
+    setLoadingComments(false);
+    submittingScopeRef.current = null;
     if (!open || !post?.id) return;
-    
+
+    const scope = {};
+    requestScopeRef.current = scope;
+    const postId = post.id;
+    const userId = user?.id;
     const controller = new AbortController();
-    
-    const loadCommentsWithSignal = async () => {
+    const isCurrent = () => isCurrentRequest(scope, postId, userId, token);
+
+    const loadComments = async () => {
       try {
-        const response = await fetch(`/api/community/posts/${post.id}/comments`, {
+        const response = await fetch(`/api/community/posts/${postId}/comments`, {
           headers: communityAuthHeaders(),
           signal: controller.signal,
         });
-        
+        if (!isCurrent()) return;
         if (response.ok) {
           const data = await response.json() as Comment[];
-          setComments(data);
+          if (isCurrent()) setComments(prev => [...prev.filter(comment => !data.some(item => item.id === comment.id)), ...data]);
         } else {
           console.error("加载评论失败:", response.statusText);
         }
       } catch (err) {
-        if (err instanceof Error && err.name !== "AbortError") {
+        if (isCurrent() && err instanceof Error && err.name !== "AbortError") {
           console.error("加载评论出错:", err);
         }
       } finally {
-        setLoadingComments(false);
+        if (isCurrent()) setLoadingComments(false);
       }
     };
-    
+
     setLoadingComments(true);
-    loadCommentsWithSignal().catch(err => console.error("加载评论异常:", err));
-    
-    return () => controller.abort();
+    void loadComments();
+    return () => {
+      if (requestScopeRef.current === scope) requestScopeRef.current = null;
+      controller.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, post?.id]);
+  }, [open, post?.id, user?.id, token]);
 
   const handleAddComment = async () => {
-    if (!newComment.trim() || !user) return;
+    const scope = requestScopeRef.current;
+    if (!newComment.trim() || !user || !post || !scope || submittingScopeRef.current === scope) return;
+    const postId = post.id;
+    const userId = user.id;
+    if (!isCurrentRequest(scope, postId, userId, token)) return;
+    const isCurrent = () => isCurrentRequest(scope, postId, userId, token);
+    const accountScope = accountScopeRef.current;
+    const notifyCommentAdded = onCommentAdded;
+    const isSameAccount = () => accountScope !== null && accountScopeRef.current === accountScope
+      && currentViewRef.current.userId === userId && currentViewRef.current.token === token
+      && readCommunityToken() === token;
 
+    submittingScopeRef.current = scope;
     setSubmittingComment(true);
     try {
-      // 调用API保存评论
-      const response = await fetch(`/api/community/posts/${post!.id}/comments`, {
+      const response = await fetch(`/api/community/posts/${postId}/comments`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...communityAuthHeaders(),
-        },
-        body: JSON.stringify({
-          content: newComment,
-        }),
+        headers: communityAuthHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ content: newComment }),
       });
+      if (!isSameAccount()) return;
 
       if (response.ok) {
         const savedComment = await response.json() as Comment;
-        setComments(prev => [savedComment, ...prev]);
-        setNewComment("");
+        if (!isSameAccount()) return;
+        if (isCurrent()) {
+          setComments(prev => [savedComment, ...prev.filter(comment => comment.id !== savedComment.id)]);
+          setNewComment("");
+        }
+        notifyCommentAdded?.(postId);
       } else {
+        if (!isCurrent()) return;
         const error = await response.json();
+        if (!isCurrent()) return;
         console.error("发布评论失败:", error);
         alert(error.error || "发布评论失败");
       }
     } catch (err) {
+      if (!isCurrent()) return;
       console.error("发布评论出错:", err);
       alert("发布评论出错");
     } finally {
-      setSubmittingComment(false);
+      if (isCurrent()) {
+        submittingScopeRef.current = null;
+        setSubmittingComment(false);
+      }
     }
   };
 
@@ -143,8 +198,12 @@ export default function PostDetailModal({
         />
       <Dialog.Content
         aria-describedby={undefined}
-        onOpenAutoFocus={() => {
+        onOpenAutoFocus={event => {
           returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          if (commentsOnly) {
+            event.preventDefault();
+            commentInputRef.current?.focus({ preventScroll: true });
+          }
         }}
         onCloseAutoFocus={event => {
           event.preventDefault();
@@ -159,8 +218,8 @@ export default function PostDetailModal({
           left: "50%",
           transform: "translate(-50%, -50%)",
           width: "calc(100% - 24px)",
-          maxWidth: "1200px",
-          height: "min(900px, calc(100dvh - 24px))",
+          maxWidth: commentsOnly ? "560px" : "1200px",
+          height: commentsOnly ? "min(600px, calc(100dvh - 24px))" : "min(900px, calc(100dvh - 24px))",
           maxHeight: "calc(100dvh - 24px)",
           overflow: "hidden",
           background: cardBg,
@@ -185,10 +244,10 @@ export default function PostDetailModal({
           }}
         >
           <Dialog.Title className="type-headline" style={{ color: text }}>
-            作品详情
+            {commentsOnly ? "作品评论" : "作品详情"}
           </Dialog.Title>
           <div style={{ display: "flex", gap: "var(--space-md)", alignItems: "center" }}>
-            {onApplySameStyle && post && (
+            {!commentsOnly && onApplySameStyle && post && (
               <button
                 onClick={() => onApplySameStyle(post)}
                 className="type-body-strong"
@@ -207,7 +266,7 @@ export default function PostDetailModal({
             )}
             <Dialog.Close asChild>
             <button
-              aria-label="关闭作品详情"
+              aria-label={commentsOnly ? "关闭作品评论" : "关闭作品详情"}
               style={{
                 background: "none",
                 border: "none",
@@ -240,11 +299,13 @@ export default function PostDetailModal({
             .community-post-detail-column { flex-shrink: 0; overflow: visible; }
             .community-post-detail-image { height: min(50dvh, 440px); }
           }
+          .community-post-comments-content { display: flex; flex: 1; min-height: 0; overflow: hidden; padding: clamp(12px, 3vw, 24px); }
+          .community-post-comments-content > .community-post-detail-column { flex: 1; overflow: hidden; }
         `}</style>
         {/* Content */}
-        <div className="community-post-detail-content">
+        <div className={commentsOnly ? "community-post-comments-content" : "community-post-detail-content"}>
           {/* 左侧：图片 */}
-          <div
+          {!commentsOnly && <div
             className="community-post-detail-column"
             style={{
               display: "flex",
@@ -285,7 +346,7 @@ export default function PostDetailModal({
                 </p>
               </div>
             )}
-          </div>
+          </div>}
 
           {/* 右侧：属性和评论 */}
           <div
@@ -298,7 +359,7 @@ export default function PostDetailModal({
             }}
           >
             {/* 属性信息 */}
-            <div
+            {!commentsOnly && <div
               style={{
                 padding: "var(--space-md)",
                 background: inputBg,
@@ -381,13 +442,14 @@ export default function PostDetailModal({
                   一键同款
                 </button>
               )}
-            </div>
+            </div>}
 
             {/* 评论区 */}
             <div
               style={{
-                borderTop: `1px solid ${border}`,
-                paddingTop: "var(--space-md)",
+                borderTop: commentsOnly ? undefined : `1px solid ${border}`,
+                paddingTop: commentsOnly ? 0 : "var(--space-md)",
+                minHeight: commentsOnly ? 0 : undefined,
                 flex: 1,
                 display: "flex",
                 flexDirection: "column",
@@ -402,6 +464,7 @@ export default function PostDetailModal({
 
               {/* 评论列表 */}
               <div
+                aria-busy={loadingComments}
                 style={{
                   flex: 1,
                   overflowY: "auto",
@@ -443,15 +506,24 @@ export default function PostDetailModal({
 
               {/* 评论输入框 */}
               <div style={{ display: "flex", gap: "var(--space-sm)" }}>
-                <input
-                  type="text"
+                <textarea
+                  ref={commentInputRef}
+                  aria-label="评论内容"
+                  rows={1}
                   placeholder="添加评论..."
                   value={newComment}
                   onChange={e => setNewComment(e.target.value)}
-                  onKeyPress={e => e.key === "Enter" && handleAddComment()}
+                  onKeyDown={e => {
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void handleAddComment();
+                    }
+                  }}
                   style={{
                     flex: 1,
                     minWidth: 0,
+                    fontFamily: "inherit",
+                    resize: "none",
                     padding: "var(--space-sm) var(--space-md)",
                     background: inputBg,
                     border: `1px solid ${border}`,

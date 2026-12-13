@@ -110,11 +110,11 @@ describe("🔒 创作历史纯本地（用户硬性要求：不能进云端）",
     expect(store).not.toContain("localStorage");
   });
 
-  it("侧边栏两处入口都在画布社区下方", () => {
+  it("侧边栏两处入口都在作品社区下方", () => {
     const shell = read("../components/layout/AppShell.tsx");
     for (const pair of [
-      ['label="画布社区"  path="/community"', 'label="创作历史"  path="/creation-history"'],
-      ['label="画布社区"   path="/community"', 'label="创作历史"   path="/creation-history"'],
+      ['label="作品社区"  path="/community"', 'label="创作历史"  path="/creation-history"'],
+      ['label="作品社区"   path="/community"', 'label="创作历史"   path="/creation-history"'],
     ]) {
       const a = shell.indexOf(pair[0]);
       const b = shell.indexOf(pair[1]);

@@ -4,7 +4,7 @@ import { createServer, type ViteDevServer } from "vite";
 import tailwindcss from "@tailwindcss/vite";
 import path from "node:path";
 import os from "node:os";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -20,6 +20,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import ProfilePage from '/client/src/pages/ProfilePage.tsx';
+import CommunityPage from '/client/src/pages/CommunityPage.tsx';
 import '/client/src/index.css';
 window.React = React;
 localStorage.clear();
@@ -30,8 +31,19 @@ window.heldLists = [];
 window.heldMutations = [];
 window.listMode = 'success';
 window.mutationMode = 'success';
+window.omitEditReactionFlags = false;
+window.editResponses = [];
+window.reactionMode = 'success';
+window.heldReactions = [];
+window.commentMode = 'success';
+window.heldComments = [];
+window.commentDatabase = {};
+window.commentBodies = [];
+window.sameStyleCalls = [];
+window.heldSameStyles = [];
+window.sameStyleMode = 'success';
 const image = (width, height, color) => 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="' + width + '" height="' + height + '"><rect width="100%" height="100%" fill="' + color + '"/><rect x="1" y="1" width="' + (width - 2) + '" height="' + (height - 2) + '" fill="none" stroke="black" stroke-width="2"/></svg>');
-const makePost = (id, title, width, height) => ({id, userId: 'owner', username: '作者', imageUrl: image(width, height, '#8db4d8'), title, description: title + '文案', creativeProcess: '原思路', prompt: '原提示词', tags: ['minimalist', '旧自定义标签'], isAiGenerated: true, isOriginal: false, isOpenSource: true, allowCommercialUse: false, likes: 7, commentsCount: 1, favoritesCount: 3, viewsCount: 12, createdAt: '2026-12-01T00:00:00.000Z', status: 'active'});
+const makePost = (id, title, width, height) => ({id, userId: 'owner', username: '作者', imageUrl: image(width, height, '#8db4d8'), title, description: title + '文案', creativeProcess: '原思路', prompt: '原提示词', tags: ['minimalist', '旧自定义标签'], isAiGenerated: true, isOriginal: false, isOpenSource: true, allowCommercialUse: false, siteRecommended: true, hot: true, likes: 7, commentsCount: 1, favoritesCount: 3, viewsCount: 12, createdAt: '2026-12-01T00:00:00.000Z', status: 'active'});
 window.originalPosts = [makePost('wide', '宽幅作品', 2400, 600), makePost('portrait', '竖幅作品', 600, 1800), makePost('long', '超长作品', 320, 6400)];
 window.database = {owner: structuredClone(window.originalPosts), other: [{...makePost('other-post', '另一个账号作品', 600, 600), userId: 'other'}]};
 window.auth = {isAuthenticated: true, user: {id: 'owner', username: '作者'}, changePassword: async () => ({success: true}), logout: () => {}};
@@ -46,10 +58,37 @@ window.fetch = async (input, options = {}) => {
  const entries = options.body instanceof FormData ? Object.fromEntries([...options.body.entries()].map(([key, value]) => [key, value instanceof File ? {name: value.name, type: value.type, size: value.size} : value])) : null;
  window.requests.push({url, method: options.method || 'GET', authorization, entries});
  if (url === '/api/community/artist-invitations') return response([]);
- if (url === '/api/community/my/posts') {
+ if (url === '/api/community/my/posts' || url === '/api/community/posts') {
   const snapshot = structuredClone(window.database[owner]);
   if (window.listMode === 'hold') return new Promise(resolve => window.heldLists.push(() => resolve(response(snapshot))));
   return response(snapshot);
+ }
+ if (url === '/api/community/settings') return response({isArtist: true, emergencySwitch: false});
+ const actionMatch = url.match(/^\\/api\\/community\\/posts\\/([^/]+)\\/(like|favorite|comments)$/);
+ if (actionMatch) {
+  const [, id, action] = actionMatch;
+  if (action === 'comments') {
+   const comments = window.commentDatabase[id] ||= [{id: 'comment-old', postId: id, userId: 'owner', username: '作者', content: '已有评论', createdAt: '2026-12-01T00:00:00.000Z', status: 'active'}];
+   if (options.method !== 'POST') return response(structuredClone(comments));
+   window.commentBodies.push(JSON.parse(options.body));
+   const finish = () => {
+    const comment = {...comments[0], id: 'comment-' + comments.length, content: JSON.parse(options.body).content};
+    comments.unshift(comment);
+    return response(comment);
+   };
+   if (window.commentMode === 'hold') return new Promise(resolve => window.heldComments.push(() => resolve(finish())));
+   return finish();
+  }
+  const finish = () => {
+   const post = window.database[owner].find(post => post.id === id);
+   const activeKey = action === 'like' ? 'hasLiked' : 'hasFavorited';
+   const countKey = action === 'like' ? 'likes' : 'favoritesCount';
+   post[countKey] += post[activeKey] ? -1 : 1;
+   post[activeKey] = !post[activeKey];
+   return response({count: post[countKey], [action === 'like' ? 'liked' : 'favorited']: post[activeKey]});
+  };
+  if (window.reactionMode === 'hold') return new Promise(resolve => window.heldReactions.push(() => resolve(finish())));
+  return finish();
  }
  if (url.startsWith('/api/community/posts/')) {
   const id = decodeURIComponent(url.split('/').pop());
@@ -62,7 +101,10 @@ window.fetch = async (input, options = {}) => {
    if (entries.image) post.imageUrl = image(800, 1200, '#dc8d67');
    delete post.image;
    window.database[owner] = window.database[owner].map(old => old.id === id ? post : old);
-   return response(post);
+   const result = structuredClone(post);
+   if (window.omitEditReactionFlags) { delete result.hasLiked; delete result.hasFavorited; }
+   window.editResponses.push(result);
+   return response(result);
   };
   if (window.mutationMode === 'hold') return new Promise(resolve => window.heldMutations.push(() => resolve(finish())));
   return finish();
@@ -70,7 +112,7 @@ window.fetch = async (input, options = {}) => {
  throw new Error('未声明的测试 API：' + url);
 };
 const app = createRoot(document.getElementById('app'));
-window.render = () => flushSync(() => app.render(React.createElement(ProfilePage)));
+window.render = () => flushSync(() => app.render(React.createElement(new URLSearchParams(location.search).get('view') === 'community' ? CommunityPage : ProfilePage)));
 window.switchAccount = (id, token = 'token-' + id) => {
  window.auth = {...window.auth, user: {id, username: id}};
  localStorage.setItem('artx-auth-session', JSON.stringify({token, user: {id}}));
@@ -97,7 +139,7 @@ beforeAll(async () => {
       enforce: "pre",
       configureServer(vite) {
         vite.middlewares.use((req, res, next) => {
-          if (req.url !== "/__profile_artwork") return next();
+          if (req.url?.split("?")[0] !== "/__profile_artwork") return next();
           res.setHeader("Content-Type", "text/html");
           res.end('<!doctype html><html><head><meta charset="utf-8"></head><body><div id="app"></div><script type="module" src="/__profile_artwork_harness.ts"></script></body></html>');
         });
@@ -122,7 +164,7 @@ beforeAll(async () => {
         if (id === "\0profile-artwork-reactions") return "const empty = []; export const useInspirationReactions = () => ({likedItems: empty, favoriteItems: empty});";
         if (id === "\0profile-artwork-card") return "export const InspirationCard = () => null;";
         if (id === "\0profile-artwork-reaction-button") return "export const InspirationReactionButton = () => null;";
-        if (id === "\0profile-artwork-same-style") return "export const applyInspirationSameStyle = () => {};";
+        if (id === "\0profile-artwork-same-style") return "export const applyInspirationSameStyle = async (post, options) => { window.sameStyleCalls.push({post: structuredClone(post), navigate: typeof options}); if (window.sameStyleMode === 'hold') await new Promise(resolve => window.heldSameStyles.push(resolve)); };";
         if (id === "\0profile-artwork-background") return "export const BG_GLOW = '';";
         if (id === "\0profile-artwork-toast") return "export const toast = Object.fromEntries(['success', 'error', 'warning'].map(kind => [kind, message => window.toasts.push({kind, message})]));";
       },
@@ -132,6 +174,10 @@ beforeAll(async () => {
   origin = `http://127.0.0.1:${(server.httpServer!.address() as { port: number }).port}`;
   browser = await chromium.launch({ headless: true });
   page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    return url.hostname === "127.0.0.1" || url.protocol === "data:" ? route.continue() : route.abort();
+  });
   page.setDefaultTimeout(5000);
   page.on("pageerror", error => pageErrors.push(error.message));
 }, 60000);
@@ -155,7 +201,8 @@ afterEach(() => {
 });
 
 const card = (id = "wide") => page.locator(`[data-artx-own-post="${id}"]`);
-const preview = () => page.locator("[data-artx-artwork-fullscreen]");
+const preview = () => page.getByRole("dialog", { name: "作品详情", exact: true });
+const cover = (id = "wide") => card(id).locator("button").filter({ has: page.locator("img") });
 // 二次确认会把编辑层 aria-hidden；等待关闭必须检查真实节点，而非可访问树。
 const edit = () => page.locator('[role="dialog"]:has(#edit-post-title)');
 const editButton = (title = "宽幅作品") => page.getByRole("button", { name: `编辑作品：${title}`, exact: true });
@@ -204,7 +251,7 @@ async function assertContainedGeometry(width: number, height: number) {
     const renderedHeight = img.naturalHeight * scale;
     const left = rect.left + (rect.width - renderedWidth) / 2;
     const top = rect.top + (rect.height - renderedHeight) / 2;
-    const header = dialog.querySelector("header")!.getBoundingClientRect();
+    const header = dialog.firstElementChild!.getBoundingClientRect();
     return {
       fit: getComputedStyle(img).objectFit,
       natural: [img.naturalWidth, img.naturalHeight],
@@ -220,19 +267,384 @@ async function assertContainedGeometry(width: number, height: number) {
   expect(geometry.natural).toEqual([width, height]);
   expect(geometry.fit).toBe("contain");
   expect(geometry.portal).toBe(true);
-  expect(geometry.dialog.x).toBeCloseTo(0, 0);
-  expect(geometry.dialog.y).toBeCloseTo(0, 0);
-  expect(geometry.dialog.width).toBeCloseTo(geometry.viewport.width, 0);
-  expect(geometry.dialog.height).toBeCloseTo(geometry.viewport.height, 0);
+  expect(geometry.dialog.x).toBeGreaterThanOrEqual(0);
+  expect(geometry.dialog.y).toBeGreaterThanOrEqual(0);
+  expect(geometry.dialog.x + geometry.dialog.width).toBeLessThanOrEqual(geometry.viewport.width);
+  expect(geometry.dialog.y + geometry.dialog.height).toBeLessThanOrEqual(geometry.viewport.height);
+  expect(geometry.dialog.width).toBeLessThanOrEqual(1200);
   expect(geometry.painted.width).toBeGreaterThan(0);
   expect(geometry.painted.height).toBeGreaterThan(0);
   expect(geometry.painted.width / geometry.painted.height).toBeCloseTo(width / height, 4);
   expect(geometry.painted.left).toBeGreaterThanOrEqual(geometry.imageBox.left - 1);
   expect(geometry.painted.right).toBeLessThanOrEqual(geometry.imageBox.right + 1);
   expect(geometry.painted.top).toBeGreaterThanOrEqual(geometry.headerBottom);
-  expect(geometry.painted.bottom).toBeLessThanOrEqual(geometry.viewport.height);
+  expect(geometry.painted.top).toBeGreaterThanOrEqual(geometry.imageBox.top - 1);
+  expect(geometry.painted.bottom).toBeLessThanOrEqual(geometry.imageBox.bottom + 1);
+  expect(geometry.painted.bottom).toBeLessThanOrEqual(geometry.dialog.y + geometry.dialog.height);
   expect(geometry.scroll.height).toBeLessThanOrEqual(geometry.scroll.clientHeight + 1);
   expect(Math.min(geometry.imageBox.right - geometry.painted.right, geometry.viewport.height - geometry.painted.bottom)).toBeGreaterThanOrEqual(-1);
+}
+
+async function openView(view: "profile" | "community") {
+  if (view === "community") {
+    await page.goto(`${origin}/__profile_artwork?view=community`);
+    await page.locator('[data-artx-community-card="wide"]').waitFor();
+  }
+  const item = page.locator(view === "profile" ? '[data-artx-own-post="wide"]' : '[data-artx-community-card="wide"]');
+  return {
+    item,
+    cover: item.locator("button").filter({ has: page.locator("img") }),
+    like: item.locator("button").filter({ has: page.locator("svg.lucide-heart") }),
+    favorite: item.locator("button").filter({ has: page.locator("svg.lucide-star") }),
+    comments: item.locator("button").filter({ has: page.locator("svg.lucide-message-circle") }),
+  };
+}
+
+for (const view of ["profile", "community"] as const) {
+  describe(`${view} 卡片热区与真实 PostDetailModal（隔离认证/API mock，非完整站点 E2E）`, () => {
+    it("标题、描述、标签、作者、内容留白及卡片边缘不打开预览，卡片自身不充当按钮", async () => {
+      const ui = await openView(view);
+      expect(await ui.item.getAttribute("role")).not.toBe("button");
+      expect(await ui.item.getAttribute("tabindex")).toBeNull();
+      expect(await ui.cover.count()).toBe(1);
+      expect(await ui.cover.getAttribute("aria-label")).toMatch(/查看作品/);
+      for (const target of [ui.item.getByText("宽幅作品", { exact: true }), ui.item.getByText("宽幅作品文案", { exact: true })]) {
+        await target.click();
+        expect(await page.getByRole("dialog").count()).toBe(0);
+      }
+      for (const target of [ui.item.locator("[data-artx-community-badges] span").first(), ui.item.getByText("by 作者", { exact: true })]) {
+        await target.click();
+        expect(await page.getByRole("dialog").count()).toBe(0);
+      }
+      const content = ui.item.locator("[data-artx-community-card-content]");
+      await content.click({ position: { x: 2, y: 2 } });
+      const bounds = (await ui.item.boundingBox())!;
+      await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height - 0.25);
+      expect(await page.getByRole("dialog").count()).toBe(0);
+      expect(await mutations()).toEqual([]);
+    });
+
+    it("共享卡片的封面、promotion、标签、作者和复刻模块一致，owner 插槽仅个人作品显示", async () => {
+      const ui = await openView(view);
+      expect(await ui.item.getAttribute("data-artx-community-card")).toBe("wide");
+      const bounds = (await ui.cover.boundingBox())!;
+      expect(bounds.width).toBeCloseTo(bounds.height, 0);
+      expect(await ui.cover.locator("img").evaluate(element => getComputedStyle(element).objectFit)).toBe("cover");
+      expect(await ui.cover.locator("[data-artx-community-promotion]").count()).toBe(1);
+      expect(await ui.cover.locator("[data-artx-community-promotion]").innerText()).toBe("站点推荐");
+      expect(await ui.item.locator("[data-artx-community-badges]").innerText()).toBe("AI生成\n开源");
+      expect(await ui.item.getByText("by 作者", { exact: true }).count()).toBe(1);
+      expect(await ui.item.getByRole("button", { name: "一键复刻", exact: true }).count()).toBe(1);
+      expect(await ui.item.locator("[data-artx-community-owner-meta]").count()).toBe(view === "profile" ? 1 : 0);
+      expect(await ui.item.locator("[data-artx-community-owner-actions]").count()).toBe(view === "profile" ? 1 : 0);
+      if (view === "profile") {
+        expect(await ui.item.locator("[data-artx-community-owner-meta]").innerText()).toContain("12 浏览");
+        expect(await ui.item.locator("[data-artx-community-owner-meta]").innerText()).toContain("2026/12/1");
+      } else {
+        expect(await page.getByRole("heading", { name: "作品社区", exact: true }).count()).toBe(1);
+      }
+      expect(await mutations()).toEqual([]);
+    });
+
+    for (const trigger of ["click", "Enter", "Space"] as const) {
+      it(`仅封面原生 button ${trigger} 打开共享详情并关闭回焦`, async () => {
+        const ui = await openView(view);
+        if (trigger === "click") await ui.cover.click();
+        else { await ui.cover.focus(); await page.keyboard.press(trigger); }
+        const dialog = page.getByRole("dialog");
+        await dialog.locator("img").waitFor();
+        expect(await dialog.locator("img").count()).toBe(1);
+        expect(await preview().count()).toBe(1);
+        expect(await dialog.getByText("作品详情", { exact: true }).count()).toBe(1);
+        expect(await page.locator("[data-artx-artwork-fullscreen]").count()).toBe(0);
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({ state: "detached" });
+        await expect.poll(() => ui.cover.evaluate(element => element === document.activeElement)).toBe(true);
+      });
+    }
+
+    it("卡片及详情复刻调用原共享命令，详情同款保留提示词和画布跳转且不产生 API", async () => {
+      const ui = await openView(view);
+      const apply = ui.item.getByRole("button", { name: "一键复刻", exact: true });
+      for (const [index, trigger] of ["click", "Enter", "Space"].entries()) {
+        if (trigger === "click") await apply.click();
+        else { await apply.focus(); await page.keyboard.press(trigger); }
+        await expect.poll(() => page.evaluate(() => (window as any).sameStyleCalls.length)).toBe(index + 1);
+        await expect.poll(() => apply.isEnabled()).toBe(true);
+        expect(await page.getByRole("dialog").count()).toBe(0);
+      }
+      await ui.cover.click();
+      const dialog = preview();
+      await dialog.getByRole("button", { name: "一键复刻", exact: true }).click();
+      await expect.poll(() => page.evaluate(() => (window as any).sameStyleCalls.length)).toBe(4);
+      await dialog.getByRole("button", { name: "一键同款", exact: true }).click();
+      expect(await page.evaluate(() => sessionStorage.getItem("communityPrompt"))).toBe("原提示词");
+      expect(new URL(page.url()).pathname).toBe("/workspace");
+      const calls = await page.evaluate(() => (window as any).sameStyleCalls);
+      const imageUrl = await ui.cover.locator("img").getAttribute("src");
+      expect(calls).toEqual(Array.from({ length: 4 }, () => ({ post: { title: "宽幅作品", imageUrl }, navigate: "function" })));
+      expect(await mutations()).toEqual([]);
+    });
+
+    it("复刻命令未完成时两页共享卡片均禁用，完成后恢复", async () => {
+      const ui = await openView(view);
+      await page.evaluate(() => { (window as any).sameStyleMode = "hold"; });
+      const apply = ui.item.getByRole("button", { name: "一键复刻", exact: true });
+      await apply.click();
+      const pending = ui.item.getByRole("button", { name: "处理中...", exact: true });
+      await expect.poll(() => pending.isDisabled()).toBe(true);
+      await pending.evaluate(element => (element as HTMLButtonElement).click());
+      expect(await page.evaluate(() => (window as any).sameStyleCalls.length)).toBe(1);
+      expect(await page.getByRole("dialog").count()).toBe(0);
+      await page.evaluate(() => { const w = window as any; w.sameStyleMode = "success"; w.heldSameStyles.splice(0).forEach((release: () => void) => release()); });
+      await expect.poll(() => apply.isEnabled()).toBe(true);
+    });
+
+    for (const action of ["like", "favorite"] as const) {
+      it(`${action} 点击及 Enter/Space 每次仅发送一次对应 mock API，不打开预览`, async () => {
+        const ui = await openView(view);
+        const button = ui[action];
+        expect(await button.count()).toBe(1);
+        expect(await button.getAttribute("aria-label")).toBeTruthy();
+        for (const [index, trigger] of ["click", "Enter", "Space"].entries()) {
+          if (trigger === "click") await button.click();
+          else { await button.focus(); await page.keyboard.press(trigger); }
+          await expect.poll(async () => (await mutations()).length).toBe(index + 1);
+          await settleFrames();
+          const request = (await mutations())[index];
+          expect(request).toMatchObject({ url: `/api/community/posts/wide/${action}`, method: "POST", authorization: "Bearer token-owner", entries: null });
+          expect(await page.getByRole("dialog").count()).toBe(0);
+        }
+        expect(await button.innerText()).toContain(action === "like" ? "8" : "4");
+      });
+    }
+
+    it("点赞收藏请求在途禁用并阻止同步重入，完成后恢复", async () => {
+      const ui = await openView(view);
+      await page.evaluate(() => { (window as any).reactionMode = "hold"; });
+      for (const button of [ui.like, ui.favorite]) {
+        await button.evaluate(element => { (element as HTMLButtonElement).click(); (element as HTMLButtonElement).click(); });
+        await expect.poll(() => button.isDisabled()).toBe(true);
+      }
+      await page.waitForFunction(() => (window as any).heldReactions.length === 2);
+      expect(await mutations()).toHaveLength(2);
+      expect(await page.getByRole("dialog").count()).toBe(0);
+      await page.evaluate(() => { const w = window as any; w.reactionMode = "success"; w.heldReactions.splice(0).forEach((release: () => void) => release()); });
+      await expect.poll(() => ui.like.isEnabled()).toBe(true);
+      await expect.poll(() => ui.favorite.isEnabled()).toBe(true);
+    });
+
+    for (const theme of ["light", "dark"] as const) {
+      it(`${theme} 评论按钮挂载真实紧凑 Modal，无大图；输入、提交防重、计数和关闭回焦`, async () => {
+        const ui = await openView(view);
+        await page.evaluate(theme => { const w = window as any; w.theme = theme; document.documentElement.classList.toggle("dark", theme === "dark"); w.render(); }, theme);
+        expect(await ui.comments.count()).toBe(1);
+        expect(await ui.item.locator("button").count()).toBe(view === "profile" ? 7 : 5);
+        const evidence = process.env.ARTX_HOTZONE_EVIDENCE_DIR;
+        await ui.item.scrollIntoViewIfNeeded();
+        if (evidence) await page.screenshot({ path: path.join(evidence, `shared-card-${view}-${theme}.png`), fullPage: true });
+        await ui.comments.focus();
+        await page.keyboard.press("Enter");
+        const dialog = page.getByRole("dialog");
+        await dialog.getByText("已有评论", { exact: true }).waitFor();
+        expect(await dialog.locator("img").count()).toBe(0);
+        expect(await dialog.getByText("作品评论", { exact: true }).count()).toBe(1);
+        await dialog.getByPlaceholder("添加评论...").waitFor({ state: "visible" });
+        const geometry = await dialog.evaluate(element => {
+          const r = element.getBoundingClientRect();
+          const input = element.querySelector("input, textarea")!.getBoundingClientRect();
+          return { width: r.width, top: r.top, bottom: r.bottom, inputBottom: input.bottom, viewport: innerHeight };
+        });
+        expect(geometry.width).toBeLessThanOrEqual(560);
+        expect(geometry.top).toBeGreaterThanOrEqual(0);
+        expect(geometry.bottom).toBeLessThanOrEqual(geometry.viewport);
+        expect(geometry.inputBottom).toBeLessThanOrEqual(geometry.bottom);
+        expect(await preview().count()).toBe(0);
+        expect(await dialog.getByRole("button", { name: /一键/ }).count()).toBe(0);
+        expect(await dialog.getByText("作品名称", { exact: true }).count()).toBe(0);
+        const input = dialog.getByPlaceholder("添加评论...");
+        await expect.poll(() => input.evaluate(element => element === document.activeElement)).toBe(true);
+        const send = dialog.getByRole("button", { name: "发送", exact: true });
+        expect(await send.isDisabled()).toBe(true);
+        await input.fill("   ");
+        expect(await send.isDisabled()).toBe(true);
+        await input.fill(`${view}-${theme} 新评论`);
+        await page.evaluate(() => { (window as any).commentMode = "hold"; });
+        await send.click();
+        await page.waitForFunction(() => (window as any).heldComments.length === 1);
+        await input.press("Enter");
+        expect((await mutations()).filter(request => request.url.endsWith("/comments"))).toEqual([{ url: "/api/community/posts/wide/comments", method: "POST", authorization: "Bearer token-owner", entries: null }]);
+        expect(await page.evaluate(() => (window as any).commentBodies)).toEqual([{ content: `${view}-${theme} 新评论` }]);
+        expect(await dialog.getByRole("button", { name: "发送中...", exact: true }).isDisabled()).toBe(true);
+        await page.evaluate(() => { const w = window as any; w.commentMode = "success"; w.heldComments.splice(0).forEach((release: () => void) => release()); });
+        await dialog.getByText(`${view}-${theme} 新评论`, { exact: true }).waitFor();
+        await expect.poll(() => input.inputValue()).toBe("");
+        expect(await dialog.getByText("评论 (2)", { exact: true }).count()).toBe(1);
+        if (evidence) {
+          await page.screenshot({ path: path.join(evidence, `shared-card-${view}-comments-${theme}.png`) });
+          await writeFile(path.join(evidence, `shared-card-${view}-comments-${theme}.json`), JSON.stringify({ scope: "真实React页面+真实PostDetailModal+本地Chromium；认证与API纯mock，非完整站点E2E", origin, view, theme, imageCount: await dialog.locator("img").count(), requests: await requests(), pageErrors }, null, 2));
+        }
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({ state: "detached" });
+        await expect.poll(() => ui.comments.evaluate(element => element === document.activeElement)).toBe(true);
+        expect(await ui.comments.innerText()).toContain("2");
+        await ui.comments.click();
+        await dialog.getByText(`${view}-${theme} 新评论`, { exact: true }).waitFor();
+        await dialog.getByRole("button", { name: /关闭/ }).click();
+        await dialog.waitFor({ state: "detached" });
+        await expect.poll(() => ui.comments.evaluate(element => element === document.activeElement)).toBe(true);
+      });
+    }
+
+    for (const action of ["like", "favorite", "comments"] as const) {
+      it(`延迟旧列表不能覆盖已成功的 ${action} 状态和计数`, async () => {
+        const ui = await openView(view);
+        // Profile 刷新期间会卸载卡片：先发起在途互动，再捕获旧 GET，最后完成互动。
+        await page.evaluate(() => { const w = window as any; w.reactionMode = "hold"; w.commentMode = "hold"; });
+        if (action === "comments") {
+          await ui.comments.click();
+          const dialog = page.getByRole("dialog");
+          await dialog.getByPlaceholder("添加评论...").fill("旧列表期间成功评论");
+          await dialog.getByRole("button", { name: "发送", exact: true }).click();
+          await page.waitForFunction(() => (window as any).heldComments.length === 1);
+          await beginDelayedList();
+          await page.evaluate(() => { const w = window as any; w.commentMode = "success"; w.heldComments.splice(0).forEach((release: () => void) => release()); });
+          await dialog.getByText("旧列表期间成功评论", { exact: true }).waitFor();
+          await page.keyboard.press("Escape");
+          await dialog.waitFor({ state: "detached" });
+        } else {
+          await ui[action].click();
+          await page.waitForFunction(() => (window as any).heldReactions.length === 1);
+          await beginDelayedList();
+          await page.evaluate(() => { const w = window as any; w.reactionMode = "success"; w.heldReactions.splice(0).forEach((release: () => void) => release()); });
+          await expect.poll(() => ui[action].getAttribute("aria-pressed")).toBe("true");
+        }
+        const expected = action === "like" ? "8" : action === "favorite" ? "4" : "2";
+        await expect.poll(() => ui[action].innerText()).toBe(expected);
+        await releaseLists();
+        expect(await ui[action].innerText()).toBe(expected);
+        if (action !== "comments") expect(await ui[action].getAttribute("aria-pressed")).toBe("true");
+        expect(await page.getByRole("dialog").count()).toBe(0);
+        expect((await mutations()).map(request => request.url)).toEqual([`/api/community/posts/wide/${action}`]);
+      });
+    }
+
+    for (const switchAccount of [false, true]) {
+      it(`提交评论后立刻关闭，${switchAccount ? "换号后旧成功不污染新账号" : "同账号成功仍更新卡片计数且不重开弹窗"}`, async () => {
+        const ui = await openView(view);
+        await ui.comments.click();
+        const dialog = page.getByRole("dialog");
+        const input = dialog.getByPlaceholder("添加评论...");
+        await input.fill("关闭后完成的评论");
+        await page.evaluate(() => { (window as any).commentMode = "hold"; });
+        await dialog.getByRole("button", { name: "发送", exact: true }).click();
+        await page.waitForFunction(() => (window as any).heldComments.length === 1);
+        await dialog.getByRole("button", { name: "关闭作品评论", exact: true }).click();
+        await dialog.waitFor({ state: "detached" });
+        expect(await ui.comments.innerText()).toBe("1");
+        if (switchAccount) {
+          await page.evaluate(() => (window as any).switchAccount("other"));
+          await page.locator(view === "profile" ? '[data-artx-own-post="other-post"]' : '[data-artx-community-card="other-post"]').waitFor();
+        }
+        await page.evaluate(() => { const w = window as any; w.commentMode = "success"; w.heldComments.splice(0).forEach((release: () => void) => release()); });
+        await settleFrames();
+        expect(await page.getByRole("dialog").count()).toBe(0);
+        expect((await mutations()).filter(request => request.url.endsWith("/comments"))).toEqual([
+          { url: "/api/community/posts/wide/comments", method: "POST", authorization: "Bearer token-owner", entries: null },
+        ]);
+        if (switchAccount) {
+          const other = page.locator(view === "profile" ? '[data-artx-own-post="other-post"]' : '[data-artx-community-card="other-post"]');
+          expect(await other.locator("button").filter({ has: page.locator("svg.lucide-message-circle") }).innerText()).toBe("1");
+          expect(await ui.item.count()).toBe(0);
+        } else {
+          await expect.poll(() => ui.comments.innerText()).toBe("2");
+          await ui.comments.click();
+          await dialog.getByText("关闭后完成的评论", { exact: true }).waitFor();
+          expect(await dialog.getByText("评论 (2)", { exact: true }).count()).toBe(1);
+          await page.keyboard.press("Escape");
+          await dialog.waitFor({ state: "detached" });
+          expect(await ui.comments.innerText()).toBe("2");
+        }
+      });
+    }
+
+    for (const width of [1280, 390]) {
+      it(`${width}px 操作行按钮与相邻文字、日期和卡片边界不重叠且可命中`, async () => {
+        const ui = await openView(view);
+        await page.setViewportSize({ width, height: 900 });
+        await ui.like.scrollIntoViewIfNeeded();
+        await settleFrames();
+        const geometry = await ui.like.evaluate(button => {
+          const row = button.parentElement!;
+          const card = button.closest("[data-artx-own-post], [data-artx-community-card]")!;
+          const rect = (element: Element) => { const r = element.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
+          return {
+            card: rect(card), row: rect(row),
+            siblings: [...row.children].map(rect),
+            preceding: row.previousElementSibling ? rect(row.previousElementSibling) : null,
+            following: row.nextElementSibling ? rect(row.nextElementSibling.querySelector("p") ?? row.nextElementSibling) : null,
+            buttons: [...row.querySelectorAll("button")].map(element => {
+              const r = element.getBoundingClientRect();
+              return { ...rect(element), hit: element.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) };
+            }),
+          };
+        });
+        expect(geometry.buttons).toHaveLength(3);
+        expect(geometry.row.height).toBeGreaterThanOrEqual(32);
+        for (const button of geometry.buttons) {
+          expect(button.height).toBeGreaterThanOrEqual(32);
+          expect(button.hit).toBe(true);
+          if (view === "profile") {
+            expect(button.top).toBeGreaterThanOrEqual(geometry.row.top);
+            expect(button.bottom).toBeLessThanOrEqual(geometry.row.bottom);
+          }
+          if (geometry.preceding) expect(button.top).toBeGreaterThanOrEqual(geometry.preceding.bottom);
+          if (geometry.following) expect(button.bottom).toBeLessThanOrEqual(geometry.following.top);
+          expect(button.left).toBeGreaterThanOrEqual(geometry.card.left);
+          expect(button.right).toBeLessThanOrEqual(geometry.card.right);
+          expect(button.bottom).toBeLessThanOrEqual(geometry.card.bottom);
+        }
+        for (let i = 1; i < geometry.siblings.length; i++) {
+          expect(geometry.siblings[i].left).toBeGreaterThanOrEqual(geometry.siblings[i - 1].right);
+        }
+        if (view === "profile") expect(geometry.following!.top).toBeGreaterThanOrEqual(geometry.row.bottom);
+      });
+    }
+
+    it("同账号 token 轮换关闭真实评论层，旧点赞响应不覆盖新会话", async () => {
+      const ui = await openView(view);
+      await page.evaluate(() => { (window as any).reactionMode = "hold"; });
+      await ui.like.click();
+      await page.waitForFunction(() => (window as any).heldReactions.length === 1);
+      await ui.comments.click();
+      await page.getByRole("dialog").getByText("已有评论", { exact: true }).waitFor();
+      await page.evaluate(() => (window as any).switchAccount("owner", "token-owner-new"));
+      await page.getByRole("dialog").waitFor({ state: "detached" });
+      await expect.poll(async () => (await requests()).some(request => request.authorization === "Bearer token-owner-new" && request.url === (view === "profile" ? "/api/community/my/posts" : "/api/community/posts"))).toBe(true);
+      await expect.poll(() => ui.like.isEnabled()).toBe(true);
+      await page.evaluate(() => { const w = window as any; w.heldReactions.splice(0).forEach((release: () => void) => release()); });
+      await settleFrames();
+      expect(await ui.like.innerText()).toContain("7");
+      expect(await ui.like.getAttribute("aria-pressed")).toBe("false");
+    });
+
+    it("换号关闭真实评论层，旧点赞响应不污染新账号卡片", async () => {
+      const ui = await openView(view);
+      await page.evaluate(() => { (window as any).reactionMode = "hold"; });
+      await ui.like.click();
+      await page.waitForFunction(() => (window as any).heldReactions.length === 1);
+      await ui.comments.click();
+      await page.getByRole("dialog").getByText("已有评论", { exact: true }).waitFor();
+      await page.evaluate(() => (window as any).switchAccount("other"));
+      await page.getByRole("dialog").waitFor({ state: "detached" });
+      const other = page.locator(view === "profile" ? '[data-artx-own-post="other-post"]' : '[data-artx-community-card="other-post"]');
+      await other.waitFor();
+      await page.evaluate(() => { const w = window as any; w.heldReactions.splice(0).forEach((release: () => void) => release()); });
+      await settleFrames();
+      expect(await other.locator("button").filter({ has: page.locator("svg.lucide-heart") }).innerText()).toContain("7");
+      expect(await ui.item.count()).toBe(0);
+    });
+  });
 }
 
 describe("ProfilePage 我的作品真实浏览器行为", () => {
@@ -249,30 +661,30 @@ describe("ProfilePage 我的作品真实浏览器行为", () => {
     ["portrait", 600, 1800, "Enter"],
     ["long", 320, 6400, "Space"],
   ] as const) {
-    it(`${id} 卡片${trigger}打开 body 全屏，完整 contain 几何、焦点圈定与 ESC 回焦`, async () => {
+    it(`${id} 封面${trigger}打开共享详情 body portal，完整 contain 几何、视口边界、焦点圈定与 ESC 回焦`, async () => {
       if (trigger === "click") await card(id).locator("img").click();
-      else { await card(id).focus(); await page.keyboard.press(trigger); }
+      else { await cover(id).focus(); await page.keyboard.press(trigger); }
       await preview().waitFor();
       await assertContainedGeometry(width, height);
-      await page.getByRole("button", { name: "关闭全屏预览" }).focus();
+      await page.getByRole("button", { name: "关闭作品详情" }).focus();
       await page.keyboard.press("Tab");
       expect(await preview().evaluate(element => element.contains(document.activeElement))).toBe(true);
       await closePreview();
-      expect(await card(id).evaluate(element => document.activeElement === element)).toBe(true);
+      expect(await cover(id).evaluate(element => document.activeElement === element)).toBe(true);
       expect(await page.locator("[data-artx-own-post]").count()).toBe(3);
       await settleFrames();
     });
   }
 
-  it("小屏深色全屏仍完整显示超长图，关闭按钮回到卡片", async () => {
+  it("小屏深色共享详情仍完整显示超长图，关闭按钮回到卡片", async () => {
     await page.setViewportSize({ width: 390, height: 740 });
     await page.evaluate(() => { const w = window as any; w.theme = "dark"; w.render(); });
     await card("long").locator("img").click();
     await assertContainedGeometry(320, 6400);
-    expect(await preview().evaluate(element => getComputedStyle(element).backgroundColor)).toBe("rgb(17, 17, 17)");
-    await page.getByRole("button", { name: "关闭全屏预览" }).click();
+    expect(await preview().evaluate(element => getComputedStyle(element).backgroundColor)).toBe("rgb(30, 30, 30)");
+    await page.getByRole("button", { name: "关闭作品详情" }).click();
     await preview().waitFor({ state: "detached" });
-    expect(await card("long").evaluate(element => document.activeElement === element)).toBe(true);
+    expect(await cover("long").evaluate(element => document.activeElement === element)).toBe(true);
   });
 
   it("右下角编辑点击和键盘不冒泡，不打开全屏；ESC 恢复编辑入口焦点", async () => {
@@ -528,6 +940,28 @@ describe("ProfilePage 我的作品真实浏览器行为", () => {
     expect(await card("other-post").innerText()).toContain("另一个账号作品");
     expect(await page.evaluate(() => (window as any).toasts)).toEqual([]);
     expect(await mutations()).toEqual([{ url: "/api/community/posts/wide", method: "DELETE", authorization: "Bearer token-owner", entries: null }]);
+  });
+
+  it("PATCH 响应不含 reaction flags 时，编辑后仍保留点赞收藏选中态与计数", async () => {
+    const ui = await openView("profile");
+    await ui.like.click();
+    await expect.poll(() => ui.like.getAttribute("aria-pressed")).toBe("true");
+    await ui.favorite.click();
+    await expect.poll(() => ui.favorite.getAttribute("aria-pressed")).toBe("true");
+    await page.evaluate(() => { (window as any).omitEditReactionFlags = true; });
+    await editButton().click();
+    await page.getByLabel("作品名称", { exact: false }).fill("编辑保留互动状态");
+    await page.getByRole("button", { name: "保存修改", exact: true }).click();
+    await edit().waitFor({ state: "detached" });
+    const result = await page.evaluate(() => (window as any).editResponses[0]);
+    expect(result).not.toHaveProperty("hasLiked");
+    expect(result).not.toHaveProperty("hasFavorited");
+    expect(await ui.item.innerText()).toContain("编辑保留互动状态");
+    expect(await ui.like.getAttribute("aria-pressed")).toBe("true");
+    expect(await ui.favorite.getAttribute("aria-pressed")).toBe("true");
+    expect(await ui.like.innerText()).toBe("8");
+    expect(await ui.favorite.innerText()).toBe("4");
+    expect((await mutations()).map(request => request.method)).toEqual(["POST", "POST", "PATCH"]);
   });
 
   it("保存全部文本、标签和声明并换图后，卡片及再次编辑/全屏均使用服务端新值", async () => {

@@ -26,6 +26,8 @@ function mount(initialUser: User = { id: "artist-a" }, search = "", posts: any[]
   let tree: Element;
   let writes = 0;
   let postRequests = 0;
+  let holdPosts = false;
+  const heldPosts: Array<ReturnType<typeof deferred>> = [];
   const pendingEffects: Array<() => void> = [];
   const intervals = new Map<number, () => void>();
   const listeners = new Map<string, () => void>();
@@ -33,7 +35,8 @@ function mount(initialUser: User = { id: "artist-a" }, search = "", posts: any[]
   const location = { pathname: "/community", search, hash: "#works" };
   const replaced: string[] = [];
   const equalDeps = (a: unknown[] | undefined, b: unknown[]) => a?.length === b.length && a.every((item, i) => Object.is(item, b[i]));
-  const jsx = (type: string, props: Record<string, any>) => ({ type, props });
+  const jsx = (type: any, props: Record<string, any>) => typeof type === "function" ? type(props) : ({ type, props });
+  const sameStyleCalls: any[] = [];
   const exported: Record<string, any> = {};
   const source = readFileSync(resolve(__dirname, "CommunityPage.tsx"), "utf8");
   const output = ts.transpileModule(source, {
@@ -53,13 +56,25 @@ function mount(initialUser: User = { id: "artist-a" }, search = "", posts: any[]
       removeEventListener: (name: string) => listeners.delete(name),
     },
     fetch: (url: string, options: any) => {
-      if (url === "/api/community/posts") { postRequests++; return Promise.resolve(response(posts)); }
+      if (url === "/api/community/posts") {
+        postRequests++;
+        if (holdPosts) { const request = deferred(); heldPosts.push(request); return request.promise; }
+        return Promise.resolve(response(posts));
+      }
       if (url !== "/api/community/settings") throw new Error(`未模拟的请求：${url}`);
       const request = { ...deferred(), userId: user?.id, options };
       requests.push(request);
       return request.promise;
     },
-    require: (id: string) => {
+    require: function requireDependency(id: string): any {
+      if (id === "@/components/ui/BackToTopButton") return { default: "BackToTopButton", scrollPageToTop: () => {} };
+      if (id === "@/components/community/CommunityPostCard") {
+        const cardExports: Record<string, any> = {};
+        const cardSource = readFileSync(resolve(__dirname, "../components/community/CommunityPostCard.tsx"), "utf8");
+        const cardOutput = ts.transpileModule(cardSource, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+        runInNewContext(cardOutput, { exports: cardExports, require: requireDependency });
+        return cardExports;
+      }
       if (id === "react/jsx-runtime") return { jsx, jsxs: jsx };
       if (id === "react") return {
         useState: (initial: unknown) => {
@@ -82,7 +97,8 @@ function mount(initialUser: User = { id: "artist-a" }, search = "", posts: any[]
       };
       if (id === "@/contexts/AuthContext") return { useAuth: () => ({ user }) };
       if (id === "@/contexts/ThemeContext") return { useTheme: () => ({ resolvedTheme: "light" }) };
-      if (id === "@/lib/community-client") return { communityAuthHeaders: () => ({ Authorization: `Bearer ${user?.id ?? "guest"}` }) };
+      if (id === "@/lib/community-client") return { communityAuthHeaders: () => ({ Authorization: `Bearer ${user?.id ?? "guest"}` }), readCommunityToken: () => user?.id ?? "" };
+      if (id === "sonner") return { toast: { error: () => {} } };
       if (id === "lucide-react") return Object.fromEntries(["Users", "Upload", "Heart", "MessageCircle", "Star", "AlertCircle"].map(name => [name, name]));
       if (id === "@/lib/workspace-data") return { BG_GLOW: "" };
       if (id === "wouter") return { useLocation: () => ["/community", () => {}] };
@@ -90,7 +106,7 @@ function mount(initialUser: User = { id: "artist-a" }, search = "", posts: any[]
       if (id === "@/components/community/PostDetailModal") return { default: "PostDetailModal" };
       if (id === "@/components/community/CommunityBadges") return { default: "CommunityBadges", CommunityPromotionBadge: "CommunityPromotionBadge" };
       if (id === "@/components/community/community-card-layout") return { COMMUNITY_CARD_ROWS: { titleHeight: 20, descriptionHeight: 18, badgeRowHeight: 18, actionsHeight: 24, authorHeight: 20, buttonHeight: 44 } };
-      if (id === "@/lib/inspiration-same-style") return { applyInspirationSameStyle: async () => {} };
+      if (id === "@/lib/inspiration-same-style") return { applyInspirationSameStyle: async (...args: any[]) => { sameStyleCalls.push(args); } };
       throw new Error(`未模拟的依赖：${id}`);
     },
   });
@@ -113,7 +129,8 @@ function mount(initialUser: User = { id: "artist-a" }, search = "", posts: any[]
   };
   render();
   return {
-    requests, replaced, location, render, flush, button, dialog, elements,
+    requests, replaced, location, render, flush, button, dialog, elements, heldPosts, sameStyleCalls,
+    holdLists: () => { holdPosts = true; },
     click: () => button()!.props.onClick(),
     text: () => elements().flatMap(node => typeof node.props.children === "string" ? [node.props.children] : []).join(" "),
     switchUser: (next: User) => { user = next; render(); },
@@ -127,6 +144,17 @@ function mount(initialUser: User = { id: "artist-a" }, search = "", posts: any[]
 }
 
 describe("社区卡片紧凑布局", () => {
+  it("真实共享卡片把复刻交回页面原共享命令并保留作品社区名称", async () => {
+    const view = mount(null, "", [{ id: "p", title: "复刻作品", imageUrl: "data:image/png;base64,test", username: "创作者" }]);
+    await view.flush();
+    expect(view.text()).toContain("作品社区");
+    const apply = view.elements().find(node => node.type === "button" && node.props.children === "一键复刻")!;
+    await apply.props.onClick({ stopPropagation() {} });
+    expect(view.sameStyleCalls).toHaveLength(1);
+    expect(view.sameStyleCalls[0][0]).toEqual({ title: "复刻作品", imageUrl: "data:image/png;base64,test" });
+    expect(typeof view.sameStyleCalls[0][1]).toBe("function");
+    view.unmount();
+  });
   it.each([undefined, "", "   "])("空标题/描述 %s 不产生占位节点，推广信息透传到图片角标", async value => {
     const view = mount(null, "", [{ id: "p", title: value, description: value, siteRecommended: true }]);
     await view.flush();
@@ -155,8 +183,8 @@ describe("社区卡片紧凑布局", () => {
       expect(footer.props.style).toMatchObject({ marginTop: "auto", flexShrink: 0 });
       const button = view.elements(footer).find(node => node.type === "button")!;
       expect(button.props.children).toBe("一键复刻");
-      expect(content.props.children.at(-1)).toBe(footer);
-      expect(footer.props.children.at(-1)).toBe(button);
+      expect(content.props.children.filter(Boolean).at(-1)).toBe(footer);
+      expect(footer.props.children.filter(Boolean).at(-1)).toBe(button);
       expect(button.props.style.minHeight).toBe(44);
     }
     view.unmount();
@@ -265,6 +293,32 @@ describe("社区上传入口实时权限检查", () => {
     await retry;
     view.render();
     expect(view.dialog().props.open).toBe(true);
+  });
+
+  it("上传完成触发的旧列表延迟返回，换号后不能覆盖新账号作品", async () => {
+    const view = mount({ id: "artist-a" }, "", [{ id: "old-post", title: "旧账号作品" }]);
+    await view.flush();
+    expect(view.text()).toContain("旧账号作品");
+    const click = view.click();
+    view.requests[1].resolve(response(artist));
+    await click;
+    view.render();
+    expect(view.dialog().props.open).toBe(true);
+    view.holdLists();
+    view.close();
+    expect(view.heldPosts).toHaveLength(1);
+    view.switchUser({ id: "viewer-b" });
+    expect(view.heldPosts).toHaveLength(2);
+    view.heldPosts[1].resolve(response([{ id: "new-post", title: "新账号作品" }]));
+    await view.flush();
+    expect(view.text()).toContain("新账号作品");
+    expect(view.text()).not.toContain("旧账号作品");
+    view.heldPosts[0].resolve(response([{ id: "old-post", title: "旧账号作品" }]));
+    await view.flush();
+    expect(view.text()).toContain("新账号作品");
+    expect(view.text()).not.toContain("旧账号作品");
+    expect(view.dialog().props.open).toBe(false);
+    view.unmount();
   });
 
   it("换号后旧成功/失败响应均不能开窗、改权限或解除新账号的检查锁", async () => {

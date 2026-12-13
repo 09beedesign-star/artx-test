@@ -1080,7 +1080,7 @@ export default function MindMapPage() {
               {([
                 { key: "history", label: "创意历史", icon: "🕐" },
                 { key: "template", label: "灵感模板", icon: "✨" },
-                { key: "community", label: "设计社区", icon: "🌐" },
+                { key: "community", label: "作品社区", icon: "🌐" },
                 { key: "local", label: "本地上传", icon: "📂" },
               ] as const).map(({ key, label, icon }) => (
                 <button

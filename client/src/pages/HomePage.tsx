@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
+import BackToTopButton, { scrollPageToTop } from "@/components/ui/BackToTopButton";
 import { toast } from "sonner";
 import {
   ChevronDown,
@@ -572,7 +573,7 @@ export default function HomePage() {
 
   const scrollToHome = () => {
     setCurrentLandingTab("home");
-    homeRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    scrollPageToTop(mainRef.current);
   };
 
   const handleStartExperience = () => {
@@ -649,7 +650,8 @@ export default function HomePage() {
   };
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden" style={{ background: bgMain }}>
+    <div className="relative flex h-screen flex-col overflow-hidden" style={{ background: bgMain }}>
+      <BackToTopButton isDark={isDark} onClick={scrollToHome} />
       {/* 居中登录/注册弹窗 */}
       <CenteredAuthDialog
         open={centeredAuthOpen}
@@ -673,7 +675,7 @@ export default function HomePage() {
           onOpenBilling={openFirstTopUpBilling}
         />
       )}
-      <main ref={mainRef} onScroll={handleMainScroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-smooth" style={{ background: bgMain, color: textPrimary }}>
+      <main ref={mainRef} onScroll={handleMainScroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-smooth" style={{ background: bgMain, color: textPrimary, paddingBottom: "calc(88px + env(safe-area-inset-bottom, 0px))" }}>
       {/* 顶部导航已移除 —— 侧边栏现已常驻，导航功能由侧边栏负责 */}
       
       {/* 第一屏：居中的提示词输入区域（移除 banner 和左侧大标题） */}
