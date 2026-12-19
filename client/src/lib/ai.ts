@@ -237,6 +237,16 @@ export type ReferenceImageResult = {
   width: number;
   height: number;
   source: string;
+  sourceUrl?: string;
+};
+
+export const MAX_REFERENCE_SEARCH_LIMIT = 30;
+
+type ReferenceSearchMetadata = {
+  requestedLimit?: number;
+  returnedCount?: number;
+  partial?: boolean;
+  nextOffset?: number;
 };
 
 export type AiModelCatalogOption = {
@@ -636,14 +646,23 @@ export async function callLLM({
 export async function searchReferenceImages({
   query,
   limit = 10,
+  offset,
+  excludeSrcs,
 }: {
   query: string;
   limit?: number;
+  offset?: number;
+  excludeSrcs?: string[];
 }) {
   requireAiAuth();
   const baseUrl = getAiApiBaseUrl();
   const endpoint = `${baseUrl}/api/references/search`;
-  const result = await fetchAiJson<ApiErrorResponse & { images?: ReferenceImageResult[] }>(endpoint, { query, limit }, "参考图抓取失败");
+  const requestedLimit = Number.isFinite(limit) ? Math.max(1, Math.min(Math.trunc(limit), MAX_REFERENCE_SEARCH_LIMIT)) : 10;
+  const result = await fetchAiJson<ApiErrorResponse & ReferenceSearchMetadata & { images?: ReferenceImageResult[] }>(endpoint, {
+    query, limit: requestedLimit,
+    ...(offset === undefined ? {} : { offset: Number.isFinite(offset) ? Math.max(0, Math.min(Math.trunc(offset), 10000)) : 0 }),
+    ...(excludeSrcs === undefined ? {} : { excludeSrcs }),
+  }, "参考图抓取失败");
 
   if (result.error) throw new Error(result.error);
   const images = (Array.isArray(result.images) ? result.images : [])
@@ -654,7 +673,13 @@ export async function searchReferenceImages({
       src: image.src.startsWith("/") && baseUrl ? new URL(image.src, baseUrl).toString() : image.src,
     }));
   if (images.length === 0) throw new Error("暂未找到可用参考图，请换个关键词重试，或上传参考图片。");
-  return { images };
+  return {
+    images,
+    ...(typeof result.requestedLimit === "number" ? { requestedLimit: result.requestedLimit } : {}),
+    ...(typeof result.returnedCount === "number" ? { returnedCount: images.length } : {}),
+    ...(typeof result.partial === "boolean" ? { partial: result.partial || images.length < requestedLimit } : {}),
+    ...(typeof result.nextOffset === "number" ? { nextOffset: result.nextOffset } : {}),
+  };
 }
 
 function assertImageReferences(referencesEnabled: boolean, images: Array<{ src: string; title?: string }>) {

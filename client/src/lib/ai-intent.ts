@@ -337,7 +337,7 @@ const NOUN_PHRASE_IMAGE_PATTERN =
 // 「给我」不是动作：只有其后直接接数量宾语，才能确定是在索取图片。
 // 其余主题/动作边界不清的表达交给模型，不能把「给我解释…图片」当索图。
 const REFERENCE_REQUEST_ACTION_PATTERN =
-  /^(?:帮我|为我)?(?:(?:给我|发我)(?:一些|几张|一组|一张|些|点)|(?:提供|推荐|找|搜索|搜|抓取|抓|收集)(?:一下|一些|几张|一组|一张|些|点)?)[^，,。.!！?？\n]{0,80}(?:图片|照片|参考图|参考图片|壁纸|配图|素材图|素材|灵感|案例|样例|范例)(?:供我参考|作为参考|参考一下|看看)?$/i;
+  /^(?:帮我|为我)?(?:(?:给我|发我)(?:一些|几张|一组|(?:\d{1,3}|[一二两三四五六七八九十]{1,3})[张幅]|些|点)|(?:提供|推荐|找|搜索|搜|抓取|抓|收集)(?:一下|一些|几张|一组|一张|些|点)?)[^，,。.!！?？\n]{0,80}(?:图片|照片|参考图|参考图片|壁纸|配图|素材图|素材|灵感|案例|样例|范例)(?:供我参考|作为参考|参考一下|看看)?$/i;
 
 const COMPLETE_IMAGE_ACTION_PATTERN = new RegExp(
   `^(?:帮我|为我|给我)?(?:${DIRECT_IMAGE_PATTERN.source})(?:一下)?$`,
@@ -380,6 +380,20 @@ function getRequestSignals(prompt: string) {
     hasTextSignal: hasRequestTextSignal(action),
     hasImageSignal: DIRECT_IMAGE_PATTERN.test(action),
   };
+}
+
+/** 仅用于即时画布预览。不能据此触发付费请求：完整意图仍由 routeCreativeIntent 裁决。 */
+export function looksLikeImagePreview(prompt: string, hasVisualHistory = false): boolean {
+  const { action, hasImageSignal } = getRequestSignals(prompt.trim());
+  if (!action || /[?？]|怎么|如何|什么|解释|分析|写一|提示词|(?:搜|找|推荐).*参考|(?:不要|不用|别|无需|不需要)(?:再)?(?:生成|画|做|出图)|\b(?:explain|describe|how|why|write)\b/i.test(action)) return false;
+  if (hasVisualHistory && /^(?:再|继续|按(?:照)?(?:上|刚|前)|依旧|改成|换成|调成|把|调整|分成|拆成|就这样|保持)/.test(action)) return true;
+  if (NOUN_PHRASE_IMAGE_PATTERN.test(action)) return true;
+  const clauses = action.split(/[，,。.!！;；\n]+/).map(part => part.trim()).filter(Boolean);
+  if (clauses.some(part => isCompleteImageAction(unwrapPoliteRequest(part)) && !hasRequestTextSignal(part))) return true;
+  if (DIRECT_TEXT_PATTERN.test(action)) return false;
+  if (hasImageSignal || /^(?:帮我|为我|给我)?(?:生成|画|绘制|设计|制作|渲染|做)\s*(?:\d+|[一二两三四五六七八九])?[张幅]|^(?:draw|render|paint)\b/i.test(action)) return true;
+  return /水彩|插画|海报|摄影|写实|油画|线稿|像素画|镜头|构图|光影|景深|画风|壁纸|效果图|渲染图|主视觉|\b(?:poster|illustration|watercolou?r|cinematic|photorealistic|bokeh)\b/i.test(action)
+    || (clauses.length > 1 && NOUN_PHRASE_IMAGE_PATTERN.test(clauses[0]));
 }
 
 function isExplicitReferenceRequest(prompt: string) {

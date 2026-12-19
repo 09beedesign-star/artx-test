@@ -7,6 +7,7 @@
 import { describe, it, expect, vi } from "vitest";
 import ts from "typescript";
 import { getExplicitReferenceSearchDecision } from "../../lib/ai-intent";
+import { buildReferenceSearchState, getReferenceSearchLimit } from "../../lib/reference-search-state";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -82,11 +83,11 @@ function draftHarness(overrides: Record<string, unknown> = {}) {
     },
     prompt: "  帮我找几张极简海报参考图  ", model: "manual-text", projectId: "p1", id: "draft1",
     requestAiAuth: vi.fn(() => true), toast: vi.fn(), notifyAiFailure: vi.fn(),
-    getExplicitReferenceSearchDecision,
+    getExplicitReferenceSearchDecision, buildReferenceSearchState, getReferenceSearchLimit,
     TEXT_AI_MODELS: [{ id: "manual-text" }], AUTO_AI_MODEL: { id: "auto" },
     searchReferenceImages: vi.fn(async () => ({ images: [{ id: "ref1", src: "reference.png" }] })),
     callLLM: vi.fn(async () => ({ text: "普通回复" })), setModel: vi.fn(), setPrompt: vi.fn(),
-    uploadedRefs: [], activeSkill: null, imageRatio: "auto", imageCount: 1,
+    data: {}, uploadedRefs: [], activeSkill: null, imageRatio: "auto", imageCount: 1,
     resolveRatio: vi.fn(() => "1:1"), buildSkillPromptContext: vi.fn(),
     buildSkillAppliedImagePrompt: vi.fn(({ userPrompt }: { userPrompt: string }) => userPrompt),
     resolveOutputSizeFromPromptAndSelector: vi.fn(() => ({ ratio: "1:1", width: 1024, height: 1024 })),
@@ -125,6 +126,7 @@ describe("草稿节点明确索图执行真实提交闭包", () => {
       {
         role: "assistant", content: "已找到 1 张参考图，可以选用或拖入画布。",
         referenceOptions: [{ id: "ref1", src: "reference.png" }],
+        referenceSearchLimit: 10, referenceSearchOffset: 10, referenceSearchSeenSrcs: ["reference.png"],
         referenceSearchQuery: decision.searchQuery, followUpPrompt: decision.followUp, model: "auto",
       },
     ]);

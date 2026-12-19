@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ts from "typescript";
 import { getExplicitReferenceSearchDecision } from "@/lib/ai-intent";
+import { buildReferenceSearchState, getReferenceSearchLimit } from "@/lib/reference-search-state";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertStripKeptSource, stripSourceComments } from "../../../../shared/strip-source-comments";
@@ -182,7 +183,7 @@ function referenceHarness(overrides: Record<string, unknown> = {}) {
   const timers: Array<() => Promise<void>> = [];
   const context = {
     useCallback: (fn: unknown) => fn,
-    getExplicitReferenceSearchDecision,
+    getExplicitReferenceSearchDecision, buildReferenceSearchState, getReferenceSearchLimit,
     AUTO_AI_MODEL: { id: "auto" }, TEXT_AI_MODELS: [{ id: "manual-text" }],
     searchReferenceImages: vi.fn(async () => ({ images: referenceResults })),
     setMessages: vi.fn((update: (previous: typeof messages) => typeof messages) => { messages = update(messages); }),
@@ -207,6 +208,8 @@ function referenceHarness(overrides: Record<string, unknown> = {}) {
     messages: [], setComposerSegments: vi.fn(), onMergeReferences: vi.fn(), onRemoveAnnotationReference: vi.fn(),
     syncedReferenceIdsRef: { current: new Set() }, syncedAnnotationIdsRef: { current: new Set() },
     referenceSubmitLockRef: { current: false }, referenceSubmissionEpochRef: { current: 0 }, assistantAbortRef: { current: null },
+    referenceRefreshEpochRef: { current: 0 }, referenceRefreshInFlightRef: { current: new Set<string>() },
+    setRefreshingReferenceMessageIds: vi.fn(),
     isAiAbortError: () => false, isAiCreditBlockedMessage: () => false,
     projectId: "reference-project", collapsed: false, pendingHomePromptHandledRef: { current: false },
     clearHomePromptHandoff: vi.fn(), readHandoffReferences: vi.fn(() => []),
@@ -215,6 +218,7 @@ function referenceHarness(overrides: Record<string, unknown> = {}) {
     editAsset: { nodeId: "asset-1", title: "原图", src: "data:image/png;base64,QQ==" },
     nodesRef: { current: [{ id: "asset-1", type: "asset", data: {} }] as Array<{ id: string; type: string; data: Record<string, unknown>; position?: { x: number; y: number } }> }, requireAiAccess: vi.fn(() => true),
     assetReferenceEpochRef: { current: 0 }, assetEditInFlightRef: { current: new Set<string>() }, assetReferenceInFlightRef: { current: new Set<string>() },
+    assetPreparationRef: { current: new Map<string, AbortController>() },
     getAssetBusyState: vi.fn(() => ({ busy: false })),
     window: {
       addEventListener: vi.fn((name: string, callback: (event: Event) => void) => { listeners.set(name, callback); }),

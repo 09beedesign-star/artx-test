@@ -749,6 +749,7 @@ import {
   type ImageDeliverableRequestDetail,
 } from "@/components/canvas/ImageDeliverableActions";
 import { buildAssistantContext, getExplicitReferenceSearchDecision, routeCreativeIntent } from "@/lib/ai-intent";
+import { buildReferenceSearchState, getNextReferenceSearchRequest, getReferenceSearchLimit, isReferenceSearchMessage, type ReferenceSearchState } from "@/lib/reference-search-state";
 import { resolveAssistantImageContext, buildAssistantImagePrompt, buildAssistantImageSlotPrompt, shouldEditAssistantReferences, requestedImageCategories, prepareAssistantCategoryPrompts, buildAssistantCombinedCategoryPrompt, assistantBatchRequirement, prepareAssistantBatchPlan, buildAssistantTextBoundary } from "@/lib/assistant-image-request";
 import type { AssistantBatchRequirement, AssistantBatchPlan } from "@/lib/assistant-visual-plan";
 import { selectEditedTextRegions } from "@/lib/text-replace";
@@ -790,7 +791,7 @@ import {
   scheduleWorkspaceSync,
 } from "@/lib/workspace-sync";
 import { computeDraftNodeRect, isCanvasEmpty } from "@/lib/canvas-empty-state";
-import { buildLayerRows, applyLayerDrop, isInternalCanvasDrag, type LayerRow } from "@/lib/canvas-layers";
+import { buildLayerRows, applyLayerDrop, isInternalCanvasDrag, REFERENCE_IMAGE_DRAG_MIME, type LayerRow } from "@/lib/canvas-layers";
 import {
   buildSkillPromptContext,
   createPendingSkillLoad,
@@ -13753,7 +13754,8 @@ function DraftImageNodeComponent({
         detail: { role: "user", content: trimmed, model: "auto" },
       }));
       try {
-        const result = await searchReferenceImages({ query: searchQuery, limit: 10 });
+        const searchLimit = getReferenceSearchLimit(trimmed);
+        const result = await searchReferenceImages({ query: searchQuery, limit: searchLimit });
         if (!isCurrent()) return;
         window.dispatchEvent(new CustomEvent("canvas-assistant-external-message", {
           detail: {
@@ -13761,6 +13763,7 @@ function DraftImageNodeComponent({
             content: `已找到 ${result.images.length} 张参考图，可以选用或拖入画布。`,
             referenceOptions: result.images,
             referenceSearchQuery: searchQuery,
+            ...buildReferenceSearchState(searchLimit, result.images, 0, [], result.nextOffset),
             followUpPrompt: referenceDecision.followUp,
             model: "auto",
           },
@@ -16868,6 +16871,23 @@ function BottomPromptBar({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const autoRunPromptRef = useRef<string | null>(null);
   const autoRunModelRef = useRef<string | null>(null);
+  const bottomReferenceEpochRef = useRef(0);
+  const bottomReferenceLockRef = useRef(false);
+  const bottomSubmissionRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const reset = () => {
+      bottomReferenceEpochRef.current++;
+      bottomSubmissionRef.current?.abort();
+      bottomSubmissionRef.current = null;
+      setIsSending(false);
+      bottomReferenceLockRef.current = false;
+    };
+    window.addEventListener("canvas-reference-search-reset", reset);
+    return () => {
+      reset();
+      window.removeEventListener("canvas-reference-search-reset", reset);
+    };
+  }, [projectId]);
   const hasRefs = referencedAssets.length > 0;
   const skillContext = activeSkill ? buildSkillPromptContext(activeSkill) : "";
   const bg = isDark ? "rgba(22,22,30,0.80)" : "rgba(255,255,255,0.82)";
@@ -16927,6 +16947,7 @@ function BottomPromptBar({
   }, [prompt, rows, resizePromptTextarea]);
 
   const handleSend = async (overridePrompt?: string) => {
+    if (bottomReferenceLockRef.current || bottomSubmissionRef.current) return;
     const effectivePrompt =
       typeof overridePrompt === "string" ? overridePrompt : prompt.trim();
 
@@ -16976,8 +16997,19 @@ function BottomPromptBar({
         typeof overridePrompt === "string"
           ? []
           : referencedAssets.map(asset => ({ ...asset }));
-      const selectedGenerationModel = autoRunModelRef.current || model;
-      const selectedTextModel = DEFAULT_TEXT_MODEL;
+      const bottomReferenceDecision = getExplicitReferenceSearchDecision(visiblePrompt);
+      const bottomReferenceEpoch = bottomReferenceEpochRef.current;
+      const isReferenceCurrent = () => bottomReferenceEpoch === bottomReferenceEpochRef.current;
+      const selectedGenerationModel = bottomReferenceDecision ? AUTO_AI_MODEL.id : autoRunModelRef.current || model;
+      if (bottomReferenceDecision) {
+        bottomReferenceLockRef.current = true;
+        setModel(AUTO_AI_MODEL.id);
+      }
+      const manualTextModel = TEXT_AI_MODELS.find(option => option.id === selectedGenerationModel);
+      const selectedTextModel = manualTextModel?.id || DEFAULT_TEXT_MODEL;
+      const submission = new AbortController();
+      bottomSubmissionRef.current = submission;
+      let finishPreparation: ReturnType<typeof beginAssistantPreparation> | undefined;
       autoRunModelRef.current = null;
       setIsSending(true);
       setPrompt("");
@@ -16985,7 +17017,48 @@ function BottomPromptBar({
       onClearAllReferences();
       resizePromptTextarea(textareaRef.current);
       try {
+        if (bottomReferenceDecision) {
+          const searchQuery = bottomReferenceDecision.searchQuery?.trim() || visiblePrompt;
+          const searchLimit = getReferenceSearchLimit(visiblePrompt);
+          const result = await searchReferenceImages({ query: searchQuery, limit: searchLimit });
+          if (!isReferenceCurrent()) return;
+          window.dispatchEvent(new CustomEvent("canvas-assistant-external-message", {
+            detail: {
+              role: "assistant",
+              content: `已找到 ${result.images.length} 张参考图，可以选用或拖入画布。`,
+              referenceOptions: result.images,
+              referenceSearchQuery: searchQuery,
+              ...buildReferenceSearchState(searchLimit, result.images, 0, [], result.nextOffset),
+              followUpPrompt: bottomReferenceDecision.followUp,
+              model: "auto",
+            },
+          }));
+          return;
+        }
+        if (manualTextModel) {
+          const result = await callLLM({
+            module: "bottom-global-prompt-chat", model: selectedTextModel, modelSelection: "manual",
+            images: submittedRefs.map(({ src, title }) => ({ src, title })),
+            prompt: visiblePrompt || "请基于当前上下文回复用户。",
+          });
+          if (isReferenceCurrent()) window.dispatchEvent(new CustomEvent("canvas-assistant-external-message", {
+            detail: { role: "assistant", content: result.text },
+          }));
+          return;
+        }
         const bottomOutputPlan = planAssistantImageOutputs({ prompt: visiblePrompt, selectorCount: count });
+        const preparation = resolveAssistantPreparation({
+          projectId, requestId: `bottom-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          prompt: visiblePrompt, selectorCount: count,
+          selectorRatio: activeSkill ? getSkillPreferredRatio(activeSkill, ratio) : ratio,
+          explicitImage: Boolean(activeSkill || isSupportedImageModelId(selectedGenerationModel)),
+          allowLocalIntent: selectedGenerationModel === AUTO_AI_MODEL.id,
+          displaySizeForRatio: getImageDisplaySizeForRatio,
+        });
+        if (preparation && activeSkill?.capability === "image_edit" && submittedRefs.length) preparation.count = 1;
+        finishPreparation = beginAssistantPreparation(preparation, submission.signal, detail => {
+          window.dispatchEvent(new CustomEvent(ASSISTANT_PREPARATION_EVENT, { detail }));
+        });
         const bottomPromptCount = bottomOutputPlan.count;
         const skillReferenceDecision = activeSkill && submittedRefs.length > 0
           ? await routeCreativeIntent({
@@ -16999,6 +17072,7 @@ function BottomPromptBar({
               preferImageWhenReferences: true,
             })
           : null;
+        if (!isReferenceCurrent()) return;
         if (activeSkill) {
           requireValidatedImageReferences(submittedRefs.length, skillReferenceDecision);
           const targetReferenceIndex = activeSkill.capability === "image_edit" && submittedRefs.length > 0
@@ -17032,6 +17106,7 @@ function BottomPromptBar({
           const bottomSkillTargetSize = targetReference
             ? await getImageNaturalSize(targetReference.src)
             : undefined;
+          if (!isReferenceCurrent()) return;
           const bottomSkillAspectLock = resolveEditAspectLock({
             sourceWidth: bottomSkillTargetSize?.width,
             sourceHeight: bottomSkillTargetSize?.height,
@@ -17100,9 +17175,10 @@ function BottomPromptBar({
             for (const [category, prompt] of Array.from(skillCategoryPrompts.entries())) {
               skillCategoryPrompts.set(category, buildSkillAppliedImagePrompt({ activeSkill, skillContext, userPrompt: prompt, imagePrompt: "" }));
             }
-            await generatePlannedPromptImages(payload, bottomOutputPlan, skillCategoryPrompts, bottomSkillBatch);
+            await generatePlannedPromptImages(payload, bottomOutputPlan, skillCategoryPrompts, bottomSkillBatch, submission.signal, finishPreparation.takeover);
             return;
           }
+          finishPreparation.takeover(generationId, 0, payload.count || 1);
           dispatchImageGenerationTask(
             { ...payload, status: "pending" },
             projectId
@@ -17154,15 +17230,27 @@ function BottomPromptBar({
               forceModelDecision: submittedRefs.length > 0,
             })
           : { mode: "image" as const, imagePrompt: submittedPrompt };
+        if (!isReferenceCurrent()) return;
+        if (decision.mode !== "image") finishPreparation();
         if (!isAutoMode || decision.mode === "image") requireValidatedImageReferences(submittedRefs.length, decision);
         if (decision.mode === "reference_search") {
+          if (!isReferenceCurrent()) return;
           const searchQuery = decision.searchQuery?.trim() || visiblePrompt;
-          const result = await searchReferenceImages({ query: searchQuery, limit: 10 });
-          window.dispatchEvent(
-            new CustomEvent("canvas-reference-search-results", {
-              detail: { query: searchQuery, images: result.images },
-            })
-          );
+          bottomReferenceLockRef.current = true;
+          const searchLimit = getReferenceSearchLimit(visiblePrompt);
+          const result = await searchReferenceImages({ query: searchQuery, limit: searchLimit });
+          if (!isReferenceCurrent()) return;
+          window.dispatchEvent(new CustomEvent("canvas-assistant-external-message", {
+            detail: {
+              role: "assistant",
+              content: `已找到 ${result.images.length} 张参考图，可以选用或拖入画布。`,
+              referenceOptions: result.images,
+              referenceSearchQuery: searchQuery,
+              ...buildReferenceSearchState(searchLimit, result.images, 0, [], result.nextOffset),
+              followUpPrompt: decision.followUp,
+              model: "auto",
+            },
+          }));
           return;
         }
         if (decision.mode === "image") {
@@ -17204,7 +17292,7 @@ function BottomPromptBar({
               targetDisplaySize ||
               getImageDisplaySizeForRatio(bottomSizeDecision.ratio),
           };
-          await generatePlannedPromptImages(payload, bottomOutputPlan, categoryPrompts, prepareAssistantBatchPlan(bottomOutputPlan, decision));
+          await generatePlannedPromptImages(payload, bottomOutputPlan, categoryPrompts, prepareAssistantBatchPlan(bottomOutputPlan, decision), submission.signal, finishPreparation.takeover);
           return;
         }
 
@@ -17218,6 +17306,7 @@ function BottomPromptBar({
           prompt:
             submittedPrompt || visiblePrompt || "请基于当前上下文回复用户。",
         });
+        if (!isReferenceCurrent()) return;
         window.dispatchEvent(
           new CustomEvent("canvas-assistant-external-message", {
             detail: {
@@ -17230,10 +17319,17 @@ function BottomPromptBar({
           })
         );
       } catch (error) {
+        if (!isReferenceCurrent()) return;
+        if (bottomReferenceLockRef.current) setPrompt(visiblePrompt);
         const message = error instanceof Error ? error.message : "请稍后重试";
         notifyAiFailure("全局提示词处理失败", message);
       } finally {
-        setIsSending(false);
+        finishPreparation?.();
+        if (isReferenceCurrent()) {
+          bottomSubmissionRef.current = null;
+          bottomReferenceLockRef.current = false;
+          setIsSending(false);
+        }
       }
     }
   };
@@ -22036,7 +22132,7 @@ type AssistantComposerSegment =
   | { id: string; type: "image"; asset: ImageGeneratorReferenceAsset }
   | { id: string; type: "annotation"; annotation: AnnotationReference };
 
-type CanvasAssistantMessage = {
+type CanvasAssistantMessage = ReferenceSearchState & {
   id: string;
   role: "user" | "assistant";
   content: string;
@@ -22910,10 +23006,16 @@ function CanvasAssistantPanel({
   const activeConversationId = conversationIndex.activeId;
   const referenceSubmitLockRef = useRef(false);
   const referenceSubmissionEpochRef = useRef(0);
+  const referenceRefreshEpochRef = useRef(0);
+  const referenceRefreshInFlightRef = useRef(new Set<string>());
+  const [refreshingReferenceMessageIds, setRefreshingReferenceMessageIds] = useState<string[]>([]);
   const resetReferenceSubmission = useCallback(() => {
     referenceSubmissionEpochRef.current++;
     if (referenceSubmitLockRef.current) setIsSubmitting(false);
     referenceSubmitLockRef.current = false;
+    referenceRefreshEpochRef.current++;
+    referenceRefreshInFlightRef.current = new Set();
+    setRefreshingReferenceMessageIds([]);
     window.dispatchEvent(new Event("canvas-reference-search-reset"));
   }, []);
   useLayoutEffect(() => {
@@ -24718,6 +24820,9 @@ function CanvasAssistantPanel({
         message.id === messageId
           ? {
               ...message,
+              referenceSearchLimit: getNextReferenceSearchRequest(message).limit,
+              referenceSearchOffset: getNextReferenceSearchRequest(message).offset,
+              referenceSearchSeenSrcs: getNextReferenceSearchRequest(message).excludeSrcs,
               referenceOptions: message.referenceOptions?.filter(item => item.id !== referenceId),
               ...(message.referenceOptions?.every(item => item.id === referenceId) ? {
                 content: "参考图片未能加载，请重新搜索或上传参考图。",
@@ -24734,6 +24839,7 @@ function CanvasAssistantPanel({
     item: ReferenceImageResult
   ) => {
     event.dataTransfer.effectAllowed = "copy";
+    event.dataTransfer.setData(REFERENCE_IMAGE_DRAG_MIME, item.id);
     event.dataTransfer.setData("text/uri-list", item.src);
     event.dataTransfer.setData("text/plain", item.src);
     event.dataTransfer.setData(
@@ -25524,6 +25630,9 @@ function CanvasAssistantPanel({
           contextImages?: CanvasAssistantMessage["contextImages"];
           referenceOptions?: CanvasAssistantMessage["referenceOptions"];
           referenceSearchQuery?: string;
+          referenceSearchLimit?: number;
+          referenceSearchOffset?: number;
+          referenceSearchSeenSrcs?: string[];
           followUpPrompt?: string;
           model?: "auto";
         }>
@@ -25544,6 +25653,9 @@ function CanvasAssistantPanel({
           contextImages: detail.contextImages?.map(image => ({ ...image })),
           referenceOptions: detail.referenceOptions,
           referenceSearchQuery: detail.referenceSearchQuery,
+          referenceSearchLimit: detail.referenceSearchLimit,
+          referenceSearchOffset: detail.referenceSearchOffset,
+          referenceSearchSeenSrcs: detail.referenceSearchSeenSrcs,
           followUpPrompt: detail.followUpPrompt,
           timestamp: new Date(),
         },
@@ -25564,9 +25676,47 @@ function CanvasAssistantPanel({
     );
   };
 
+  const handleRefreshReferenceMessage = async (message: CanvasAssistantMessage) => {
+    if (!isReferenceSearchMessage(message) || referenceRefreshInFlightRef.current.has(message.id)) return;
+    if (!isAuthenticated) {
+      onLoginRequest();
+      toast("请先登录", { description: "登录后即可搜索参考图" });
+      return;
+    }
+    const request = getNextReferenceSearchRequest(message);
+    if (!request.query) {
+      toast("这条旧参考消息没有搜索关键词，请重新输入搜索要求");
+      return;
+    }
+    const epoch = referenceRefreshEpochRef.current;
+    const isCurrent = () => epoch === referenceRefreshEpochRef.current;
+    referenceRefreshInFlightRef.current.add(message.id);
+    setRefreshingReferenceMessageIds(prev => [...prev, message.id]);
+    try {
+      const result = await searchReferenceImages(request);
+      if (!isCurrent()) return;
+      const pagination = buildReferenceSearchState(request.limit, result.images, request.offset, request.excludeSrcs, result.nextOffset);
+      setMessages(prev => isCurrent() ? prev.map(item => item.id === message.id ? {
+        ...item,
+        ...pagination,
+        content: `已找到 ${result.images.length} 张参考图，可以选用或拖入画布。`,
+        referenceOptions: result.images,
+      } : item) : prev);
+      setSelectedReferenceIds(prev => prev.filter(id => !message.referenceOptions?.some(item => item.id === id)));
+    } catch (error) {
+      if (isCurrent()) notifyAiFailure("参考图搜索失败", error instanceof Error ? error.message : "请稍后重试");
+    } finally {
+      if (isCurrent()) {
+        referenceRefreshInFlightRef.current.delete(message.id);
+        setRefreshingReferenceMessageIds(prev => prev.filter(id => id !== message.id));
+      }
+    }
+  };
+
   const handleRegenerateImageFromMessage = async (
     message: CanvasAssistantMessage
   ) => {
+    if (isReferenceSearchMessage(message)) return;
     if (regeneratingMessageId) return;
     if (!isAuthenticated) {
       onLoginRequest();
@@ -25682,20 +25832,41 @@ function CanvasAssistantPanel({
       };
       setMessages(prev => [...prev, userMessage]);
       setComposerSegments([createAssistantTextSegment(submittedText)]);
-      // 预判：首页选了图片模型或带了参考图 → 出图；否则等路由结论再校正。
-      setSubmittingKind(
-        isSupportedImageModelId(payload.model) || handoffReferences.length > 0
-          ? "image"
-          : "text"
-      );
-      setIsSubmitting(true);
-
       const homeReferenceEpoch = referenceSubmissionEpochRef.current;
       const homeReferenceDecision = getExplicitReferenceSearchDecision(submittedText);
+      let homeIsReferenceSearch = Boolean(homeReferenceDecision);
       if (homeReferenceDecision) referenceSubmitLockRef.current = true;
+      const homePreparation = homeReferenceDecision || TEXT_AI_MODELS.some(option => option.id === payload.model)
+        ? null : resolveAssistantPreparation({
+            projectId, requestId: userMessage.id, prompt: submittedText,
+            selectorCount: 1, selectorRatio: "auto",
+            explicitImage: isSupportedImageModelId(payload.model), allowLocalIntent: true,
+            displaySizeForRatio: getImageDisplaySizeForRatio,
+          });
+      setSubmittingKind(homePreparation ? "image" : "text");
+      setIsSubmitting(true);
+      const homeSubmission = new AbortController();
+      assistantAbortRef.current = homeSubmission;
+      const homeCurrent = () => !homeSubmission.signal.aborted && homeReferenceEpoch === referenceSubmissionEpochRef.current;
+      const resetHomeSubmission = () => {
+        homeSubmission.abort();
+        if (assistantAbortRef.current === homeSubmission) {
+          assistantAbortRef.current = null;
+          setIsSubmitting(false);
+        }
+      };
+      window.addEventListener("canvas-reference-search-reset", resetHomeSubmission, { signal: homeSubmission.signal });
+      // 子面板的 effect 先于父画布注册监听；等同轮挂载结束，不等 360ms 的导入定时器。
+      let finishHomePreparation: ReturnType<typeof beginAssistantPreparation> | undefined;
+      queueMicrotask(() => {
+        if (!homeCurrent()) return;
+        finishHomePreparation = beginAssistantPreparation(homePreparation, homeSubmission.signal, detail => {
+          window.dispatchEvent(new CustomEvent(ASSISTANT_PREPARATION_EVENT, { detail }));
+        });
+      });
       window.setTimeout(async () => {
-        if (homeReferenceDecision && homeReferenceEpoch !== referenceSubmissionEpochRef.current) return;
-        try {
+        if (!homeCurrent()) return;
+        const processHomePrompt = async () => {
           /**
            * 首页参考图必须在**构造 payload 之前**导入完。
            *
@@ -25712,7 +25883,7 @@ function CanvasAssistantPanel({
             handoffReferences.length > 0
               ? await onImportHomeReferences(handoffReferences)
               : [];
-          if (homeReferenceDecision && homeReferenceEpoch !== referenceSubmissionEpochRef.current) return;
+          if (!homeCurrent()) return;
           const hasImportedReferences = importedReferences.length > 0;
           if (importedReferences.length !== handoffReferences.length) {
             throw new Error("首页参考图未完整载入，本次未提交图片任务。请重新添加全部参考图后再试。");
@@ -25729,7 +25900,8 @@ function CanvasAssistantPanel({
             setAssistantModelPanelCategory("text");
             setSubmittingKind("text");
             const searchQuery = homeReferenceDecision.searchQuery?.trim() || submittedText;
-            const result = await searchReferenceImages({ query: searchQuery, limit: 10 });
+            const searchLimit = getReferenceSearchLimit(submittedText);
+            const result = await searchReferenceImages({ query: searchQuery, limit: searchLimit });
             if (homeReferenceEpoch !== referenceSubmissionEpochRef.current) return;
             setMessages(prev => [...prev, {
               id: `assistant-reference-${Date.now()}`,
@@ -25738,6 +25910,7 @@ function CanvasAssistantPanel({
               timestamp: new Date(),
               referenceOptions: result.images,
               referenceSearchQuery: searchQuery,
+              ...buildReferenceSearchState(searchLimit, result.images, 0, [], result.nextOffset),
               followUpPrompt: homeReferenceDecision.followUp,
             }]);
             return;
@@ -25756,6 +25929,7 @@ function CanvasAssistantPanel({
               images: importedReferences,
               messages: [{ role: "user", content: submittedText }],
             });
+            if (!homeCurrent()) return;
             setMessages(prev => [...prev, {
               id: `assistant-${Date.now()}`,
               role: "assistant",
@@ -25787,16 +25961,23 @@ function CanvasAssistantPanel({
                   allowReferenceSearch: payload.model === AUTO_AI_MODEL.id,
                   forceModelDecision: hasImportedReferences,
                 });
+          if (!homeCurrent()) return;
           if (homeSelectedImageModel || routedDecision?.mode === "image") {
             requireValidatedImageReferences(importedReferences.length, routedDecision);
           }
           const decision = homeSelectedImageModel && !hasImportedReferences
             ? { mode: "image" as const, imagePrompt: submittedText }
             : routedDecision!;
+          if (decision.mode !== "image") finishHomePreparation?.();
           setSubmittingKind(decision.mode === "image" ? "image" : "text");
           if (decision.mode === "reference_search") {
+            if (homeReferenceEpoch !== referenceSubmissionEpochRef.current) return;
+            homeIsReferenceSearch = true;
+            referenceSubmitLockRef.current = true;
             const searchQuery = decision.searchQuery?.trim() || submittedText;
-            const result = await searchReferenceImages({ query: searchQuery, limit: 10 });
+            const searchLimit = getReferenceSearchLimit(submittedText);
+            const result = await searchReferenceImages({ query: searchQuery, limit: searchLimit });
+            if (homeReferenceEpoch !== referenceSubmissionEpochRef.current) return;
             setMessages(prev => [...prev, {
               id: `assistant-${Date.now()}`,
               role: "assistant",
@@ -25804,6 +25985,7 @@ function CanvasAssistantPanel({
               timestamp: new Date(),
               referenceOptions: result.images,
               referenceSearchQuery: searchQuery,
+              ...buildReferenceSearchState(searchLimit, result.images, 0, [], result.nextOffset),
               followUpPrompt: decision.followUp,
             }]);
             return;
@@ -25837,7 +26019,9 @@ function CanvasAssistantPanel({
                 : undefined,
               generationId,
             };
-            const result = await generatePlannedPromptImages(imagePayload, outputPlan, categoryPrompts, prepareAssistantBatchPlan(outputPlan, decision));
+            const result = await generatePlannedPromptImages(imagePayload, outputPlan, categoryPrompts,
+              prepareAssistantBatchPlan(outputPlan, decision), homeSubmission.signal, finishHomePreparation?.takeover);
+            if (!homeCurrent()) return;
             setMessages(prev => [
               ...prev,
               {
@@ -25864,7 +26048,7 @@ function CanvasAssistantPanel({
             ]);
             return;
           }
-          const textReply = decision.reply?.trim() && decision.reply.trim() !== submittedText.trim()
+          return decision.reply?.trim() && decision.reply.trim() !== submittedText.trim()
             ? decision.reply
             : (await callLLM({
                 module: "home-prompt-chat",
@@ -25872,6 +26056,14 @@ function CanvasAssistantPanel({
                 images: importedReferences,
                 messages: [{ role: "user", content: submittedText }],
               })).text;
+        };
+        try {
+          const textReply = await processHomePrompt().finally(() => {
+            finishHomePreparation?.();
+            window.removeEventListener("canvas-reference-search-reset", resetHomeSubmission);
+            if (assistantAbortRef.current === homeSubmission) assistantAbortRef.current = null;
+          });
+          if (textReply === undefined || !homeCurrent()) return;
           setMessages(prev => [
             ...prev,
             {
@@ -25883,11 +26075,11 @@ function CanvasAssistantPanel({
           ]);
         } catch (error) {
           const message = error instanceof Error ? error.message : "请稍后重试";
-          if (homeReferenceDecision && homeReferenceEpoch !== referenceSubmissionEpochRef.current) return;
+          if (!homeCurrent()) return;
           notifyAiFailure("首页提示词自动处理失败", message);
         } finally {
-          if (homeReferenceDecision && homeReferenceEpoch !== referenceSubmissionEpochRef.current) return;
-          if (homeReferenceDecision) referenceSubmitLockRef.current = false;
+          if (!homeCurrent()) return;
+          if (homeIsReferenceSearch) referenceSubmitLockRef.current = false;
           setComposerSegments([createAssistantTextSegment("")]);
           /**
            * 与画布侧 handleSubmit（:20903）对齐：本轮用掉的引用必须清账。
@@ -26148,7 +26340,8 @@ function CanvasAssistantPanel({
       if (explicitReferenceDecision) {
         setSubmittingKind("text");
         const searchQuery = explicitReferenceDecision.searchQuery?.trim() || rawSubmittedComposerPrompt;
-        const result = await searchReferenceImages({ query: searchQuery, limit: 10 });
+        const searchLimit = getReferenceSearchLimit(rawSubmittedComposerPrompt);
+        const result = await searchReferenceImages({ query: searchQuery, limit: searchLimit });
         if (referenceEpoch !== referenceSubmissionEpochRef.current || submissionSignal.aborted) return;
         setMessages(prev => [...prev, {
           id: `assistant-reference-${Date.now()}`,
@@ -26157,6 +26350,7 @@ function CanvasAssistantPanel({
           timestamp: new Date(),
           referenceOptions: result.images,
           referenceSearchQuery: searchQuery,
+          ...buildReferenceSearchState(searchLimit, result.images, 0, [], result.nextOffset),
           followUpPrompt: explicitReferenceDecision.followUp,
         }]);
         return;
@@ -26540,10 +26734,12 @@ function CanvasAssistantPanel({
 
       if (decision?.mode === "reference_search" && !hasAnnotationReferences) {
         const searchQuery = decision.searchQuery?.trim() || submittedText;
+        const searchLimit = getReferenceSearchLimit(rawSubmittedComposerPrompt);
         const result = await searchReferenceImages({
           query: searchQuery,
-          limit: 10,
+          limit: searchLimit,
         });
+        if (referenceEpoch !== referenceSubmissionEpochRef.current || submissionSignal.aborted) return;
         setMessages(prev => [
           ...prev,
           {
@@ -26555,6 +26751,7 @@ function CanvasAssistantPanel({
             timestamp: new Date(),
             referenceOptions: result.images,
             referenceSearchQuery: searchQuery,
+            ...buildReferenceSearchState(searchLimit, result.images, 0, [], result.nextOffset),
             followUpPrompt: `我已经记住你选中的「${searchQuery}」参考图了。接下来告诉我你最想保留的风格、构图、色彩或主体特征，我会继续判断是追问还是直接出图。`,
           },
         ]);
@@ -27544,6 +27741,23 @@ function CanvasAssistantPanel({
                       >
                         {!backup && (
                           <>
+                            {isReferenceSearchMessage(message) ? (
+                              <button
+                                type="button"
+                                className="h-7 inline-flex items-center gap-1 rounded-[var(--radius-md-design)] px-2 type-caption transition-opacity hover:opacity-80 disabled:opacity-50"
+                                style={{ background: "#111", color: "#fff" }}
+                                title="换一批参考图"
+                                aria-label="换一批参考图"
+                                disabled={refreshingReferenceMessageIds.includes(message.id)}
+                                onClick={event => {
+                                  event.stopPropagation();
+                                  void handleRefreshReferenceMessage(message);
+                                }}
+                              >
+                                <RefreshCw size={12} className={refreshingReferenceMessageIds.includes(message.id) ? "animate-spin" : undefined} />
+                                换一批
+                              </button>
+                            ) : (
                             <button
                               className="h-7 w-7 flex items-center justify-center rounded-[var(--radius-md-design)] transition-opacity hover:opacity-75 disabled:opacity-50"
                               style={{
@@ -27567,6 +27781,7 @@ function CanvasAssistantPanel({
                                 <Repeat2 size={13} />
                               )}
                             </button>
+                            )}
                             <button
                               className="h-7 w-7 flex items-center justify-center rounded-[var(--radius-md-design)] transition-opacity hover:opacity-75"
                               style={{ color: sub, background: "transparent" }}
@@ -30190,6 +30405,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       backgroundTaskInput,
       subTaskIds,
       throwOnFailure = false,
+      beforePending,
       inPlaceRepaintNodeId,
       localRepaint,
       run,
@@ -30234,6 +30450,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
        *    并且**必须自带 try/catch**。
        */
       throwOnFailure?: boolean;
+      /** 在最后一次异步读取完成后复查目标，并同步移交准备态。 */
+      beforePending?: () => boolean;
       run: (generationId: string) => Promise<GeneratedImagesResponse>;
     }) => {
       const latestSourceNode =
@@ -30319,6 +30537,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           : undefined,
         subTaskIds: subTaskIds?.length ? subTaskIds : undefined,
       };
+      if (beforePending && !beforePending()) return false;
       activeForegroundImageTaskIdsRef.current.add(generationId);
       dispatchImageGenerationTask({ ...payload, status: "pending" }, projectId);
       try {
@@ -34511,6 +34730,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 return node;
               const data = node.data as Record<string, unknown>;
               if (data.inPlaceRepainting !== true) return node;
+              if (data.generationId !== generationId) return node;
               return {
                 ...node,
                 data: {
@@ -34613,6 +34833,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               return node;
             const data = node.data as Record<string, unknown>;
             if (data.inPlaceRepainting !== true) return node;
+            if (data.generationId !== generationId) return node;
             const previousSrc =
               typeof data.localSrc === "string" ? data.localSrc : undefined;
             if (!image) {
@@ -37053,6 +37274,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     if (!dataTransferMayContainExternalDrop(e.dataTransfer)) return;
     e.preventDefault();
     e.stopPropagation();
+    // 站内参考图直接落入画布；不遮挡用户正在选择的落点。
+    if (Array.from(e.dataTransfer.types).includes(REFERENCE_IMAGE_DRAG_MIME)) return;
     dragCounterRef.current += 1;
     setIsDragOver(true);
   }, []);
@@ -37062,6 +37285,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = "copy";
+    if (Array.from(e.dataTransfer.types).includes(REFERENCE_IMAGE_DRAG_MIME)) return;
     const rect = containerRef.current?.getBoundingClientRect();
     if (rect) setDragPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
   }, []);
@@ -39400,11 +39624,13 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
    */
   /** 正在提交中的图片节点 id（同步锁，防连点；见 handleAssetEditSubmit 内注释） */
   const assetEditInFlightRef = useRef<Set<string>>(new Set());
+  const assetPreparationRef = useRef(new Map<string, AbortController>());
   const assetReferenceEpochRef = useRef(0);
   const assetReferenceInFlightRef = useRef<Set<string>>(new Set());
   useLayoutEffect(() => {
     const reset = () => {
       assetReferenceEpochRef.current++;
+      assetPreparationRef.current.forEach(controller => controller.abort());
       assetReferenceInFlightRef.current.forEach(id => assetEditInFlightRef.current.delete(id));
       assetReferenceInFlightRef.current.clear();
     };
@@ -39457,7 +39683,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           detail: { role: "user", content: payload.prompt, model: "auto" },
         }));
         try {
-          const result = await searchReferenceImages({ query: searchQuery, limit: 10 });
+          const searchLimit = getReferenceSearchLimit(payload.prompt);
+          const result = await searchReferenceImages({ query: searchQuery, limit: searchLimit });
           if (referenceEpoch !== assetReferenceEpochRef.current ||
               !nodesRef.current.some(node =>
                 node.id === target.nodeId && node.type === sourceNode.type &&
@@ -39470,6 +39697,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               content: `已找到 ${result.images.length} 张参考图，可以选用或拖入画布。`,
               referenceOptions: result.images,
               referenceSearchQuery: searchQuery,
+              ...buildReferenceSearchState(searchLimit, result.images, 0, [], result.nextOffset),
               followUpPrompt: referenceDecision.followUp,
               model: "auto",
             },
@@ -39527,12 +39755,47 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
        *    所以再加一把**同步**的进行中锁，在 finally / 早退处释放。
        */
       assetEditInFlightRef.current.add(target.nodeId);
-      const releaseInFlight = () =>
+      // 只预览，不登记 pending 任务。原图和新图使用同一次提交的输出计划，
+      // 不让通用助手的编辑关键词或上轮对话的批量张数决定本次是否覆盖原图。
+      const sourceSize = getCanvasNodeSize(sourceNode);
+      const generationId = `image-quick-edit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      let outputPlan: ReturnType<typeof planAssistantImageOutputs>;
+      try {
+        outputPlan = planAssistantImageOutputs({ prompt: payload.prompt, selectorCount: payload.count });
+        if (payload.region && assistantBatchRequirement(outputPlan)) {
+          throw new Error("选区编辑暂不支持整批方案分组，请取消选区后使用参考生成；本次未提交图片任务。");
+        }
+      } catch (error) {
         assetEditInFlightRef.current.delete(target.nodeId);
-      // 整图参考创作先完成严格规划；占位会触发恢复守护器，不能提前发布。
+        notifyAiFailure("局部重绘失败", error instanceof Error ? error.message : "方案要求无效");
+        return false;
+      }
+      const requestedCount = payload.region ? Math.max(1, Math.min(Number(payload.count) || 1, 4)) : outputPlan.count;
+      const separateOutput = !payload.region && (outputPlan.slots?.some(slot => slot.category || slot.variantIds?.length)
+        || /另(?:外|行)?(?:再)?(?:生成|画|出|做|创作|新建)|新建(?:一个)?(?:图片)?节点|不要覆盖原图|不在原图上修改|as a new image/i.test(
+          payload.prompt.replace(/(?:不要|不用|无需|别|不需要)\s*(?:再|另外|另行|另)?(?:生成|画|出|做|创作|新建)/g, "")
+        ));
+      const inPlaceRepaintNodeId = !separateOutput && requestedCount === 1 ? target.nodeId : undefined;
+      const originalImageSrc = getLatestAssetImageSource(target.nodeId);
+      const preparation = new AbortController();
+      assetPreparationRef.current.set(target.nodeId, preparation);
+      const stillCurrent = () => !preparation.signal.aborted && getLatestAssetImageSource(target.nodeId) === originalImageSrc;
+      const finishPreview = beginAssistantPreparation({
+        projectId, requestId: generationId, count: requestedCount, inPlaceRepaintNodeId,
+        size: { w: sourceSize.width, h: sourceSize.height },
+        placement: getDerivedImagePlacement(sourceNode, sourceSize.width, sourceSize.height),
+      }, preparation.signal, detail => {
+        window.dispatchEvent(new CustomEvent(ASSISTANT_PREPARATION_EVENT, { detail }));
+      });
+      const releaseInFlight = () => {
+        finishPreview();
+        if (assetPreparationRef.current.get(target.nodeId) !== preparation) return;
+        assetPreparationRef.current.delete(target.nodeId);
+        assetEditInFlightRef.current.delete(target.nodeId);
+      };
+      preparation.signal.addEventListener("abort", releaseInFlight, { once: true });
       if (!payload.region) {
         try {
-          const originalImageSrc = getLatestAssetImageSource(target.nodeId);
           const currentReferences = [
             { id: target.nodeId, title: target.title, src: originalImageSrc },
             ...payload.references.map(reference => ({ ...reference })),
@@ -39556,11 +39819,12 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             }
           }
           const naturalSize = await getImageNaturalSize(originalImageSrc);
+          if (!stillCurrent()) return false;
           const aspectLock = resolveEditAspectLock({
             sourceWidth: naturalSize?.width, sourceHeight: naturalSize?.height,
             prompt: payload.prompt, selectedRatio: payload.ratio,
           });
-          const { outputPlan, sizeDecision } = resolveAssistantConversationExecution({
+          const { sizeDecision } = resolveAssistantConversationExecution({
             prompt: payload.prompt, historyMessages: imageContext.historyMessages,
             selectorCount: payload.count, selectorRatio: payload.ratio,
             resolvedSelectorRatio: aspectLock.ratio,
@@ -39599,16 +39863,17 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 activeSkill: payload.skill, skillContext: buildSkillPromptContext(payload.skill),
                 userPrompt: contextualPrompt, imagePrompt: "",
               }) : contextualPrompt;
-          const generationId = `image-quick-edit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           const model = payload.model && payload.model !== AUTO_AI_MODEL.id ? payload.model : DEFAULT_IMAGE_AI_MODEL_ID;
-          const isSingleLocalEdit = !categories.length && shouldEditAssistantReferences({
-            prompt: payload.prompt, referenceCount: Math.max(2, submittedReferences.length),
-            count: outputPlan.count, isSameStyle: false,
-          });
-          if (isSingleLocalEdit) {
-            await runDerivedImageGeneration({
+          if (!stillCurrent()) return false;
+          if (inPlaceRepaintNodeId) {
+            return await runDerivedImageGeneration({
               sourceNode, prompt, generationId, model, style: payload.skill?.name || "快捷编辑结果",
-              nextW: width, nextH: height, resultCount: 1, inPlaceRepaintNodeId: target.nodeId,
+              beforePending: () => {
+                if (!stillCurrent()) return false;
+                finishPreview();
+                return true;
+              },
+              nextW: width, nextH: height, resultCount: 1, inPlaceRepaintNodeId,
               backgroundTaskInput: {
                 capability: "image_edit", operation: "edit", imageSrc: originalImageSrc,
                 prompt, model, images: submittedReferences.slice(1), skillId: payload.skill?.id,
@@ -39621,7 +39886,6 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 targetWidth: width, targetHeight: height,
               }),
             });
-            return true;
           }
           await generatePlannedPromptImages({
             projectId, generationId, prompt,
@@ -39631,7 +39895,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             referencesEnabled: true, referencedAssets: submittedReferences, skillId: payload.skill?.id,
             placement: getDerivedImagePlacement(sourceNode, width, height),
             displaySize: { w: width, h: height }, titleBase: payload.skill?.name || "快捷编辑结果",
-          }, outputPlan, categoryPrompts, batchPlan);
+          }, outputPlan, categoryPrompts, batchPlan, preparation.signal, finishPreview.takeover);
         } catch (error) {
           notifyAiFailure("快捷编辑失败", error instanceof Error ? error.message : "请稍后重试");
           return false;
@@ -39649,7 +39913,6 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         notifyAiFailure("局部重绘未提交", error instanceof Error ? error.message : "无法读取待编辑图片");
         return false;
       }
-      const sourceSize = getCanvasNodeSize(sourceNode);
       /*
        * 节点框与主助手面板共用的取值口径：
        *   · 画幅：用户显式选择优先；"auto" 时回落 Skill 首选比例，
@@ -39696,25 +39959,12 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           return;
         }
       }
-      try {
-        const regionPlan = planAssistantImageOutputs({ prompt: payload.prompt, selectorCount: payload.count });
-        if (assistantBatchRequirement(regionPlan)) throw new Error("选区编辑暂不支持整批方案分组，请取消选区后使用参考生成；本次未提交图片任务。");
-      } catch (error) {
-        notifyAiFailure("局部重绘失败", error instanceof Error ? error.message : "方案要求无效");
-        releaseInFlight();
-        return false;
-      }
       const skill = payload.skill || null;
       const skillRatio = getSkillPreferredRatio(skill, "");
       const selectedRatio =
         payload.ratio && payload.ratio !== "auto"
           ? payload.ratio
           : skillRatio || inferImageRatio(sourceSize.width, sourceSize.height);
-      const requestedCount = Math.max(
-        1,
-        Math.min(Number(payload.count) || 1, 4)
-      );
-      const generationId = `image-quick-edit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const finalPrompt = [
         VIEWPOINT_LOCK_PROMPT_ZH,
         buildRegionEditPromptPrefix(regionRect),
@@ -39725,21 +39975,6 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
       ].join("\n");
       const placeholderPrompt = finalPrompt;
       const sourceBackgroundSrc = latestImageSrc;
-      /**
-       * 是否走「就地局部重绘」（2026-09-21）。
-       *
-       * 需求：单张图片的局部重绘，修改直接落在**原图上**，效果不理想可一键撤销。
-       *
-       * ⚠️ 只在**单张**时启用：多张是一次请求出多个候选，本质上没有「哪一张该
-       *    覆盖原图」的答案 —— 硬塞三个结果进同一个节点只会互相覆盖。
-       *    多张维持原行为（在原图旁并排落新节点）。
-       *
-       * ⚠️ 这个判断必须**只有一个出口**（就是这里）。入口侧（悬浮提示词面板 /
-       *    双击快捷编辑）只负责把指令送进来，不允许各自判断要不要就地 ——
-       *    那样两条入口很快会漂移成两种行为，而且都零报错。
-       */
-      const inPlaceRepaintNodeId =
-        requestedCount === 1 ? target.nodeId : undefined;
       const placeholderPayload: ImageGeneratorPayload = {
         projectId,
         prompt: placeholderPrompt,
@@ -39812,6 +40047,11 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               }
             : undefined,
       };
+      if (!stillCurrent()) {
+        releaseInFlight();
+        return false;
+      }
+      finishPreview();
       dispatchImageGenerationTask(
         { ...placeholderPayload, status: "pending" },
         projectId
@@ -41851,15 +42091,11 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           className="absolute inset-0 pointer-events-none"
           style={{ zIndex: 9000 }}
         >
-          {/* 半透明覆盖背景 */}
+          {/* 保持画布可见，仅中心落区提示拖入。 */}
           <div
+            data-testid="canvas-drop-background"
             className="absolute inset-0"
-            style={{
-              background: isDark
-                ? "#161616"
-                : "#161616",
-              backdropFilter: "blur(2px)",
-            }}
+            style={{ background: "transparent" }}
           />
           {/* 虯线矩形指引区域 */}
           <div
@@ -41870,11 +42106,11 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               transform: "translate(-50%, -50%)",
               width: "min(480px, 60vw)",
               height: "min(320px, 40vh)",
-              border: `2.5px dashed ${isDark ? "rgba(22,22,22,0.80)" : "rgba(22,22,22,0.75)"}`,
+              border: `2.5px dashed ${isDark ? "rgba(245,246,248,0.65)" : "rgba(22,22,22,0.55)"}`,
               borderRadius: "var(--radius-lg-design, 12px)",
               background: isDark
-                ? "rgba(22,22,22,0.08)"
-                : "rgba(22,22,22,0.06)",
+                ? "rgba(22,22,22,0.90)"
+                : "rgba(255,255,255,0.90)",
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
@@ -41908,7 +42144,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               style={{
                 textAlign: "center",
                 color: isDark
-                  ? "#161616"
+                  ? "#f5f6f8"
                   : "#161616",
                 fontSize: 16,
                 fontWeight: 700,
@@ -41921,8 +42157,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
               style={{
                 textAlign: "center",
                 color: isDark
-                  ? "#777472"
-                  : "#161616",
+                  ? "#c6c4c2"
+                  : "#56524f",
                 fontSize: 13,
                 fontWeight: 400,
               }}
@@ -42388,7 +42624,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             isDark={isDark}
             canvasRightInset={isAssistantCollapsed ? 112 : assistantPanelWidth}
             anchor={attachedNodeComposerAnchor}
-            busyState={getAssetBusyState(selectedImageNode.data)}
+            busyState={getAssetBusyState(displayNodes.find(node => node.id === selectedImageNode.id)?.data)}
             onSubmit={payload => {
               void handleNodeComposerSubmit(selectedImageNode.id, payload);
             }}
@@ -42937,7 +43173,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           isDark={isDark}
           canvasRightInset={isAssistantCollapsed ? 112 : assistantPanelWidth}
           busyState={getAssetBusyState(
-            nodes.find(n => n.id === editAsset.nodeId)?.data
+            displayNodes.find(n => n.id === editAsset.nodeId)?.data
           )}
           onSubmit={payload => {
             void handleAssetEditSubmit(payload);

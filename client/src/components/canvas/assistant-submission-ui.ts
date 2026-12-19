@@ -2,7 +2,7 @@ import type { Node } from "@xyflow/react";
 import { parsePromptSizeIntent, resolveOutputSizeFromPromptAndSelector } from "@shared/prompt-size-intent";
 import type { AssistantHistoryMessage } from "@/lib/ai-intent";
 import { resolveImageRatio } from "@shared/image-ratios";
-import { inferCreativeIntentDecision, getExplicitReferenceSearchDecision, detectVisualSpecInput } from "@/lib/ai-intent";
+import { looksLikeImagePreview, getExplicitReferenceSearchDecision, detectVisualSpecInput } from "@/lib/ai-intent";
 import { planAssistantImageOutputs, requestedImageCategories } from "@/lib/assistant-image-request";
 
 // 只补分组句里省略的名词，数量校验仍复用真实执行规划器。
@@ -77,13 +77,14 @@ export function resolveAssistantPreparation(input: {
 }): AssistantPreparation | null {
   if (getExplicitReferenceSearchDecision(input.prompt)) return null;
   if (!input.explicitImage && !input.allowLocalIntent) return null;
-  let outputs: ReturnType<typeof planAssistantPreparationOutputs>;
+  let execution: ReturnType<typeof resolveAssistantConversationExecution>;
   try {
-    outputs = resolveAssistantConversationExecution(input).outputPlan;
+    execution = resolveAssistantConversationExecution(input);
   } catch {
     // 正式提交路径负责报错；这里不制造一个错误张数的预览。
     return null;
   }
+  const { outputPlan: outputs, sizeDecision: size } = execution;
   const intentPrompt = outputs.totalVariants
     ? input.prompt.split(/分(?:成|为)?|拆(?:成|为)?/)[0]
       .replace(/^(?:请)?(?:根据|参照|参考|基于)[^，,。.!！?？\n]{1,80}[，,]\s*/, "")
@@ -92,10 +93,8 @@ export function resolveAssistantPreparation(input: {
     : input.prompt;
   // 使用已有解析器的本地回落判定，不调用异步路由或大模型。
   const localImage = detectVisualSpecInput(input.prompt)
-    || inferCreativeIntentDecision("请选择图片模型", intentPrompt).mode === "image"
-    || Boolean(input.historyMessages?.some(message => message.role === "user") && outputs.count > 0);
+    || looksLikeImagePreview(intentPrompt, input.historyMessages?.some(message => message.role === "user"));
   if (!input.explicitImage && !localImage) return null;
-  const size = resolveAssistantConversationExecution(input).sizeDecision;
   const displaySize = input.displaySizeForRatio(size.ratio);
   // 精确像素可能不是白名单比例，展示仍须保持它的真实形状。
   const scale = size.width && size.height ? Math.max(displaySize.w, displaySize.h) / Math.max(size.width, size.height) : 0;
@@ -114,6 +113,8 @@ export type AssistantPreparation = {
   requestId: string;
   size: { w: number; h: number };
   count?: number;
+  placement?: { x: number; y: number };
+  inPlaceRepaintNodeId?: string;
 };
 
 export type AssistantPreparationEvent = AssistantPreparation & {
@@ -167,16 +168,19 @@ export function updateAssistantPreparationNodes(
   }
   const remaining = nodes.filter(node => !owns(node));
   if (!event.active) return remaining;
+  const origin = event.placement ?? { x: center.x - event.size.w / 2, y: center.y - event.size.h / 2 };
   return [...remaining, ...Array.from({ length: event.count ?? 1 }, (_, index) => ({
     id: index === 0 ? id : `${id}-${index}`,
     type: "asset",
-    position: { x: center.x - event.size.w / 2 + index * (event.size.w + 20), y: center.y - event.size.h / 2 },
+    position: { x: origin.x + index * (event.size.w + 20), y: origin.y },
+    zIndex: 10000,
     style: { width: event.size.w, height: event.size.h },
     selectable: false,
     draggable: false,
     connectable: false,
     data: {
       assistantPreparation: true,
+      inPlaceRepaintNodeId: event.inPlaceRepaintNodeId,
       assistantPreparationProjectId: event.projectId,
       assistantPreparationRequestId: event.requestId,
       assistantPreparationIndex: index,
@@ -192,7 +196,14 @@ export function updateAssistantPreparationNodes(
 // 单次派生渲染中替换，不把预览标记或提前任务写入真实 nodes。
 export function mergeAssistantPreparationNodes(actual: Node[], previews: Node[], projectId: string): Node[] {
   const visible = previews.filter(node => node.data.assistantPreparationProjectId === projectId);
-  return [...actual, ...visible.filter(preview => !actual.some(node =>
+  // 编辑预览只装饰原节点；绝不把它当新图插入，也不修改持久化数据。
+  const targets = new Set(visible.map(node => node.data.inPlaceRepaintNodeId).filter(Boolean));
+  const displayed = targets.size === 0 ? actual : actual.map(node => {
+    if (node.type !== "asset" || !targets.has(node.id) || node.data.isGeneratingImage) return node;
+    return { ...node, data: { ...node.data, isGeneratingImage: true, inPlaceRepainting: true,
+      sourceBackgroundSrc: node.data.localSrc, processingTitle: "AI 局部重绘中", processingSubtitle: "正在理解修改要求" } };
+  });
+  return [...displayed, ...visible.filter(preview => !preview.data.inPlaceRepaintNodeId && !actual.some(node =>
     preview.data.assistantPreparationGenerationId !== undefined
     && preview.data.assistantPreparationGenerationId === node.data.generationId
     && preview.data.assistantPreparationGenerationIndex === node.data.generationIndex

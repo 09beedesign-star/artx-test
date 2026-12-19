@@ -1,7 +1,27 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import ts from "typescript";
+import { isInternalCanvasDrag } from "../../lib/canvas-layers";
+
+function productionFunction(name: string, context: Record<string, unknown>) {
+  const ast = ts.createSourceFile("InfiniteCanvas.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const matches: ts.Node[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === name && node.initializer && ts.isCallExpression(node.initializer)) {
+      matches.push(node.initializer.arguments[0]);
+    }
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) matches.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  expect(matches, `生产函数 ${name} 必须唯一`).toHaveLength(1);
+  const node = matches[0];
+  const body = ts.isFunctionDeclaration(node) ? `${node.getText(ast)}; return ${name};` : `return (${node.getText(ast)});`;
+  const compiled = ts.transpileModule(body, { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText;
+  return new Function(...Object.keys(context), compiled)(...Object.values(context));
+}
 
 /**
  * 事故（2026-09-20，用户截图）：把图片拖进主提示词输入框，图正常变成引用标签，
@@ -42,6 +62,72 @@ function sliceFunction(anchor: string, maxLength = 2600) {
     .search(/\n  const \w+ = useCallback|\n  const \w+ = use|\nfunction /);
   return nextDecl === -1 ? rough : rough.slice(0, anchor.length + nextDecl);
 }
+
+describe("参考图拖入：指引与接收分离", () => {
+  const referenceMime = "application/x-artx-reference-image";
+  function harness(types: string[]) {
+    const setIsDragOver = vi.fn();
+    const setDragPos = vi.fn();
+    const context = {
+      isInternalCanvasDrag, REFERENCE_IMAGE_DRAG_MIME: referenceMime,
+      dragCounterRef: { current: 0 }, setIsDragOver, setDragPos,
+      containerRef: { current: { getBoundingClientRect: () => ({ left: 0, top: 0 }) } },
+    };
+    const mayDrop = productionFunction("dataTransferMayContainExternalDrop", context);
+    const event = {
+      dataTransfer: { types, items: [], files: [], dropEffect: "none" },
+      preventDefault: vi.fn(), stopPropagation: vi.fn(), clientX: 240, clientY: 180,
+    };
+    const deps = { ...context, dataTransferMayContainExternalDrop: mayDrop };
+    return { event, mayDrop, setIsDragOver, setDragPos, deps };
+  }
+  it("参考图仍能进入drop链，但悬停不显示全幅指引或跟随圆点", () => {
+    const h = harness([referenceMime, "text/uri-list", "text/html"]);
+    expect(h.mayDrop(h.event.dataTransfer)).toBe(true);
+    productionFunction("handleCanvasDragEnter", h.deps)(h.event);
+    productionFunction("handleCanvasDragOver", h.deps)(h.event);
+    expect(h.event.preventDefault).toHaveBeenCalledTimes(2);
+    expect(h.event.dataTransfer.dropEffect).toBe("copy");
+    expect(h.setIsDragOver).not.toHaveBeenCalled();
+    expect(h.setDragPos).not.toHaveBeenCalled();
+  });
+  it.each([["Files"], ["text/uri-list", "text/html"]])("外部文件/网页仍有拖入指引：%j", (...types) => {
+    const h = harness(types);
+    productionFunction("handleCanvasDragEnter", h.deps)(h.event);
+    productionFunction("handleCanvasDragOver", h.deps)(h.event);
+    expect(h.setIsDragOver).toHaveBeenCalledWith(true);
+    expect(h.setDragPos).toHaveBeenCalledWith({ x: 240, y: 180 });
+  });
+  it("外部拖入层保持透明，不再整幅压黑或模糊画布", () => {
+    const ast = ts.createSourceFile("InfiniteCanvas.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const backgrounds: ts.JsxSelfClosingElement[] = [];
+    const visit = (node: ts.Node) => {
+      if (ts.isJsxSelfClosingElement(node) && node.attributes.properties.some(prop =>
+        ts.isJsxAttribute(prop) && prop.name.getText(ast) === "data-testid" && prop.initializer?.getText(ast) === '"canvas-drop-background"'
+      )) backgrounds.push(node);
+      ts.forEachChild(node, visit);
+    };
+    visit(ast);
+    expect(backgrounds, "必须定位到真正的全幅背景，不能被其他卡片样式顶替").toHaveLength(1);
+    const style = backgrounds[0].attributes.properties.find(prop => ts.isJsxAttribute(prop) && prop.name.getText(ast) === "style") as ts.JsxAttribute;
+    const expression = (style.initializer as ts.JsxExpression).expression!;
+    const compiled = ts.transpileModule(`return (${expression.getText(ast)});`, { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText;
+    for (const isDark of [true, false]) {
+      const value = new Function("isDark", compiled)(isDark);
+      expect(value.background).toBe("transparent");
+      expect(value.backdropFilter ?? "none").toBe("none");
+    }
+  });
+  it("气泡拖拽写专用标记同时保留标准图片载荷", () => {
+    const setData = vi.fn();
+    productionFunction("handleReferenceOptionDragStart", { REFERENCE_IMAGE_DRAG_MIME: referenceMime })(
+      { dataTransfer: { setData } }, { id: "ref-1", src: "https://example.test/ref.png", title: "参考图" }
+    );
+    expect(setData).toHaveBeenCalledWith(referenceMime, "ref-1");
+    expect(setData).toHaveBeenCalledWith("text/uri-list", "https://example.test/ref.png");
+    expect(setData).toHaveBeenCalledWith("text/html", expect.stringContaining("<img"));
+  });
+});
 
 describe("画布拖拽指引：松手后必须复位", () => {
   it("① 必须有一个独立的复位函数，三处状态一个都不能漏", () => {

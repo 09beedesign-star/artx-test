@@ -3,8 +3,10 @@ import ts from "typescript";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getExplicitReferenceSearchDecision } from "@/lib/ai-intent";
-import { assistantBatchRequirement, buildAssistantTextBoundary } from "@/lib/assistant-image-request";
-import { planAssistantPreparationOutputs } from "./assistant-submission-ui";
+import { assistantBatchRequirement, buildAssistantTextBoundary, buildAssistantImagePrompt, resolveAssistantImageContext, requestedImageCategories, prepareAssistantBatchPlan, prepareAssistantCategoryPrompts, shouldEditAssistantReferences } from "@/lib/assistant-image-request";
+import { planAssistantPreparationOutputs, resolveAssistantConversationExecution, buildAssistantVisualRequirementContext, beginAssistantPreparation, ASSISTANT_PREPARATION_EVENT, updateAssistantPreparationNodes, mergeAssistantPreparationNodes, type AssistantPreparationEvent } from "./assistant-submission-ui";
+import { resolveEditAspectLock } from "@shared/edit-aspect-lock";
+import type { Node } from "@xyflow/react";
 import { VIEWPOINT_LOCK_PROMPT_ZH } from "@shared/viewpoint-lock";
 import { buildRegionEditPromptPrefix, createLassoRegion, isUsableRegionSelection, type RegionSelection } from "./region-select-mask";
 
@@ -76,9 +78,25 @@ function harness(options: { foreground?: boolean; visibleSource?: string; submit
     callLLM: vi.fn(), searchReferenceImages: vi.fn(), routeCreativeIntent: vi.fn(),
     planSkillImageReferences: vi.fn(), generatePlannedPromptImages: vi.fn(), generateAiImages: vi.fn(),
   };
+  let previews: Node[] = [];
+  const validation = ast.statements.filter((node): node is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(node) && node.name?.text === "requireValidatedImageReferences");
+  expect(validation).toHaveLength(1);
   let result: Awaited<ReturnType<DerivedInput["run"]>> | undefined;
   const context = {
     ...modelApis, editAsset: target, projectId: "region-behavior-project",
+    resolveAssistantImageContext, buildAssistantImagePrompt, prepareAssistantBatchPlan, prepareAssistantCategoryPrompts,
+    resolveAssistantConversationExecution, requestedImageCategories, buildAssistantVisualRequirementContext,
+    shouldEditAssistantReferences, resolveEditAspectLock, beginAssistantPreparation, ASSISTANT_PREPARATION_EVENT,
+    requireValidatedImageReferences: evaluate(`${validation[0].getText(ast)}; return requireValidatedImageReferences;`, {}),
+    getLatestAssetImageSource: vi.fn((_id: string) => LATEST_SOURCE as string),
+    assetPreparationRef: { current: new Map<string, AbortController>() },
+    getImageNaturalSize: vi.fn(async () => ({ width: 800, height: 600 })),
+    assistantConversationSnapshotRef: { current: { projectId: "region-behavior-project", messages: [] as unknown[] } },
+    AUTO_AI_MODEL: { id: "auto" }, DEFAULT_TEXT_MODEL: "mock-text",
+    window: { dispatchEvent(event: CustomEvent<AssistantPreparationEvent>) {
+      if (event.type === ASSISTANT_PREPARATION_EVENT) previews = updateAssistantPreparationNodes(previews, event.detail, "region-behavior-project", { x: 0, y: 0 });
+    } },
     requireAiAccess: vi.fn(() => true),
     nodesRef: { current: [{ id: target.nodeId, type: "asset", data: { localSrc: LATEST_SOURCE }, position: { x: 20, y: 40 } }] },
     assetReferenceEpochRef: { current: 0 }, assetEditInFlightRef: { current: new Set<string>() },
@@ -97,8 +115,9 @@ function harness(options: { foreground?: boolean; visibleSource?: string; submit
       if (options.foreground || !input.backgroundTaskInput) result = await input.run();
     }),
   };
-  const submit = evaluate(`return (${options.submitText ?? submitSource});`, context) as (input: ReturnType<typeof payload>) => Promise<unknown>;
-  return { context, modelApis, submit, get result() { return result; } };
+  const submit = evaluate(`return (${options.submitText ?? submitSource});`, context) as (input: Omit<ReturnType<typeof payload>, "region"> & { region?: RegionSelection | null }) => Promise<unknown>;
+  const display = () => mergeAssistantPreparationNodes(context.nodesRef.current, previews, context.projectId);
+  return { context, modelApis, submit, display, get result() { return result; } };
 }
 
 function expectRegionInput(input: unknown, imageSrc = LATEST_SOURCE) {
@@ -159,6 +178,73 @@ function expectZeroApi(h: ReturnType<typeof harness>) {
   expect(h.context.runDerivedImageGeneration).not.toHaveBeenCalled();
   expect(h.context.assetEditInFlightRef.current.size).toBe(0);
 }
+
+describe("悬浮编辑：实际提交和画布展示", () => {
+  const decision = { mode: "image", modelImagePromptValidated: true };
+  it.each(["天空调暖一点", "海报上的猫变成橘色", "对比度降低一点", "再亮一点", "不要新建节点，把天空调暖一点"])("单图不靠关键词，且不沿用旧对话的批量张数：%s", async prompt => {
+    const h = harness();
+    h.context.assistantConversationSnapshotRef.current.messages.push({ role: "user", content: "生成三张海报", contextImages: [{ src: LATEST_SOURCE }] });
+    h.modelApis.routeCreativeIntent.mockResolvedValue(decision);
+    await h.submit({ ...payload(), region: null, prompt });
+    expect(h.context.notifyAiFailure).not.toHaveBeenCalled();
+    expect(h.modelApis.generatePlannedPromptImages).not.toHaveBeenCalled();
+    expect(h.context.runDerivedImageGeneration).toHaveBeenCalledWith(expect.objectContaining({
+      inPlaceRepaintNodeId: target.nodeId, resultCount: 1,
+      backgroundTaskInput: expect.objectContaining({ capability: "image_edit", imageSrc: LATEST_SOURCE, prompt: expect.stringContaining(prompt) }),
+    }));
+  });
+  it.each([null, lasso])("读图期间替换或删除目标，旧编辑不能再派发", async region => {
+    const h = harness();
+    h.modelApis.routeCreativeIntent.mockResolvedValue(decision);
+    const pending = h.submit({ ...payload(), region, prompt: "天空调暖一点" });
+    h.context.getLatestAssetImageSource.mockReturnValue(region ? "" : "changed.png");
+    await pending;
+    expect(h.context.runDerivedImageGeneration).not.toHaveBeenCalled();
+    expect(h.context.dispatchImageGenerationTask).not.toHaveBeenCalled();
+    expect(h.display()).toEqual(h.context.nodesRef.current);
+    expect(h.context.assetEditInFlightRef.current.size).toBe(0);
+  });
+  it("撤销准备立即清除预览，旧回调不能释放新提交的锁", async () => {
+    const h = harness();
+    h.modelApis.routeCreativeIntent.mockResolvedValue(decision);
+    const pending = h.submit({ ...payload(), region: null, prompt: "天空调暖一点" });
+    h.context.assetPreparationRef.current.get(target.nodeId)!.abort();
+    expect(h.display()).toEqual(h.context.nodesRef.current);
+    expect(h.context.assetEditInFlightRef.current.size).toBe(0);
+    h.context.assetEditInFlightRef.current.add(target.nodeId);
+    await pending;
+    expect(h.context.assetEditInFlightRef.current.has(target.nodeId)).toBe(true);
+    expect(h.modelApis.routeCreativeIntent).not.toHaveBeenCalled();
+    expect(h.context.runDerivedImageGeneration).not.toHaveBeenCalled();
+  });
+  it.each([null, lasso])("原图在第一次异步读取前就忙碌，准备失败清除展示且不派发任务", async region => {
+    const h = harness();
+    h.modelApis.routeCreativeIntent.mockRejectedValue(new Error("规划失败"));
+    h.context.createRegionSelectMask.mockRejectedValue(new Error("蒙版失败"));
+    const pending = h.submit({ ...payload(), region, prompt: "天空调暖一点" });
+    const during = h.display();
+    await pending;
+    expect(during).toHaveLength(1);
+    expect(during[0]).toMatchObject({ id: target.nodeId, data: { inPlaceRepainting: true, isGeneratingImage: true, localSrc: LATEST_SOURCE } });
+    expect(h.display()).toEqual(h.context.nodesRef.current);
+    expect(h.display()[0].data.isGeneratingImage).toBeUndefined();
+    expect(h.context.runDerivedImageGeneration).not.toHaveBeenCalled();
+    expect(h.context.dispatchImageGenerationTask).not.toHaveBeenCalled();
+  });
+  it.each([[2, "生成两张海报"], [1, "保留原图，另外生成一张海报"]] as const)("新图 %i：立即展示，验证后才交给真实任务", async (count, prompt) => {
+    const h = harness();
+    h.modelApis.routeCreativeIntent.mockResolvedValue(decision);
+    const pending = h.submit({ ...payload(count), region: null, prompt });
+    const during = h.display();
+    expect(h.modelApis.generatePlannedPromptImages).not.toHaveBeenCalled();
+    await pending;
+    expect(during).toHaveLength(count + 1);
+    expect(during[0]).toEqual(h.context.nodesRef.current[0]);
+    expect(h.context.runDerivedImageGeneration).not.toHaveBeenCalled();
+    expect(h.modelApis.generatePlannedPromptImages).toHaveBeenCalledOnce();
+    expect(h.display()).toHaveLength(1);
+  });
+});
 
 describe("套索提交：执行完整真实生产闭包", () => {
   it("单图后台出口：占位及真实 backgroundTaskInput 保留蒙版与原图，容器不额外直调模型", async () => {

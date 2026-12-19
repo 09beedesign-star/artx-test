@@ -36,6 +36,14 @@ beforeEach(() => {
   mockLLMText();
 });
 
+describe("带数量的明确索图", () => {
+  it.each(["给我3张天空图片", "发我十一张天空参考图", "给我二十张天空图片", "请给我三十张天空图片", "找十一张天空参考图"])("%s 保持搜索短路", async prompt => {
+    expect(getExplicitReferenceSearchDecision(prompt)?.mode).toBe("reference_search");
+    expect((await route(prompt, { allowReferenceSearch: true })).mode).toBe("reference_search");
+    expect(callLLM).not.toHaveBeenCalled();
+  });
+});
+
 describe("普通提问不得被误判为生图", () => {
   /**
    * 这 9 句在修复前**全部**被判成 image。

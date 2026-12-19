@@ -16,6 +16,9 @@ import type { Node } from "@xyflow/react";
  */
 export const LAYER_ROW_DRAG_MIME = "application/x-artx-layer-row";
 
+/** 参考图仍由图片 drop 接收，只豁免画布全幅拖入指引。 */
+export const REFERENCE_IMAGE_DRAG_MIME = "application/x-artx-reference-image";
+
 /** 画布是否应把这次拖拽当成「外部拖入」（图片/文件/链接）。 */
 export function isInternalCanvasDrag(types: readonly string[]): boolean {
   return types.includes(LAYER_ROW_DRAG_MIME) || types.includes("application/x-artx-composer-token");

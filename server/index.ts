@@ -2206,7 +2206,10 @@ async function startServer() {
     try {
       const query = typeof req.body?.query === "string" ? req.body.query : "";
       const limit = typeof req.body?.limit === "number" ? req.body.limit : 10;
-      const result = await searchReferenceImages(query, limit);
+      const offset = typeof req.body?.offset === "number" ? req.body.offset : 0;
+      const excludeSrcs = Array.isArray(req.body?.excludeSrcs)
+        ? req.body.excludeSrcs.filter((src: unknown): src is string => typeof src === "string") : [];
+      const result = await searchReferenceImages(query, limit, { offset, excludeSrcs });
       res.json(result);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Reference search failed";

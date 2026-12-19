@@ -49,6 +49,21 @@ afterEach(() => {
 });
 
 describe("searchReferenceImages 行为", () => {
+  it("透传分页、排除列表、作品页和真实数量元数据，不把不足结果标成满数", async () => {
+    const image = { ...referenceImage("https://images.example.test/new.jpg"), sourceUrl: "https://www.behance.net/gallery/123/design" };
+    const metadata = { requestedLimit: 17, returnedCount: 1, partial: true, nextOffset: 43 };
+    respondWith({ images: [image], ...metadata });
+    const excludeSrcs = ["https://images.example.test/old.jpg"];
+    await expect(searchReferenceImages({ query: "海报", limit: 17.9, offset: 23.8, excludeSrcs })).resolves.toEqual({ images: [image], ...metadata });
+    expect(JSON.parse(fetchMock.mock.calls[0][1]!.body as string)).toEqual({ query: "海报", limit: 17, offset: 23, excludeSrcs });
+  });
+
+  it.each([[0, 1], [-3, 1], [90, 30], [NaN, 10], [Infinity, 10]])("客户端独立规范化数量 %s 为 %s", async (limit, expected) => {
+    respondWith({ images: [referenceImage("https://images.example.test/new.jpg")] });
+    await searchReferenceImages({ query: "设计", limit });
+    expect(JSON.parse(fetchMock.mock.calls[0][1]!.body as string).limit).toBe(expected);
+  });
+
   it("将图片代理相对 URL 转为 API 域名下的绝对 URL，并透传认证及搜索参数", async () => {
     const image = {
       ...referenceImage("/api/images/proxy?url=https%3A%2F%2Fimages.example.test%2Fphoto.jpg"),

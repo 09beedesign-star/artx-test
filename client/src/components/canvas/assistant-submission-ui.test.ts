@@ -211,6 +211,15 @@ describe("助手即时预览业务行为", () => {
   it.each(["你好", "解释一下图片生成的原理", "生成图片如何收费？", "不要生成图片", "搜索天空参考图", "给我解释天空图片", "根据这张参考图片，不要生成9个方案，分三张图每张三个方案", "解释生成9个方案分三张图每张三个方案如何收费"])("auto 对纯聊天/搜索/否定不建预览：%s", prompt => {
     expect(resolveAssistantPreparation({ ...preparationInput, prompt })).toBeNull();
   });
+  it.each(["一只橘猫坐在窗台上，窗外是蓝色海湾，暖色阳光，水彩插画风格", "一只戴礼帽的橘猫", "生成一张海报，背景是蓝色，标题为春天", "画一幅雪山，日出，电影感", "根据参考图，做一张红色海报", "A cat by the window, watercolor illustration"])("Auto 提交画面描述先预览，不等待规划：%s", prompt => {
+    expect(resolveAssistantPreparation({ ...preparationInput, selectorCount: 1, prompt })?.count).toBe(1);
+  });
+  it.each(["帮我写一段水彩插画的提示词", "解释一下这张海报，是什么风格？", "这张插画，怎么画出来", "不要生成图片，只分析这张海报", "请帮我搜一些海报参考图", "一个星期有几天"])("Auto 视觉相关咨询不占位：%s", prompt => {
+    expect(resolveAssistantPreparation({ ...preparationInput, prompt })).toBeNull();
+  });
+  it.each(["解释一下这张海报", "不要生成图片，只分析这张海报", "你好"])("Auto 不把历史出图要求强加给当前聊天：%s", prompt => {
+    expect(resolveAssistantPreparation({ ...preparationInput, prompt, historyMessages: [{ role: "user", content: "画一张海报" }] })).toBeNull();
+  });
   it("手动文字模式不借明确图句预建，非法分组不猜张数", () => {
     expect(resolveAssistantPreparation({ ...preparationInput, allowLocalIntent: false })).toBeNull();
     expect(resolveAssistantPreparation({ ...preparationInput, prompt: "生成9个方案分成2张图每张三个方案" })).toBeNull();

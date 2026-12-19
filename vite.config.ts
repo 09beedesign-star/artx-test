@@ -1323,7 +1323,10 @@ const plugins = [
   vitePluginJsonApi("artx-reference-search-api", "/api/references/search", async (payload) => {
     const query = typeof (payload as { query?: unknown })?.query === "string" ? (payload as { query: string }).query : "";
     const limit = typeof (payload as { limit?: unknown })?.limit === "number" ? (payload as { limit: number }).limit : 10;
-    return searchReferenceImages(query, limit);
+    const offset = typeof (payload as { offset?: unknown })?.offset === "number" ? (payload as { offset: number }).offset : 0;
+    const excluded = (payload as { excludeSrcs?: unknown })?.excludeSrcs;
+    const excludeSrcs = Array.isArray(excluded) ? excluded.filter((src): src is string => typeof src === "string") : [];
+    return searchReferenceImages(query, limit, { offset, excludeSrcs });
   }, "Reference search failed"),
   vitePluginGithubPagesSpaFallback(),
   vitePluginDeploymentMetadata(),

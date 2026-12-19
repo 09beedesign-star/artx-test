@@ -90,7 +90,8 @@ function sourceBlock(startMarker: string, endMarker: string, source = canvas) {
 const assistantInputMarker = "const conversationExecution =";
 const assistantMarker = "const { outputPlan, sizeDecision: promptSizeDecision } =";
 const skillMarker = "const { outputPlan: skillOutputPlan, sizeDecision: promptSizeDecision } =";
-const quickEditMarker = "const { outputPlan, sizeDecision } =";
+const quickEditMarker = "const { sizeDecision } =";
+const quickPlanMarker = "let outputPlan: ReturnType<typeof planAssistantImageOutputs>;";
 const bottomMarker = "const bottomOutputPlan =";
 const assistantEnd = "const taskExpectedCount = payload.count || 1;";
 const quickEditEnd = '} catch (error) {\n          notifyAiFailure("快捷编辑失败"';
@@ -162,7 +163,7 @@ function assertQuickEditBatch(source: string) {
   const router = sourceBlock(": await routeCreativeIntent({", "});", block);
   expect(router).toContain("batchRequirement: assistantBatchRequirement(outputPlan),");
   expect(block).toContain("const batchPlan = prepareAssistantBatchPlan(outputPlan, decision);");
-  expect(block).toContain("}, outputPlan, categoryPrompts, batchPlan);");
+  expect(block).toContain("}, outputPlan, categoryPrompts, batchPlan, preparation.signal, finishPreview.takeover);");
 }
 
 function assertPlannedBatchConsumer(source: string) {
@@ -192,12 +193,15 @@ function assertAssistantSlots(source: string) {
 }
 
 function assertQuickEditOutput(source: string) {
+  const plan = sourceBlock(quickPlanMarker, "const finishPreview =", source);
+  expect(plan).toContain("outputPlan = planAssistantImageOutputs({ prompt: payload.prompt, selectorCount: payload.count });");
+  expect(plan).toContain(": outputPlan.count;");
   assertConversationInput(source, quickEditMarker, "payload.prompt", "payload.count");
   const block = sourceBlock(quickEditMarker, quickEditEnd, source);
   expect(block.length).toBeLessThan(15000);
   expect(block).toContain("await generatePlannedPromptImages({");
   expect(block).toContain('count: outputPlan.count, style: payload.skill?.name || "快捷编辑结果",');
-  expect(block).toContain("}, outputPlan, categoryPrompts, batchPlan);");
+  expect(block).toContain("}, outputPlan, categoryPrompts, batchPlan, preparation.signal, finishPreview.takeover);");
 }
 
 describe("接线：全站提示词出口都要过张数裁决", () => {
@@ -264,7 +268,7 @@ describe("接线重锚的内存反向变异自证", () => {
     { name: "会话出口绕过真实 helper", start: assistantInputMarker, end: "});", before: "resolveAssistantConversationExecution({", after: "planAssistantImageOutputs({", check: assertResolverConsumers },
     ...[
       ["底部原提示词被替换", "planAssistantImageOutputs({ prompt: visiblePrompt,", 'planAssistantImageOutputs({ prompt: "替换后的提示词",'],
-      ["底部选择器被写死", "selectorCount: count", "selectorCount: 1"],
+      ["底部选择器被写死", "selectorCount: count });", "selectorCount: 1 });"],
       ["底部裁决退回选择器", "const bottomPromptCount = bottomOutputPlan.count;", "const bottomPromptCount = count;"],
       ["底部 payload 绕过裁决", "count: bottomPromptCount,", "count: count,"],
     ].map(([name, before, after]) => ({ name, start: bottomMarker, end: 'style: "智能判断",', before, after, check: assertBottomOutput })),
@@ -289,12 +293,18 @@ describe("接线重锚的内存反向变异自证", () => {
     { name: "普通助手丢失分图张位", start: assistantMarker, end: assistantEnd, before: "const slots = shouldEditTargetReference ? [null] : outputPlan.slots ?? [null];", after: "const slots = [null];", check: assertAssistantSlots },
     { name: "普通助手分图重复整批数量", start: assistantMarker, end: assistantEnd, before: "count: 1,", after: "count: requestedImageCount,", check: assertAssistantSlots },
     ...[
+      ["快捷编辑张数绕过当前提示词", "planAssistantImageOutputs({ prompt: payload.prompt,", "planAssistantImageOutputs({ prompt: previousPrompt,"],
+      ["快捷编辑当前张数被写死", "selectorCount: payload.count });", "selectorCount: 1 });"],
+      ["快捷编辑预览丢失裁决张数", ": outputPlan.count;", ": payload.count;"],
+    ].map(([name, before, after]) => ({ name, start: quickPlanMarker, end: "const finishPreview =", before, after, check: assertQuickEditOutput })),
+    ...[
       ["快捷编辑绕过会话 helper", "resolveAssistantConversationExecution({", "planAssistantImageOutputs({"],
       ["快捷编辑原提示词被替换", "prompt: payload.prompt, historyMessages: imageContext.historyMessages,", 'prompt: "替换后的提示词", historyMessages: imageContext.historyMessages,'],
       ["快捷编辑丢失历史", "prompt: payload.prompt, historyMessages: imageContext.historyMessages,", "prompt: payload.prompt, historyMessages: [],"],
       ["快捷编辑选择器被写死", "selectorCount: payload.count,", "selectorCount: 1,"],
       ["快捷编辑 payload 绕过裁决", 'count: outputPlan.count, style: payload.skill?.name || "快捷编辑结果",', 'count: payload.count, style: payload.skill?.name || "快捷编辑结果",'],
-      ["快捷编辑丢失分图计划", "}, outputPlan, categoryPrompts, batchPlan);", "}, { count: payload.count, slots: null }, categoryPrompts, batchPlan);"],
+      ["快捷编辑丢失分图计划", "}, outputPlan, categoryPrompts, batchPlan,", "}, { count: payload.count, slots: null }, categoryPrompts, batchPlan,"],
+      ["快捷编辑丢失预览接管", "preparation.signal, finishPreview.takeover);", "preparation.signal, undefined);"],
     ].map(([name, before, after]) => ({ name, start: quickEditMarker, end: quickEditEnd, before, after, check: assertQuickEditOutput })),
     ...[
       ["普通助手丢失真实裁决别名", `${assistantMarker} conversationExecution;`, `${assistantMarker} otherConversationExecution;`],
@@ -327,7 +337,7 @@ describe("接线重锚的内存反向变异自证", () => {
       check: assertQuickEditBatch })),
     ...[
       ["快捷编辑绕过批次校验", "const batchPlan = prepareAssistantBatchPlan(outputPlan, decision);", "const batchPlan = decision?.batchPlan;"],
-      ["快捷生成丢失第四参数批次计划", "}, outputPlan, categoryPrompts, batchPlan);", "}, outputPlan, categoryPrompts);"],
+      ["快捷生成丢失第四参数批次计划", "}, outputPlan, categoryPrompts, batchPlan,", "}, outputPlan, categoryPrompts, undefined,"],
     ].map(([name, before, after]) => ({ name, start: quickEditMarker, end: quickEditEnd, before, after, check: assertQuickEditBatch })),
     ...[
       ["共享生成绕过批次再校验", "const validatedBatch = prepareAssistantBatchPlan(outputPlan, { batchPlan });", "const validatedBatch = batchPlan;"],
