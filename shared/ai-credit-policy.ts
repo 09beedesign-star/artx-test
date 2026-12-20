@@ -357,6 +357,12 @@ export const AI_IMAGE_MODEL_CREDIT_POLICIES: AiImageModelCreditPolicy[] = [
   { model: "vod-gem", creditsPerImage: 300, estimatedCostPerImage: 1.3 },
   { model: "vod-gem-lite", creditsPerImage: 150, estimatedCostPerImage: 0.42 },
   /**
+   * NanoBanana 3.0（GG 3.0，2026-12-19 生产探活确认）。
+   * 腾讯公开文档确认 GG 3.0 可用，但本次未取得独立的 NanoBanana 3.0 计费项；
+   * 暂按同族 3.1 的 300 积分/张预估，并标记高消耗，正式定价前不允许把它设为默认或免费档。
+   */
+  { model: "vod-nano-banana-3", creditsPerImage: 300, estimatedCostPerImage: 1.3 },
+  /**
    * nano banana 2.1（GG 3.6，2026-10-11 接入）。
    * ⚠️ 腾讯《计费项抵扣比例说明》截至接入日只列到 GG 3.1（1K 0.50 / 2K 0.75 / 4K 1.12 元），
    * **3.6 尚无公开报价**。按同族旗舰 vod-gem 的口径暂代（300 积分/张），

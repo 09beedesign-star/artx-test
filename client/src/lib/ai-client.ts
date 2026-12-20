@@ -53,6 +53,10 @@ export type OrchestrateRequest = ImageTaskTracking & {
   image_url?: string;
   image_base64?: string;
   images?: Array<{ src: string; title?: string }>;
+  referencesEnabled?: boolean;
+  deliverable?: "svg" | "gif";
+  regionSelectEdit?: boolean;
+  transparentBackground?: boolean;
   maskSrc?: string;
   mask_url?: string;
   mask_base64?: string;

@@ -120,6 +120,8 @@ type ImageGenerateInput = {
   aspectLockHeight?: number;
   /** 服务端可能传入账号记忆；图片生成不消费它，内容只来自本次明确要求。 */
   userMemory?: string;
+  /** NanoBanana3 当前仅把透明背景作为提示词意图，不宣称 VOD 返回 alpha。 */
+  transparentBackground?: boolean;
   /**
    * image2.6 专属交付物：svg = 矢量导出，gif = 9 帧动图。
    * 前端按钮显式传；也可由提示词关键词（「导出svg」「生成gif」）推断，见 shared/image-deliverable.ts。
@@ -784,6 +786,8 @@ const imageModelDescriptions: Record<string, string> = {
   // UI 因为有本地清单看不出来，直接消费该接口的第三方才会踩到。
   "vod-gem": "指令理解准，改图听话",
   "vod-gem-lite": "响应快，适合多轮微调",
+  // NanoBanana 3.0（VOD GG 3.0）：14 图参考、蒙版编辑、透明背景；不宣称 VOD 原生分层/SVG/8K。
+  "vod-nano-banana-3": "14图参考，蒙版编辑与透明背景尝试",
   // GG 3.6：最多 14 张参考图（含 4 张角色图），卖点是多图融合与角色一致。
   "vod-gg36": "多图融合，角色一致性强",
   // image2.6：独有 SVG 矢量导出 / GIF 动图（tencent-vod-aigc.ts buildVodDeliverableExtInfo）。
@@ -822,6 +826,7 @@ const imageModelLabels: Record<string, string> = {
   "vod-og25-flare-high": "image2.5 high flare",
   "vod-gem": "banana 3.1",
   "vod-gem-lite": "banana 3.1 lite",
+  "vod-nano-banana-3": "NanoBanana 3.0",
   "vod-gg36": "banana 2.1",
   "vod-og26-sunburst-medium": "image2.6 medium",
   "vod-og26-flare-medium": "image2.6 medium flare",
@@ -847,6 +852,7 @@ const imageModelIcons: Record<string, string> = {
   "vod-og25-flare-high": "openai",
   "vod-gem": "gemini",
   "vod-gem-lite": "gemini",
+  "vod-nano-banana-3": "gemini",
   "vod-gg36": "gemini",
   "vod-og26-sunburst-medium": "openai",
   "vod-og26-flare-medium": "openai",
@@ -5247,9 +5253,15 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
     ratio.width,
     ratio.height,
   );
+  const generationPromptBase = [
+    buildPrompt(input),
+    input.transparentBackground
+      ? "Output the subject on a clean transparent background if the selected upstream can preserve alpha; do not replace this request with a checkerboard background."
+      : "",
+  ].filter(Boolean).join("\n");
   const generationPrompt = frameTarget
-    ? buildFrameGenerationPrompt(buildPrompt(input), frameTarget)
-    : buildPrompt(input);
+    ? buildFrameGenerationPrompt(generationPromptBase, frameTarget)
+    : generationPromptBase;
   /**
    * 必须**归一化后**再参与路由与下发。
    *

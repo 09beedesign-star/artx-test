@@ -177,29 +177,19 @@ describe("模型选择器描述不被计费文案遮盖", () => {
     expect(body).not.toContain('.join(" · ")');
   });
 
-  it("渲染出口仍保留 unavailableReason 优先于 description 的短路", () => {
+  it("共享模型选择器仍保留 unavailableReason 优先于 description 的短路", () => {
     /*
      * 这条是**正向**断言：短路本身没错，是刻意保留的 ——
      * 模型真不可用时，「升级 Pro 或 Studio 后可用」比能力描述更该显示。
      * 缺陷在于上游无条件赋值，不在这里。
-     * 锁住它是为了防止有人「顺手」把短路删掉，导致不可用原因再也不显示。
-     */
-    /**
-     * ⚠️ 必须同时扫两个文件。
      *
-     * 三个出口里有一个（模型选择器下拉那个）随组件迁到了 ModelSelector.tsx，
-     * 只扫 InfiniteCanvas.tsx 会从 3 掉到 2。
-     * 那时候把阈值从 3 改成 2 是最省事也最错误的做法 ——
-     * 等于默认新文件里的出口不需要守。出口在哪个文件不重要，一个都不能漏才重要。
+     * 2026-12：三个旧出口已经收口到 ModelSelector.tsx 的共享实现，
+     * InfiniteCanvas.tsx 不再重复渲染模型描述。这里锁唯一事实源，
+     * 不再用旧的「至少三个源码命中」假设掩盖组件迁移。
      */
-    const sources = [
-      "client/src/components/canvas/InfiniteCanvas.tsx",
-      MODEL_SELECTOR_PATH,
-    ].map(readSource);
-    const fallbacks = sources.flatMap(
-      source => source.match(/unavailableReason\s*\|\|\s*\w+\.description/g) || []
-    );
-    expect(fallbacks.length, "三个渲染出口都应保留该短路").toBeGreaterThanOrEqual(3);
+    const source = readSource(MODEL_SELECTOR_PATH);
+    const fallbacks = source.match(/unavailableReason\s*\|\|\s*\w+\.description/g) || [];
+    expect(fallbacks, "共享 ModelSelector 必须保留该短路且只能有一个事实出口").toHaveLength(1);
   });
 });
 

@@ -72,6 +72,7 @@ import {
   DEFAULT_IMAGE_MODEL_ID,
   normalizeImageModelId,
 } from "../../../../shared/image-models";
+import { getImageModelCapabilities } from "../../../../shared/image-model-capabilities";
 import { DEFAULT_TEXT_MODEL } from "../../../../shared/text-models";
 import { DEFAULT_IMAGE_EXPANSION_PROMPT, VOD_IMAGE_EXPANSION_MODEL } from "../../../../shared/image-expansion";
 import {
@@ -198,6 +199,7 @@ import {
   EyeOff,
   PanelsTopLeft,
   SlidersHorizontal,
+  Palette,
 } from "lucide-react";
 import { TemplatePieceNode } from "./TemplatePieceNode";
 import { TemplatePiecePropertiesPanel } from "./TemplatePiecePropertiesPanel";
@@ -681,6 +683,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { defaultApiBaseUrlForCurrentHost, normalizeApiBaseUrl } from "@/lib/api-base-url";
 import CropEditor from "@/components/canvas/CropEditor";
 import RotateEditor from "@/components/canvas/RotateEditor";
+import { LocalImageWorkbench, createLocalImageLayer, type LocalImageWorkbenchSave, type LocalImageWorkbenchState } from "@/components/canvas/LocalImageWorkbench";
 // 引用标签的尺寸/配色唯一事实源。
 // ⚠️ 智能产品图的风格参考图标签也 import 同一份，禁止任何一侧再硬编码副本——
 //    同一份视觉规格一旦有两个出口，改一处另一处不动，且零报错。
@@ -3523,6 +3526,8 @@ function AssetFloatingToolbar({
      * 分发在 handleSingleImageToolbarAction 的 "properties" 分支。
      */
     { icon: <SlidersHorizontal size={15} />, label: "属性编辑", action: "properties" },
+    { icon: <PanelsTopLeft size={15} />, label: "图层编辑", action: "local-image-workbench" },
+    { icon: <Palette size={15} />, label: "实时调色", action: "local-image-adjust" },
     /*
      * 2026-09-21：用户要求把「引入对话」从图片命令条去掉。
      *
@@ -14394,6 +14399,11 @@ const edgeTypes: EdgeTypes = {
   tapnow: TapnowEdge as unknown as EdgeTypes["tapnow"],
 };
 
+function isPromptTransparentBackgroundModel(modelId?: string) {
+  const capability = getImageModelCapabilities(modelId)?.transparentBackground;
+  return capability?.support === "prompt-only";
+}
+
 type ImageGeneratorPayload = {
   projectId?: string;
   prompt: string;
@@ -14403,6 +14413,7 @@ type ImageGeneratorPayload = {
   style: string;
   referencesEnabled: boolean;
   deliverable?: "svg" | "gif";
+  transparentBackground?: boolean;
   generationId?: string;
   parentTaskId?: string;
   source?: string;
@@ -14501,6 +14512,7 @@ type ImageRegenerateRequestDetail = {
   aspectLockWidth?: number;
   aspectLockHeight?: number;
   deliverable?: "svg" | "gif";
+  transparentBackground?: boolean;
 };
 
 type ImageGeneratorReferenceAsset = {
@@ -15683,6 +15695,7 @@ function getRegenerableImageNodeDetail(
         data.generationDeliverable === "gif")
         ? (data.generationDeliverable as "svg" | "gif")
         : undefined,
+    transparentBackground: data.generationTransparentBackground === true,
   };
 }
 
@@ -15716,6 +15729,7 @@ function getImageGenerationNodeMetadata(detail: ImageGeneratorPayload) {
     // 同款画幅锁同样要能被「再次生成」重放（读回在 getRegenerableImageNodeDetail）。
     generationAspectLockWidth: detail.aspectLockWidth,
     generationAspectLockHeight: detail.aspectLockHeight,
+    generationTransparentBackground: detail.transparentBackground,
     /**
      * A|B 对比滑杆的开关位（2026-09-28，repaint-compare.ts）。
      * ⚠️ 收口在这里而不是各个回包分支：completed 有三个落点（占位替换 /
@@ -17776,6 +17790,12 @@ function NodeContextMenu({
             icon: <Info size={13} />,
             label: "图片属性",
             action: "asset-properties",
+            color: iconColor,
+          },
+          {
+            icon: <PanelsTopLeft size={13} />,
+            label: "本地图片工作台",
+            action: "local-image-workbench",
             color: iconColor,
           },
         ]
@@ -19896,6 +19916,11 @@ function ImageGeneratorPopover({
     imageModelOptions.find(item => item.id === model) ||
     availableImageModels[0] ||
     { ...AUTO_AI_MODEL, label: "无可用模型" };
+  const canTryTransparentBackground = isPromptTransparentBackgroundModel(model);
+  const [transparentBackground, setTransparentBackground] = useState(false);
+  useEffect(() => {
+    if (!canTryTransparentBackground) setTransparentBackground(false);
+  }, [canTryTransparentBackground]);
   const ratios = ["1:1", "4:5", "5:4", "3:4", "4:3", "16:9", "9:16", "21:9"];
   const counts = [1, 2, 3, 4, 5, 6, 7, 8, 9];
   const canGenerate = prompt.trim().length > 0 && availableImageModels.length > 0 && !selectedModel.disabled && !isGenerating;
@@ -20121,6 +20146,7 @@ function ImageGeneratorPopover({
       generationId,
       sourceBackgroundSrc: canvasReferences[0]?.src || uploadedRefs[0]?.src,
       skillId: activeSkill?.id,
+      transparentBackground: canTryTransparentBackground && transparentBackground,
     };
     dispatchImageGenerationTask({ ...payload, status: "pending" }, projectId);
     try {
@@ -20398,6 +20424,27 @@ function ImageGeneratorPopover({
         </div>
 
         <div className="mt-auto pt-3">
+          {canTryTransparentBackground && (
+            <div
+              className="mb-2 flex items-center justify-between rounded-[var(--radius-lg-design)] px-3 py-2"
+              style={{ background: fieldBg, border: `1px solid ${border}` }}
+              title="仅请求 PNG 透明背景尝试；模型不保证返回透明 PNG，必要时可在画布继续抠图。"
+            >
+              <div>
+                <p className="type-caption" style={{ color: text }}>透明背景（尝试）</p>
+                <p className="type-caption" style={{ color: sub, fontSize: 11 }}>
+                  请求 PNG，不保证透明；生成后可再用画布抠图
+                </p>
+              </div>
+              <Switch
+                checked={transparentBackground}
+                onCheckedChange={setTransparentBackground}
+                aria-label="透明背景（尝试）"
+                data-testid="image-generator-transparent-background"
+                style={{ background: transparentBackground ? accent : hoverBg }}
+              />
+            </div>
+          )}
           <div
             className="flex items-center justify-between rounded-[var(--radius-lg-design)] px-3 py-2"
             style={{ background: fieldBg, border: `1px solid ${border}` }}
@@ -22825,6 +22872,7 @@ function CanvasAssistantPanel({
   }, []);
   const [assistantImageRatio, setAssistantImageRatio] =
     useState<CanvasAssistantImageRatio>("auto");
+  const [assistantTransparentBackground, setAssistantTransparentBackground] = useState(false);
   const assistantControlsTextModeMinPanelWidth = 400;
   const [compactAssistantControls, setCompactAssistantControls] = useState(
     () => typeof window !== "undefined" && window.innerWidth < 430
@@ -22871,6 +22919,10 @@ function CanvasAssistantPanel({
     () => getAiImageModelCreditPolicy(assistantImageModelId)?.creditsPerImage || 0,
     [assistantImageModelId]
   );
+  const canTryAssistantTransparentBackground = isPromptTransparentBackgroundModel(assistantImageModelId);
+  useEffect(() => {
+    if (!canTryAssistantTransparentBackground) setAssistantTransparentBackground(false);
+  }, [canTryAssistantTransparentBackground]);
   useEffect(() => {
     const updateCompactControls = () => {
       setCompactAssistantControls(
@@ -26494,6 +26546,7 @@ function CanvasAssistantPanel({
             : promptSizeDecision.height,
           count: requestedImageCount,
           style: activeSkill.name,
+          transparentBackground: canTryAssistantTransparentBackground && assistantTransparentBackground,
           referencesEnabled: assistantImages.length > 0,
           referencedAssets: assistantImages,
           generationId,
@@ -26950,6 +27003,7 @@ function CanvasAssistantPanel({
             : promptSizeDecision.height,
           count: requestedImageCount,
           style: shouldEditTargetReference ? "引用编辑结果" : "右侧 AI 助手",
+          transparentBackground: canTryAssistantTransparentBackground && assistantTransparentBackground,
           referencesEnabled: assistantImages.length > 0,
           referencedAssets: assistantImages,
           generationId,
@@ -28877,6 +28931,20 @@ function CanvasAssistantPanel({
                     modelLabel={assistantModel.label}
                     creditsPerImage={assistantModelCreditsPerImage}
                   />
+                  {canTryAssistantTransparentBackground && (
+                    <div
+                      className="flex items-center gap-1.5 rounded-[var(--radius-md-design)] px-2 py-1"
+                      title="仅请求 PNG 透明背景尝试；模型不保证返回透明 PNG，必要时可在画布继续抠图。"
+                    >
+                      <span className="type-caption" style={{ color: sub, fontSize: 11 }}>透明背景（尝试）</span>
+                      <Switch
+                        checked={assistantTransparentBackground}
+                        onCheckedChange={setAssistantTransparentBackground}
+                        aria-label="透明背景（尝试）"
+                        data-testid="assistant-transparent-background"
+                      />
+                    </div>
+                  )}
                   <ImageRatioSelector
                     value={assistantImageRatio}
                     onChange={setAssistantImageRatio}
@@ -29409,6 +29477,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
   const [nodeCtxMenu, setNodeCtxMenu] = useState<NodeCtxState | null>(null);
   /** 右键「图片属性」弹窗的目标节点；null = 关闭 */
   const [assetPropertiesTarget, setAssetPropertiesTarget] = useState<AssetPropertiesTarget | null>(null);
+  const [localImageWorkbenchTarget, setLocalImageWorkbenchTarget] = useState<{ nodeId: string; title: string; src: string; saved?: Partial<LocalImageWorkbenchState> } | null>(null);
   /** 右键「生成 3D 模型」面板的目标节点；null = 关闭 */
   const [threeDGeneratorTarget, setThreeDGeneratorTarget] = useState<{ nodeId: string; imageUrl: string } | null>(null);
   /**
@@ -29875,6 +29944,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
                 targetHeight: task.targetHeight,
                 frameTarget: task.frameTarget,
                 deliverable: task.deliverable,
+                transparentBackground: task.transparentBackground,
               });
             }
           }
@@ -33489,6 +33559,24 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
   // ── Node context menu actions ──
   const handleNodeAction = useCallback(
     async (action: string, nodeId: string) => {
+      if (action === "local-image-workbench") {
+        const node = getNodes().find(n => n.id === nodeId);
+        if (node?.type === "asset") {
+          const data = node.data as Record<string, unknown>;
+          const imageSrc = await getVisibleAssetImageSource(nodeId);
+          if (!imageSrc) {
+            toast("该图片没有可用的本地图像来源");
+            return;
+          }
+          setLocalImageWorkbenchTarget({
+            nodeId,
+            title: typeof data.title === "string" ? data.title : "图片",
+            src: imageSrc,
+            saved: data.localImageWorkbench as Partial<LocalImageWorkbenchState> | undefined,
+          });
+        }
+        return;
+      }
       if (action === "asset-properties") {
         const node = getNodes().find(n => n.id === nodeId);
         if (node && node.type === "asset") {
@@ -34264,6 +34352,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           aspectLockWidth: detail.aspectLockWidth,
           aspectLockHeight: detail.aspectLockHeight,
           deliverable: detail.deliverable,
+          transparentBackground: detail.transparentBackground,
         };
         setNodes(nds =>
           nds.map(node => {
@@ -34369,6 +34458,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         aspectLockHeight: detail.aspectLockHeight,
         // image2.6 交付物类型（svg / gif），undefined = 普通图片。
         deliverable: detail.deliverable,
+        transparentBackground: detail.transparentBackground,
       };
       dispatchImageGenerationTask({ ...payload, status: "pending" }, projectId);
       if (detail.editMode && detail.imageSrc) {
@@ -40521,6 +40611,23 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
         setPropertiesTargetId(nodeId);
         return;
       }
+      if (action === "local-image-workbench" || action === "local-image-adjust") {
+        const workbenchNode = nodesRef.current.find(n => n.id === nodeId);
+        if (!workbenchNode || workbenchNode.type !== "asset") return;
+        const imageSrc = await getVisibleAssetImageSource(nodeId);
+        if (!imageSrc) {
+          toast("该图片没有可用的本地图像来源");
+          return;
+        }
+        const data = workbenchNode.data as Record<string, unknown>;
+        setLocalImageWorkbenchTarget({
+          nodeId,
+          title: typeof data.title === "string" ? data.title : "图片",
+          src: imageSrc,
+          saved: data.localImageWorkbench as Partial<LocalImageWorkbenchState> | undefined,
+        });
+        return;
+      }
       setNodes(nds =>
         nds.map(n =>
           n.id === nodeId && n.type === "asset"
@@ -41373,8 +41480,30 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             projectId
           );
 
+          const backgroundImage = backgroundResult.images[0];
+          setLocalImageWorkbenchTarget({
+            nodeId: assetNode.id,
+            title: typeof data.title === "string" ? data.title : "图片",
+            src: imageSrc,
+            saved: {
+              version: 1,
+              originalSrc: imageSrc,
+              layers: [
+                createLocalImageLayer("original", "原图（保留）", imageSrc, {
+                  visible: false,
+                  locked: true,
+                }),
+                createLocalImageLayer("background", "背景层", backgroundImage.src, {
+                  locked: false,
+                }),
+                createLocalImageLayer("foreground", "主体层", foregroundImage.src, {
+                  locked: false,
+                }),
+              ],
+            },
+          });
           toast("图层分离完成", {
-            description: "已生成主体层和背景层，原图保持不变",
+            description: "已生成主体层和背景层，已打开本地图层工作台，可继续编辑",
           });
         } catch (error) {
           const message = error instanceof Error ? error.message : "请稍后重试";
@@ -42886,6 +43015,37 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
           target={assetPropertiesTarget}
           isDark={isDark}
           onClose={() => setAssetPropertiesTarget(null)}
+        />
+      )}
+
+      {localImageWorkbenchTarget && (
+        <LocalImageWorkbench
+          title={localImageWorkbenchTarget.title}
+          src={localImageWorkbenchTarget.src}
+          saved={localImageWorkbenchTarget.saved}
+          isDark={isDark}
+          onClose={() => setLocalImageWorkbenchTarget(null)}
+          onSave={(result: LocalImageWorkbenchSave) => {
+            const target = localImageWorkbenchTarget;
+            pushHistory(nodesRef.current, edgesRef.current);
+            setNodes(nds => nds.map(node => {
+              if (node.id !== target.nodeId || node.type !== "asset") return node;
+              const data = node.data as Record<string, unknown>;
+              return {
+                ...node,
+                data: {
+                  ...data,
+                  localSrc: result.src,
+                  originalLocalSrc: result.originalSrc,
+                  localImageWorkbench: result.workbench,
+                  imgW: data.imgW,
+                  imgH: data.imgH,
+                },
+              };
+            }));
+            setLocalImageWorkbenchTarget(null);
+            toast("已保存本地图片编辑", { description: "原图保留，可再次打开工作台继续编辑" });
+          }}
         />
       )}
 

@@ -109,6 +109,9 @@ export const IMAGE_MODEL_PRIORITY_IDS = [
   // —— 腾讯 VOD 直连：其余模型 ——
   "vod-gem",
   "vod-gem-lite",
+  // Nano Banana 3.0（腾讯 VOD GG 3.0，2026-12-19 生产探活确认）。
+  // 这是独立模型 id，不能复用 banana 2.1 的 vod-gg36，也不能与 banana 3.1（GEM 3.1）混淆。
+  "vod-nano-banana-3",
   // nano banana 2.1（GG 3.6，2026-10-11 接入）。排在 gem 族之后，
   // 不改变 auto 链前段（og25 → gem）的既有兜底顺序。
   "vod-gg36",
@@ -224,6 +227,10 @@ export function isVodModelId(model?: string): boolean {
  *    持久化数据依赖这条映射，改成 vod-og 会让历史调用的计费翻 4 倍。
  */
 const DISPLAY_LABEL_ALIASES: Record<string, VodModelId> = {
+  "banana-3.0": "vod-nano-banana-3",
+  "nano-banana-3.0": "vod-nano-banana-3",
+  "nanobanana-3.0": "vod-nano-banana-3",
+  "gemini-nano-banana-3": "vod-nano-banana-3",
   "banana-2.1": "vod-gg36",
   "banana-3.1": "vod-gem",
   "banana-3.1-lite": "vod-gem-lite",
@@ -272,6 +279,10 @@ export function normalizeImageModelId(model?: string) {
   // nano-banana 曾指向中转站的 gemini-3.5-flash-preview，该模型已下线，
   // 现直接落到等价的 VOD 模型 gem 3.1 lite。
   if (normalized === "nano-banana" || normalized === "nano-banana-lite") return "vod-gem-lite";
+  // Nano Banana 3.0 = 腾讯 VOD 的 GG 3.0。与 banana 3.1（GEM 3.1）是两条不同路由。
+  if (["nano-banana-3", "nano-banana-3.0", "nanobanana-3", "nanobanana-3.0", "banana-3", "banana-3.0", "gg-3.0", "gg30"].includes(normalized)) {
+    return "vod-nano-banana-3";
+  }
   // nano banana 2.1 = 腾讯 VOD 的 GG 3.6。
   if (["nano-banana-2.1", "banana-2.1", "gg", "gg-3.6", "gg36"].includes(normalized)) return "vod-gg36";
   if (normalized === "gem" || normalized === "gem-3.1") return "vod-gem";

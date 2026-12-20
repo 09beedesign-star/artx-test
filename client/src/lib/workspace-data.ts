@@ -8,6 +8,7 @@ import {
 } from "../../../shared/image-models";
 import { DEFAULT_TEXT_MODEL, PRIMARY_TEXT_MODEL, FALLBACK_TEXT_MODEL } from "../../../shared/text-models";
 import { THREED_SELECTABLE_MODEL_IDS } from "../../../shared/model3d";
+import { getImageModelCapabilities, type ImageModelCapabilities } from "../../../shared/image-model-capabilities";
 
 // ── AI Models ────────────────────────────────────────────────
 export type AiModelOption = {
@@ -18,6 +19,7 @@ export type AiModelOption = {
   icon?: string;
   disabled?: boolean;
   unavailableReason?: string;
+  capabilities?: ImageModelCapabilities;
 };
 
 export const AUTO_AI_MODEL: AiModelOption = {
@@ -65,6 +67,9 @@ export const IMAGE_AI_MODELS: AiModelOption[] = [
   // 否则 /api/ai/models 下发的目录文案会覆盖前端，UI 上出现两套名字。
   { id: "vod-gem", label: "banana 3.1", color: "#333333", description: "指令理解准，改图听话", icon: "gemini" },
   { id: "vod-gem-lite", label: "banana 3.1 lite", color: "#bbbbbb", description: "响应快，适合多轮微调", icon: "gemini" },
+  // NanoBanana 3.0 = 腾讯 VOD GG 3.0。能力边界以 VOD 实测为准：14 张参考图、蒙版编辑、透明背景；
+  // 分层图像 / 分层 SVG / 8K / 实时交互属于独立 Gemini API 能力，当前不在 VOD 任务结果里。
+  { id: "vod-nano-banana-3", label: "NanoBanana 3.0", color: "#f5a623", description: "14图参考，蒙版编辑与透明背景尝试", icon: "gemini", capabilities: getImageModelCapabilities("vod-nano-banana-3") },
   // nano banana 2.1 = 腾讯 VOD GG 3.6（2026-10-11 接入）。必须与 server/image-generation.ts 三张表一致。
   { id: "vod-gg36", label: "banana 2.1", color: "#f5f6f8", description: "多图融合，角色一致性强", icon: "gemini" },
   // image2.6（OG，2026-10 接入）：独有 SVG 矢量导出 / GIF 动图。sunburst 与 flare 价格完全相同。

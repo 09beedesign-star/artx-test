@@ -27,6 +27,8 @@ export type OrchestrateRequest = {
   image_base64?: string;
   images?: Array<{ src: string; title?: string }>;
   referencesEnabled?: boolean;
+  /** 透明背景意图；NanoBanana3 当前仅作为提示词级尝试，不保证上游 alpha。 */
+  transparentBackground?: boolean;
   maskSrc?: string;
   mask_url?: string;
   mask_base64?: string;
@@ -335,7 +337,8 @@ export class AIOrchestrator {
       model: route.model,
       ratio: frameTarget ? resolveFrameGenerationRatio(frameTarget) : input.ratio,
       frameTarget,
-      deliverable: frameTarget ? input.deliverable : undefined,
+      deliverable: input.deliverable,
+      transparentBackground: input.transparentBackground,
       count: input.count,
       style: input.style,
       images,

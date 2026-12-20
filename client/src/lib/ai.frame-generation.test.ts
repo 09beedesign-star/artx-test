@@ -62,6 +62,49 @@ describe("客户端 frame 同步与后台接线", () => {
   });
 });
 
+describe("透明背景尝试参数接线", () => {
+  it("仅目标模型勾选时，同步编排携带字段并追加 PNG 透明背景提示", async () => {
+    respond({ images: [] });
+    await generateImages({
+      prompt: "一只白兔",
+      model: "vod-nano-banana-3",
+      transparentBackground: true,
+    });
+    expect(sentBody()).toMatchObject({
+      model: "vod-nano-banana-3",
+      transparentBackground: true,
+    });
+    expect(sentBody().prompt).toContain("透明背景尝试");
+    expect(sentBody().prompt).toContain("PNG");
+  });
+
+  it("后台任务携带字段并保留提示，其他模型不发送透明背景字段", async () => {
+    respond({ taskId: "transparent-task", status: "pending" });
+    respond({ taskId: "transparent-task", status: "completed", images: [] });
+    await generateImages({
+      prompt: "一只白兔",
+      model: "vod-nano-banana-3",
+      transparentBackground: true,
+      generationId: "transparent-task",
+    });
+    expect(sentBody(0)).toMatchObject({
+      model: "vod-nano-banana-3",
+      transparentBackground: true,
+    });
+    expect(sentBody(0).prompt).toContain("透明背景尝试");
+
+    fetchMock.mockReset();
+    respond({ images: [] });
+    await generateImages({
+      prompt: "一只白兔",
+      model: "offline-model",
+      transparentBackground: true,
+    });
+    expect(sentBody()).not.toHaveProperty("transparentBackground");
+    expect(sentBody().prompt).toBe("一只白兔");
+  });
+});
+
 describe("后台任务启动失败分类与重试", () => {
   it.each([400, 401, 403, 422])("HTTP %i 保留 status 并立即拒绝，不因启动失败文案重试", async status => {
     vi.useFakeTimers();

@@ -41,7 +41,6 @@ type FileInfo = {
   Category?: "Image" | "Video" | "Audio";
   ReferenceType?: string;
   ObjectId?: string;
-  Usage?: "FirstFrame" | "Reference" | "LastFrame";
 };
 
 type CreateImageTaskRequest = {
@@ -82,8 +81,8 @@ type TaskDetail = {
       Input: Record<string, unknown>;
       Output?: {
         FileInfos: Array<{
-          FileId: string;
-          FileUrl: string;
+          FileId?: string;
+          FileUrl?: string;
           FileType: string;
           StorageMode: string;
           ExpireTime: string;
@@ -303,8 +302,21 @@ export function buildVodDeliverableExtInfo(deliverable: VodImageDeliverable, asp
   return JSON.stringify({ AdditionalParameters: JSON.stringify(params) });
 }
 
+export type VodImageFileMetadata = {
+  /** Temporary VOD outputs may expose a usable FileUrl without a FileId. */
+  fileId?: string;
+  fileType?: string;
+  storageMode?: string;
+  expireTime?: string;
+  width?: number;
+  height?: number;
+  size?: number;
+  container?: string;
+};
+
 export type VodImageGenerationResult = {
   images: Array<{ src: string; width: number; height: number }>;
+  files?: VodImageFileMetadata[];
   taskId: string;
   model: string;
 };
@@ -454,6 +466,17 @@ const MODEL_VERSION_MAP: Record<string, string> = {
   "gem-lite": "3.1-lite",
   "gem-3.1-lite": "3.1-lite",
   /**
+   * Nano Banana 3.0 —— 腾讯 VOD 侧以 ModelName=GG、ModelVersion=3.0 提供。
+   * 2026-12-19 已在生产 SubAppId 上以 1K 单图真实创建并完成任务；不要把它
+   * 写成 gemini-nano-banana-3 直接传给 VOD，该字符串属于 Google Gemini API 的模型 ID。
+   */
+  "nano-banana-3": "3.0",
+  "nanobanana-3": "3.0",
+  "nano-banana-3.0": "3.0",
+  "nanobanana-3.0": "3.0",
+  "gg3": "3.0",
+  "gg30": "3.0",
+  /**
    * nano banana 2.1（2026-10-11 接入）—— 腾讯侧 ModelName=**GG**、ModelVersion=**3.6**。
    * 注意 ModelName 是 GG 不是 GEM：resolveModelName 的 "gg" 分支必须排在默认 GEM 兜底之前，
    * 否则会静默发成 GEM/3.6。实测（生产机 scripts/probe-vod-gg36.mjs）：
@@ -511,7 +534,7 @@ const MODEL_VERSION_MAP: Record<string, string> = {
 
 /**
  * 各 ModelName 的参考图上限（不含蒙版）。超限直接拒绝，禁止静默丢掉用户引用。
- * GG 3.6：最多 14 张（其中最多 4 张角色图）。
+ * GG 3.0 / 3.6：最多 14 张。VOD 文档未在此接口层公开更细的角色图配额。
  */
 const VOD_MODEL_REFERENCE_LIMITS: Record<string, number> = {
   GG: 14,
@@ -542,8 +565,9 @@ function resolveModelAndVersion(model?: string, version?: string): { modelName: 
 
 function resolveModelName(model: string): string {
   const lower = model.toLowerCase();
-  // nano banana 2.1 走 ModelName=GG（不是 GEM），见 MODEL_VERSION_MAP.gg36。
-  if (lower.startsWith("gg")) return "GG";
+  // NanoBanana 3.0 与 2.1 都走腾讯 VOD 的 GG 模型族；
+  // "gemini-nano-banana-3" 是 Google API 模型 ID，不能直接作为 VOD ModelVersion。
+  if (lower.startsWith("gg") || lower.startsWith("nano-banana-3") || lower.startsWith("nanobanana-3")) return "GG";
   if (lower.startsWith("gem")) return "GEM";
   if (lower.startsWith("og")) return "OG";
   if (lower.startsWith("mj")) return "MJ";
@@ -618,13 +642,13 @@ export async function createVodImageTask(input: VodImageGenerationInput): Promis
     enhancePrompt: input.enhancePrompt ? "Enabled" : "Disabled",
   }));
 
-  const toFileInfo = (url: string, usage?: "Reference"): FileInfo => {
+  const toFileInfo = (url: string): FileInfo => {
     if (url.startsWith("data:")) {
       const commaIndex = url.indexOf(",");
       const base64 = commaIndex >= 0 ? url.slice(commaIndex + 1) : url;
-      return { Type: "Base64", Base64: base64, ...(usage ? { Usage: usage } : {}) };
+      return { Type: "Base64", Base64: base64 };
     }
-    return { Type: "Url", Url: url, ...(usage ? { Usage: usage } : {}) };
+    return { Type: "Url", Url: url };
   };
 
   if (input.imageUrl !== undefined && input.imageUrls?.length) {
@@ -710,6 +734,7 @@ export type VodPollResult = {
   status: "pending" | "processing" | "success" | "failed";
   progress?: number;
   images?: Array<{ src: string; width: number; height: number }>;
+  files?: VodImageFileMetadata[];
   error?: string;
 };
 
@@ -722,12 +747,33 @@ export async function pollVodTask(taskId: string, maxAttempts = 120, intervalMs 
       if (task.Status === "FINISH") {
         const imageTask = task.AigcImageTask;
         if (imageTask?.Status === "FINISH" && imageTask.Output?.FileInfos) {
-          const images = imageTask.Output.FileInfos.map((file) => ({
-            src: file.FileUrl || `https://vod.qcloud.com/${file.FileId}`,
-            width: file.MetaData?.Width || 1024,
-            height: file.MetaData?.Height || 1024,
+          const outputFiles = imageTask.Output.FileInfos.map((file) => ({
+            ...file,
+            FileId: typeof file.FileId === "string" ? file.FileId.trim() : "",
+            FileUrl: typeof file.FileUrl === "string" ? file.FileUrl.trim() : "",
           }));
-          return { status: "success", progress: 100, images };
+          // VOD Temporary output has been observed to omit FileId while still returning
+          // a valid, expiring FileUrl. FileUrl is the only safe delivery identifier in
+          // that case; never synthesize a FileId or a fallback URL.
+          if (outputFiles.some(file => !/^https:\/\//i.test(file.FileUrl))) {
+            return { status: "failed", error: "VOD 返回结果缺少有效 FileUrl，未使用未经验证的 fallback 地址" };
+          }
+          const files = outputFiles.map((file) => ({
+            ...(file.FileId ? { fileId: file.FileId } : {}),
+            fileType: file.FileType,
+            storageMode: file.StorageMode,
+            expireTime: file.ExpireTime,
+            width: file.MetaData?.Width,
+            height: file.MetaData?.Height,
+            size: file.MetaData?.Size,
+            container: file.MetaData?.Container,
+          } satisfies VodImageFileMetadata));
+          const images = outputFiles.map((file, index) => ({
+            src: file.FileUrl,
+            width: files[index].width || 1024,
+            height: files[index].height || 1024,
+          }));
+          return { status: "success", progress: 100, images, files };
         }
 
         if (imageTask?.ErrCode && imageTask.ErrCode !== 0) {
@@ -773,6 +819,7 @@ export async function generateImageWithVod(input: VodImageGenerationInput): Prom
 
   return {
     images: result.images,
+    files: result.files,
     taskId,
     model: input.model || "gem",
   };

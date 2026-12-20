@@ -679,10 +679,20 @@ describe("总方案按图片张位分配", () => {
     const aiSource = ts.createSourceFile("ai.ts", readFileSync(new URL("./ai.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
     const executor = aiSource.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === "generateImages")!;
     const referenceGuard = aiSource.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === "assertImageReferences")!;
-    const executorCode = ts.transpileModule(`${referenceGuard.getText(aiSource)}\n${executor.getText(aiSource).replace(/^export\s+/, "")}`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
-    const generateImages = new Function("requireAiAuth", "normalizeFrameGenerationTarget", "resolveImageRatio", "startBackgroundImageGeneration", "waitForImageGenerationTask", "DEFAULT_IMAGE_MODEL_ID", "AUTO_RATIO_VALUE", `${executorCode}\nreturn generateImages;`)(
+    const transparentBackgroundSupport = aiSource.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === "supportsPromptTransparentBackground")!;
+    const transparentBackgroundPrompt = aiSource.statements.find(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === "withTransparentBackgroundPrompt")!;
+    const executorCode = ts.transpileModule(
+      `${referenceGuard.getText(aiSource)}\n${transparentBackgroundSupport.getText(aiSource)}\n${transparentBackgroundPrompt.getText(aiSource)}\n${executor.getText(aiSource).replace(/^export\s+/, "")}`,
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } },
+    ).outputText;
+    const generateImages = new Function(
+      "requireAiAuth", "normalizeFrameGenerationTarget", "resolveImageRatio", "startBackgroundImageGeneration",
+      "waitForImageGenerationTask", "DEFAULT_IMAGE_MODEL_ID", "AUTO_RATIO_VALUE", "getImageModelCapabilities",
+      `${executorCode}\nreturn generateImages;`,
+    )(
       () => {}, (target: unknown) => target, (ratio: string) => ratio,
       async (payload: any) => queued.push(payload), async () => ({ images: [] }), "offline-model", "1:1",
+      () => undefined,
     );
     const signal = new AbortController().signal;
     for (const [index, slot] of plan.slots!.entries()) {

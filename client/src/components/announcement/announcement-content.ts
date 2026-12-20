@@ -1,5 +1,5 @@
 /* @announcement-imports:begin —— 本区由 scripts/apply-announcement.mjs 生成，换弹窗请用脚本，别手改 */
-import slide1Image from "@/assets/announcement/home-announcement-003-image26-banner.jpg";
+import slide1Image from "@/assets/announcement/announcement-a3de3311.jpg";
 import slide2Image from "@/assets/announcement/home-announcement-002-banner.jpg";
 /* @announcement-imports:end */
 
@@ -51,6 +51,8 @@ export const MAX_ANNOUNCEMENT_SLIDES = 5;
 export const RETIRED_ANNOUNCEMENT_IDS: readonly string[] = [
   "artxstudio-agent25-2026-09",
   "artxstudio-nanobanana21-2026-10",
+  "artxstudio-image26-2026-11",
+  "artxstudio-nanobanana30-2026-12",
 ];
 /* @announcement-retired:end */
 
@@ -91,17 +93,17 @@ export interface AnnouncementContent {
 }
 
 /* @announcement-slides:begin —— 本区由 scripts/apply-announcement.mjs 生成，换弹窗请用脚本，别手改 */
-/* 2026-11-13：image2.6 上架页（image2.6_sunburst_high 生成，主打 SVG 矢量 / GIF 动图）在前，原 nano banana 2.1 页在后 */
+/* 生成于 2026-12-19，共 2 页 */
 const SLIDE_1: AnnouncementSlide = {
   image: slide1Image,
-  imageAlt: "ArtXStudio x image2.6 正上架",
+  imageAlt: "ArtXStudio x NanoBanana 3.0 正式接入",
   title: "ArtXStudio",
-  subtitle: "x image2.6 正上架",
+  subtitle: "x NanoBanana 3.0 正式接入",
   body:
-    "image2.6 正式上架 ArtXStudio，带来两项独家新能力：一键导出 SVG 矢量文件，" +
-    "无限放大不失真，可直接放进设计稿；一句话生成 GIF 动图，9 帧流畅循环，让画面动起来。" +
-    "双风格、三档画质按需切换，海报、图标、表情包一站搞定。",
-  tag: { line1: "SVG 矢量 · GIF 动图", line2: "image2.6 独家，一句话直出" },
+    "NanoBanana 3.0 支持文生图、多图参考，" +
+    "以及通过选区和蒙版改色、换物、改字。透明背景属于生成尝试，" +
+    "需要稳定抠图请使用画布工具。",
+  tag: { line1: "文生图 · 多图参考", line2: "选区编辑 · 透明背景尝试" },
 };
 
 const SLIDE_2: AnnouncementSlide = {
@@ -110,15 +112,14 @@ const SLIDE_2: AnnouncementSlide = {
   title: "ArtXStudio",
   subtitle: "x nano banana 2.1",
   body:
-    "Nano Banana 2.1，2026 年 10 月全新发布。基于 Gemini 3.6 Flash，百万级上下文。" +
-    "六大核心能力：指令精准跟随、角色一致性保持、多语言文字清晰渲染、14 图多参考融合、" +
-    "联网实时搜索、4K 全比例输出（支持 8:1 超宽/超长）。所想即所见，所说即所得。",
-  tag: { line1: "4k 直出，更便宜", line2: "中文识别更精准，一致性更高" },
+    "Nano Banana 2.1，基于 Gemini 3.6 Flash，" +
+    "支持指令跟随、角色一致性、多图融合与宽比例输出，适合连续创作和多参考图生成。",
+  tag: { line1: "多图融合 · 角色一致", line2: "适合连续创作" },
 };
 
 export const HOME_ANNOUNCEMENT: AnnouncementContent = {
   /* 换内容必须换 id，否则看过上一期的老用户看不到且不报错 */
-  id: "artxstudio-image26-2026-11",
+  id: "artxstudio-nanobanana30-boundary-2026-12",
   ...SLIDE_1,
   actionLabel: "我知道了",
   slides: [SLIDE_1, SLIDE_2],

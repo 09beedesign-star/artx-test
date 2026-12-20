@@ -1,5 +1,6 @@
 import { ART_X_TEST_API_BASE_URL, normalizeApiBaseUrl } from "./api-base-url";
 import { DEFAULT_IMAGE_MODEL_ID } from "../../../shared/image-models";
+import { getImageModelCapabilities } from "../../../shared/image-model-capabilities";
 import { normalizeFrameGenerationTarget, resolveFrameGenerationRatio, type FrameGenerationTarget } from "../../../shared/canvas-frame-generation";
 import {
   DEFAULT_IMAGE_EXPANSION_PROMPT,
@@ -70,6 +71,7 @@ export type BackgroundImageTask = ImageTaskTracking & Partial<GeneratedImagesRes
 export type ImageGenerationTaskInput = Record<string, unknown> & ImageTaskTracking & {
   taskId: string;
   frameTarget?: FrameGenerationTarget;
+  transparentBackground?: boolean;
   capability?: string;
   intent?: string;
   operation?: string;
@@ -682,6 +684,17 @@ export async function searchReferenceImages({
   };
 }
 
+function supportsPromptTransparentBackground(model: string, enabled: boolean) {
+  const capability = getImageModelCapabilities(model)?.transparentBackground;
+  return enabled && capability?.support === "prompt-only";
+}
+
+function withTransparentBackgroundPrompt(prompt: string, model: string, enabled: boolean) {
+  return supportsPromptTransparentBackground(model, enabled)
+    ? `${prompt}\n\n透明背景尝试：请请求输出 PNG，并尽量让主体背景透明；不保证返回透明 PNG，生成后请检查 alpha，必要时可在画布继续抠图。`
+    : prompt;
+}
+
 function assertImageReferences(referencesEnabled: boolean, images: Array<{ src: string; title?: string }>) {
   if (referencesEnabled && images.length === 0) {
     throw new Error("已启用参考素材，但没有可用图片；请重新选择或上传，不能无参考生成。");
@@ -709,6 +722,7 @@ export async function generateImages({
   aspectLockHeight,
   frameTarget,
   deliverable,
+  transparentBackground = false,
   signal,
 }: {
   prompt: string;
@@ -739,6 +753,8 @@ export async function generateImages({
    * image2.6 交付物类型。两条出口都要带（同 targetWidth 教训）。
    */
   deliverable?: "svg" | "gif";
+  /** 仅 vod-nano-banana-3 支持的透明背景提示词尝试开关。 */
+  transparentBackground?: boolean;
   /**
    * 用户主动中止的信号。
    *
@@ -759,7 +775,7 @@ export async function generateImages({
   targetWidth = frameTarget?.width ?? targetWidth;
   targetHeight = frameTarget?.height ?? targetHeight;
   assertImageReferences(referencesEnabled, referencedAssets);
-  const promptWithContext = prompt;
+  const promptWithContext = withTransparentBackgroundPrompt(prompt, model, transparentBackground);
   if (signal?.aborted) throw createAiAbortError();
   if (generationId) {
     await startBackgroundImageGeneration({
@@ -780,6 +796,9 @@ export async function generateImages({
       aspectLockHeight,
       frameTarget,
       deliverable,
+      ...(supportsPromptTransparentBackground(model, transparentBackground)
+        ? { transparentBackground: true }
+        : {}),
     });
     // 启动或轮询失败直接保留原错误，不能再同步提交一次生成。
     return waitForImageGenerationTask(generationId, signal);
@@ -806,6 +825,9 @@ export async function generateImages({
     aspectLockHeight,
     frameTarget,
     deliverable,
+    ...(supportsPromptTransparentBackground(model, transparentBackground)
+      ? { transparentBackground: true }
+      : {}),
   }, "图像生成失败");
 
   return toGeneratedImagesResponse(result);
@@ -823,6 +845,12 @@ export async function startImageGenerationTask(
       ratio: resolveFrameGenerationRatio(frameTarget),
       targetWidth: frameTarget.width,
       targetHeight: frameTarget.height,
+    };
+  }
+  if (typeof input.prompt === "string") {
+    input = {
+      ...input,
+      prompt: withTransparentBackgroundPrompt(input.prompt, String(input.model || DEFAULT_IMAGE_MODEL_ID), input.transparentBackground === true),
     };
   }
   input = prepareImageTaskRequest("/api/images/tasks", input);
@@ -938,6 +966,7 @@ export async function startBackgroundImageGeneration({
   aspectLockHeight,
   frameTarget,
   deliverable,
+  transparentBackground = false,
 }: ImageTaskTracking & {
   taskId: string;
   prompt: string;
@@ -957,13 +986,14 @@ export async function startBackgroundImageGeneration({
   frameTarget?: FrameGenerationTarget;
   /** image2.6 交付物类型（svg / gif）。 */
   deliverable?: "svg" | "gif";
+  /** 仅 vod-nano-banana-3 支持的透明背景提示词尝试开关。 */
+  transparentBackground?: boolean;
 }) {
   requireAiAuth();
   frameTarget = normalizeFrameGenerationTarget(frameTarget);
   targetWidth = frameTarget?.width ?? targetWidth;
   targetHeight = frameTarget?.height ?? targetHeight;
   assertImageReferences(referencesEnabled, referencedAssets);
-  const promptWithContext = prompt;
   return startImageGenerationTask({
     taskId,
     parentTaskId,
@@ -971,7 +1001,7 @@ export async function startBackgroundImageGeneration({
     capability: "text_to_image",
     intent: "text_to_image",
     operation: "generate",
-    prompt: promptWithContext,
+    prompt,
     model,
     ratio: frameTarget ? resolveFrameGenerationRatio(frameTarget) : resolveImageRatio(ratio),
     count,
@@ -985,6 +1015,9 @@ export async function startBackgroundImageGeneration({
     aspectLockHeight,
     frameTarget,
     deliverable,
+    ...(supportsPromptTransparentBackground(model, transparentBackground)
+      ? { transparentBackground: true }
+      : {}),
   });
 }
 

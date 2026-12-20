@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import sharp from "sharp";
 import { DEFAULT_IMAGE_MODEL_ID, getImageModelFallbackAttempts } from "../shared/image-models";
+import { getImageModelCapabilities } from "../shared/image-model-capabilities";
 import * as tencentVodAigc from "./tencent-vod-aigc";
 import { getAiTaskTraceSnapshot, recordProviderTrace, runWithAiTaskTrace, type AiTaskTraceContext } from "./ai-task-context";
 import { __testAssertSourcePreservingMask, __testBuildSmartProductPrompt, __testCompositeSourcePreservingImageEdit, __testCreatePicWishForegroundRemovalMask, __testHasPicWishExpansionMargins, __testNormalizeGeneratedImageSrc, __testNormalizeGeneratedImagesToTargetAspect, __testNormalizePicWishExpansionRatio, __testParseStructuredImageText, __testPreparePicWishEraseSourceImage, __testPreparePicWishExpansionSourceImage, __testResolveHighDefinitionTargetSize, __testResolveReferenceImageRoute, __testResolveSmartProductLayout, editImageWithPrompt, extractImageText, generateImages, removeImageBackground } from "./image-generation";
@@ -103,6 +104,18 @@ describe("generated image source normalization", () => {
      */
     expect(source).toContain('const addObjectVodModels = ["vod-jimeng", "vod-og", "vod-gem"];');
     expect(source).toContain('const editPropertyVodModels = ["vod-jimeng", "vod-gem", "vod-og"];');
+    const nanoBanana3 = getImageModelCapabilities("vod-nano-banana-3");
+    expect(nanoBanana3).toMatchObject({
+      modelId: "vod-nano-banana-3",
+      displayName: "NanoBanana 3.0",
+      maxReferenceImages: 14,
+      nativeResolutions: ["1K", "2K", "4K"],
+    });
+    expect(nanoBanana3?.textToImage.support).toBe("native");
+    expect(nanoBanana3?.maskEdit.support).toBe("app-composed");
+    expect(nanoBanana3?.transparentBackground.support).toBe("prompt-only");
+    expect(nanoBanana3?.layeredSvg.support).toBe("unsupported");
+    expect(nanoBanana3?.realtimeAdjustments.support).toBe("unsupported");
 
     /**
      * 意图识别必须基于 extractUserRequest 剥出的「用户原话」，不能直接扫整段 prompt。

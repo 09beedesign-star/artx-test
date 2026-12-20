@@ -36,6 +36,12 @@ import {
   isHighCostImageModel,
 } from "../../../../shared/ai-credit-policy";
 import { DEFAULT_IMAGE_MODEL_ID } from "../../../../shared/image-models";
+import { summarizeImageModelCapabilities } from "../../../../shared/image-model-capabilities";
+
+function getImageModelCapabilitySummary(model: AiModelOption) {
+  if (!model.capabilities) return "";
+  return summarizeImageModelCapabilities(model.capabilities);
+}
 
 /**
  * 模型选择器 —— 画布与首页共用的唯一实现。
@@ -810,19 +816,39 @@ export function AssistantModelPopover({
                     </span>
                   ) : null}
                 </div>
-                {"description" in model && model.description ? (
-                  <p
-                    className="truncate"
-                    style={{
-                      color: sub,
-                      fontSize: 10,
-                      letterSpacing: 0,
-                      marginTop: 2,
-                      maxWidth: 150,
-                    }}
-                  >
-                    {model.unavailableReason || model.description}
-                  </p>
+                {"description" in model && (model.description || model.capabilities) ? (
+                  <div className="min-w-0">
+                    {model.description ? (
+                      <p
+                        className="truncate"
+                        style={{
+                          color: sub,
+                          fontSize: 10,
+                          letterSpacing: 0,
+                          marginTop: 2,
+                          maxWidth: 150,
+                        }}
+                      >
+                        {model.unavailableReason || model.description}
+                      </p>
+                    ) : null}
+                    {isImage && model.capabilities && !model.unavailableReason ? (
+                      <p
+                        className="truncate"
+                        title={getImageModelCapabilitySummary(model)}
+                        style={{
+                          color: sub,
+                          fontSize: 9,
+                          letterSpacing: 0,
+                          marginTop: 2,
+                          maxWidth: 168,
+                          opacity: 0.82,
+                        }}
+                      >
+                        {getImageModelCapabilitySummary(model)}
+                      </p>
+                    ) : null}
+                  </div>
                 ) : null}
                 {isImage && hasDefaultCount && !model.unavailableReason ? (
                   <p
