@@ -23,6 +23,7 @@ const {
   markBillingOrderPaid,
   recordAiUsage,
 } = await import("../server/admin-store.ts");
+const { quoteAiUsage } = await import("../shared/ai-credit-policy.ts");
 
 async function auth(action, payload) {
   return handleAuthAction(action, payload);
@@ -146,32 +147,30 @@ try {
   const overviewBeforePolicy = await admin("GET", "/api/admin/overview", adminToken);
   assert.equal(overviewBeforePolicy.status, 200);
   const policies = overviewBeforePolicy.body.overview.aiBillingPolicies;
-  const discounts = overviewBeforePolicy.body.overview.planDiscounts;
-  const editedTextBaseCredits = 9;
-  const editedPolicies = policies.map((policy) => policy.capabilityKey === "text_generation"
-    ? { ...policy, baseCredits: editedTextBaseCredits }
-    : policy
-  );
+  const pricing = overviewBeforePolicy.body.overview.aiPricingSummary;
+  assert.ok(Array.isArray(policies) && policies.length > 0, "overview should expose capability pricing compatibility projection");
+  assert.ok(pricing?.imageModels?.length > 0, "overview should expose model-level pricing projection");
+  assert.equal(pricing.pricingCreditsPerCny, 372, "overview should expose the shared pricing pressure ratio");
+  assert.equal(pricing.marginFloor, 0.55, "overview should expose the shared margin floor");
   const missingPolicyConfirmation = await admin("POST", "/api/admin/ai-billing-policies/save", adminToken, {
     policies: [],
     planDiscounts: [],
   });
-  assert.equal(missingPolicyConfirmation.status, 409, "policy save should require confirmation");
+  assert.equal(missingPolicyConfirmation.status, 409, "AI pricing save must remain read-only");
 
-  const savePolicy = await admin("POST", "/api/admin/ai-billing-policies/save", adminToken, {
-    policies: editedPolicies.map((policy) => ({
+  const rejectedPolicySave = await admin("POST", "/api/admin/ai-billing-policies/save", adminToken, {
+    policies: policies.map((policy) => ({
       capability: policy.capabilityKey || policy.capability,
       label: policy.capability,
       billingUnit: policy.unit === "按张" ? "per_image" : "per_request",
-      baseCredits: policy.baseCredits,
+      baseCredits: 9,
       estimatedCostPerUnit: policy.estimatedCostPerUnit,
       providerDefault: policy.provider,
     })),
-    planDiscounts: discounts,
+    planDiscounts: [],
     confirmation: "CONFIRM_AI_BILLING_POLICY",
   });
-  assert.equal(savePolicy.status, 200, "policy save should succeed");
-  assert.ok(savePolicy.body.auditLogs.some((entry) => entry.action === "更新 AI 扣分策略"), "policy save should write audit log");
+  assert.equal(rejectedPolicySave.status, 409, "AI pricing save must reject attempts to override the code source");
 
   const textTask = await recordAiUsage({
     userId: ordinaryUser.id,
@@ -183,9 +182,8 @@ try {
     status: "success",
     outputUnits: 1,
   });
-  const liteMultiplier = discounts.find((item) => item.planId === "lite")?.multiplier || 1;
-  const expectedTextCredits = Math.max(1, Math.round(editedTextBaseCredits * liteMultiplier));
-  assert.equal(textTask.chargedCredits, expectedTextCredits, "edited text policy should include current plan multiplier");
+  const expectedTextCredits = quoteAiUsage({ capability: "text_generation", planId: "lite" }).chargedCredits;
+  assert.equal(textTask.chargedCredits, expectedTextCredits, "text billing must remain on the shared code source after a rejected admin override");
 
   const selectedUserId = ordinaryUser.id;
   const unconfirmedLargeAdjustment = await admin("POST", "/api/admin/credits/adjust", adminToken, {

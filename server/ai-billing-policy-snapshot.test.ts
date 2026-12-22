@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AI_CREDIT_POLICIES, AI_PLAN_DISCOUNTS } from "../shared/ai-credit-policy";
+import { AI_CREDIT_POLICIES, AI_IMAGE_MODEL_CREDIT_POLICIES, AI_IMAGE_RESOLUTION_POLICIES, AI_MARGIN_FLOOR, AI_PLAN_DISCOUNTS, AI_PRICING_CREDITS_PER_CNY, estimatedAiMargin, quoteAiUsage } from "../shared/ai-credit-policy";
 
 /**
  * AI 计费策略「快照固化」防回归测试（2026-09-13 线上事故后新增）
@@ -187,6 +187,61 @@ describe("AI 计费策略：库里的历史快照不得覆盖代码常量", () =
     expect(studio.discount.multiplier).toBe(1);
     // 展示价 = 实扣价：前台读的是 shared 常量，两边必须算出同一个数。
     expect(lite.chargedCredits).toBe(studio.chargedCredits);
+  });
+});
+
+describe("AI 后台模型价格投影与真实报价一致", () => {
+  it("overview 直接投影模型、分辨率、充值换算和毛利底线", async () => {
+    const { handleAdminApiRequest } = await loadAdminStore();
+    const { handleAuthAction } = await import("./auth-store");
+    const login = await handleAuthAction("login", { username: "admin@example.com", password: "secure-admin-password" });
+    expect(login.status).toBe(200);
+    const token = (login.body as { token: string }).token;
+    const response = await handleAdminApiRequest("GET", "/api/admin/overview", `Bearer ${token}`, {});
+    expect(response.status).toBe(200);
+    const summary = (response.body as { overview: { aiPricingSummary: { pricingCreditsPerCny: number; marginFloor: number; rechargeRates: unknown[]; imageModels: Array<{ model: string; resolutions: Array<{ tier: string; estimatedCost: number; chargedCredits: number; margin: number }> }> } } }).overview.aiPricingSummary;
+    expect(summary.pricingCreditsPerCny).toBe(AI_PRICING_CREDITS_PER_CNY);
+    expect(summary.marginFloor).toBe(AI_MARGIN_FLOOR);
+    expect(summary.rechargeRates.length).toBeGreaterThan(0);
+    const model = AI_IMAGE_MODEL_CREDIT_POLICIES[0];
+    const row = summary.imageModels.find((item) => item.model === model.model);
+    expect(row).toBeTruthy();
+    for (const resolution of AI_IMAGE_RESOLUTION_POLICIES) {
+      const projected = row?.resolutions.find((item) => item.tier === resolution.tier);
+      const expected = quoteAiUsage({ capability: "text_to_image", model: model.model, resolutionTier: resolution.tier, outputCount: 1 });
+      expect(projected).toMatchObject({
+        estimatedCost: expected.estimatedCost,
+        chargedCredits: expected.chargedCredits,
+        margin: estimatedAiMargin(expected.chargedCredits, expected.estimatedCost),
+      });
+      expect(projected?.margin).toBeGreaterThanOrEqual(AI_MARGIN_FLOOR - 1e-12);
+    }
+  });
+
+  it("旧快照不能通过只读旧接口或保存路由改变共享计价", async () => {
+    await seedStaleSnapshot();
+    const { handleAdminApiRequest } = await loadAdminStore();
+    const { handleAuthAction } = await import("./auth-store");
+    const login = await handleAuthAction("login", { username: "admin@example.com", password: "secure-admin-password" });
+    const token = (login.body as { token: string }).token;
+    const read = await handleAdminApiRequest("GET", "/api/admin/ai-billing-policies", `Bearer ${token}`, {});
+    expect(read.status).toBe(200);
+    expect((read.body as { policies: typeof AI_CREDIT_POLICIES }).policies).toEqual(AI_CREDIT_POLICIES);
+    const rejected = await handleAdminApiRequest("POST", "/api/admin/ai-billing-policies/save", `Bearer ${token}`, {
+      policies: STALE_SNAPSHOT_POLICIES,
+      planDiscounts: STALE_SNAPSHOT_DISCOUNTS,
+      confirmation: "CONFIRM_AI_BILLING_POLICY",
+    });
+    expect(rejected.status).toBe(409);
+    const quote = await handleAdminApiRequest("GET", "/api/admin/overview", `Bearer ${token}`, {});
+    expect((quote.body as { overview: { aiBillingPolicies: typeof AI_CREDIT_POLICIES } }).overview.aiBillingPolicies).toEqual(AI_CREDIT_POLICIES.map((item) => ({
+      capability: item.label,
+      capabilityKey: item.capability,
+      unit: item.billingUnit === "per_image" ? "按张" : "按次",
+      baseCredits: item.baseCredits,
+      estimatedCostPerUnit: item.estimatedCostPerUnit,
+      provider: item.providerDefault,
+    })));
   });
 });
 

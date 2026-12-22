@@ -495,6 +495,37 @@ type SubscriptionSummary = {
   orderCount: number;
 };
 
+type AdminAiPricingSummary = {
+  pricingCreditsPerCny: number;
+  marginFloor: number;
+  rechargeRates: Array<{ minAmount: number; creditsPerHkd: number; label: string }>;
+  membershipRates: Array<{ planId: string; cycleId: string; price: number; totalCredits: number; creditsPerPeriod: number; creditsPerYuan: number }>;
+  imageModels: Array<{
+    model: string;
+    capability: string;
+    provider: string;
+    costSource: "vod-list" | "estimate";
+    inputCost: number;
+    originalCredits: number;
+    resolutions: Array<{
+      tier: "1k" | "2k" | "4k" | "8k";
+      label: string;
+      nativeUpstream: boolean;
+      estimatedCost: number;
+      chargedCredits: number;
+      margin: number;
+    }>;
+  }>;
+  threeDModels: Array<{
+    model: string;
+    capability: string;
+    provider: string;
+    estimatedCost: number;
+    chargedCredits: number;
+    margin: number;
+  }>;
+};
+
 type OverviewData = {
   metrics: {
     todayRevenue: number;
@@ -508,6 +539,7 @@ type OverviewData = {
   };
   operationsQueue: Array<{ title: string; body: string; priority: string; section?: AdminSection }>;
   maturity: Array<{ label: string; value: number }>;
+  aiPricingSummary?: AdminAiPricingSummary;
   aiCostSummary?: {
     totalEstimatedCost: number;
     totalChargedCredits: number;
@@ -515,19 +547,6 @@ type OverviewData = {
     failedCount: number;
     avgGrossMargin: number;
   };
-  aiBillingPolicies?: Array<{
-    capability: string;
-    capabilityKey?: string;
-    unit: string;
-    baseCredits: number;
-    estimatedCostPerUnit: number;
-    provider: string;
-  }>;
-  planDiscounts?: Array<{
-    planId: string;
-    multiplier: number;
-    label: string;
-  }>;
   signupInitialCredits?: {
     enabled: boolean;
     credits: number;
@@ -878,8 +897,6 @@ function AdminPrototypePage() {
   const [giftHighRiskConfirmed, setGiftHighRiskConfirmed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState("正在连接后台数据接口：/api/admin/overview。");
-  const [policyDraft, setPolicyDraft] = useState<Array<{ capability: string; capabilityKey?: string; unit: string; baseCredits: number; estimatedCostPerUnit: number; provider: string }>>([]);
-  const [discountDraft, setDiscountDraft] = useState<Array<{ planId: string; multiplier: number; label: string }>>([]);
   /**
    * 注册初始额度草稿。
    * credits / expiryDays 存字符串而不是 number：输入框里用户会有中间态
@@ -967,8 +984,6 @@ function AdminPrototypePage() {
       }
       const nextData = normalizeAdminPayload(payload);
       setAdminData(nextData);
-      setPolicyDraft(nextData.overview?.aiBillingPolicies || []);
-      setDiscountDraft(nextData.overview?.planDiscounts || []);
       const signupConfig = nextData.overview?.signupInitialCredits;
       if (signupConfig) {
         setSignupCreditsDraft({
@@ -1459,35 +1474,6 @@ function AdminPrototypePage() {
     setAlertsOpen(false);
     setRiskView("urgent");
     setActiveSection("risk");
-  }
-
-  function handlePolicyDraftChange(index: number, key: "baseCredits" | "estimatedCostPerUnit", value: string) {
-    setPolicyDraft((current) => current.map((item, itemIndex) => itemIndex === index ? {
-      ...item,
-      [key]: Number(value) || 0,
-    } : item));
-  }
-
-  function handleDiscountDraftChange(index: number, value: string) {
-    setDiscountDraft((current) => current.map((item, itemIndex) => itemIndex === index ? {
-      ...item,
-      multiplier: Number(value) || 1,
-    } : item));
-  }
-
-  function handleSaveAiPolicies() {
-    adminPost("/api/admin/ai-billing-policies/save", {
-      policies: policyDraft.map((item) => ({
-        capability: item.capabilityKey || item.capability,
-        label: item.capability,
-        billingUnit: item.unit === "按张" ? "per_image" : "per_request",
-        baseCredits: item.baseCredits,
-        estimatedCostPerUnit: item.estimatedCostPerUnit,
-        providerDefault: item.provider,
-      })),
-      planDiscounts: discountDraft,
-      confirmation: "CONFIRM_AI_BILLING_POLICY",
-    }, "AI 扣分策略和套餐折扣已保存。");
   }
 
   function handleSaveSignupInitialCredits() {
@@ -2439,59 +2425,82 @@ function AdminPrototypePage() {
               };
             })}
           />
-          <DataList
-            title="AI 扣分策略配置"
-            description="所有 AI 能力按统一策略表结算，并叠加套餐档位折扣。"
-            rows={[]}
-          />
           <div className="rounded-md border border-white/10 bg-slate-950/35 p-4">
-            <div className="mb-3 flex items-center justify-between">
+            <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
               <div>
-                <h3 className="text-sm font-semibold">AI 扣分策略配置区</h3>
-                <p className="mt-1 text-xs text-slate-400">修改后会直接影响服务端真实扣分与后台毛利统计。</p>
+                <h3 className="text-sm font-semibold">AI 模型价格 / 成本对照</h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  只读投影：模型成本、积分扣费、充值兑换和毛利均来自共享计价事实源，后台编辑不会覆盖真实结算。
+                </p>
               </div>
-              <Button className="w-full bg-cyan-300 text-slate-950 hover:bg-cyan-200 sm:w-auto" onClick={handleSaveAiPolicies}>
-                保存策略
-              </Button>
+              {adminData.overview?.aiPricingSummary && (
+                <div className="shrink-0 text-right text-xs text-slate-400">
+                  <div>{adminData.overview.aiPricingSummary.pricingCreditsPerCny} 积分 / ¥1</div>
+                  <div>最低毛利 {(adminData.overview.aiPricingSummary.marginFloor * 100).toFixed(0)}%</div>
+                </div>
+              )}
             </div>
-            <div className="space-y-3">
-              {policyDraft.map((policy, index) => (
-                <div key={policy.capability} className="grid gap-3 rounded-md border border-white/8 bg-white/[0.03] p-3 md:grid-cols-[1.4fr_120px_120px_1fr]">
-                  <div>
-                    <div className="text-sm font-medium">{policy.capability}</div>
-                    <div className="text-xs text-slate-500">{policy.unit} · {policy.provider}</div>
-                  </div>
-                  <Input
-                    value={String(policy.baseCredits)}
-                    onChange={(event) => handlePolicyDraftChange(index, "baseCredits", event.target.value)}
-                    className="border-white/12 bg-white/5"
-                  />
-                  <Input
-                    value={String(policy.estimatedCostPerUnit)}
-                    onChange={(event) => handlePolicyDraftChange(index, "estimatedCostPerUnit", event.target.value)}
-                    className="border-white/12 bg-white/5"
-                  />
-                  <div className="text-xs text-slate-400 flex items-center">
-                    当前供应商：{policy.provider}
-                  </div>
+            <div className="mb-4 grid gap-2 sm:grid-cols-3">
+              {(adminData.overview?.aiPricingSummary?.rechargeRates || []).map((tier) => (
+                <div key={tier.minAmount} className="rounded-md border border-white/8 bg-white/[0.03] p-3 text-xs">
+                  <div className="font-medium text-slate-200">HKD {tier.minAmount}+ · {tier.label}</div>
+                  <div className="mt-1 text-slate-400">{tier.creditsPerHkd} 积分 / HKD</div>
                 </div>
               ))}
-              {!policyDraft.length && (
-                <EmptyPanel title="暂无 AI 扣分策略" body="接口未返回策略前，不展示任何演示策略。" />
-              )}
-              <div className="grid min-w-0 gap-3 xl:grid-cols-2">
-                {discountDraft.map((discount, index) => (
-                  <div key={discount.planId} className="rounded-md border border-white/8 bg-white/[0.03] p-3">
-                    <div className="text-sm font-medium">{discount.planId} 套餐折扣</div>
-                    <div className="mt-1 text-xs text-slate-500">{discount.label}</div>
-                    <Input
-                      value={String(discount.multiplier)}
-                      onChange={(event) => handleDiscountDraftChange(index, event.target.value)}
-                      className="mt-3 border-white/12 bg-white/5"
-                    />
+            </div>
+            <div className="mb-4 overflow-x-auto rounded-md border border-white/8 bg-white/[0.02] p-3 text-xs">
+              <div className="mb-2 font-medium text-slate-200">在售会员兑换口径（只读）</div>
+              <div className="flex min-w-[720px] gap-2">
+                {(adminData.overview?.aiPricingSummary?.membershipRates || []).map((rate) => (
+                  <div key={`${rate.planId}-${rate.cycleId}`} className="min-w-[150px] rounded-md border border-white/8 bg-white/[0.03] p-2 text-slate-400">
+                    <div className="font-medium text-slate-200">{rate.planId} · {rate.cycleId}</div>
+                    <div className="mt-1">HKD {rate.price} · {rate.creditsPerPeriod.toLocaleString()} / 月</div>
+                    <div className="mt-1">累计 {rate.totalCredits.toLocaleString()} · {rate.creditsPerYuan.toFixed(1)} 积分/HKD</div>
                   </div>
                 ))}
               </div>
+            </div>
+            <div className="min-w-0 overflow-x-auto rounded-md border border-white/10">
+              <table className="min-w-[980px] w-full text-left text-xs">
+                <thead className="bg-white/[0.04] text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2">模型 / 供应商</th>
+                    <th className="px-3 py-2">成本来源</th>
+                    <th className="px-3 py-2">输入图成本</th>
+                    <th className="px-3 py-2">1K</th>
+                    <th className="px-3 py-2">2K</th>
+                    <th className="px-3 py-2">4K</th>
+                    <th className="px-3 py-2">8K</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(adminData.overview?.aiPricingSummary?.imageModels || []).map((row) => (
+                    <tr key={row.model} className="border-t border-white/8 align-top">
+                      <td className="px-3 py-2">
+                        <div className="font-medium text-slate-100">{row.model}</div>
+                        <div className="mt-1 text-slate-500">{row.provider} · 原始锚点 {row.originalCredits} 积分</div>
+                      </td>
+                      <td className="px-3 py-2 text-slate-400">{row.costSource === "vod-list" ? "VOD 刊例" : "暂估"}</td>
+                      <td className="px-3 py-2 text-slate-400">¥{row.inputCost.toFixed(4)} / 张</td>
+                      {row.resolutions.map((resolution) => (
+                        <td key={resolution.tier} className="px-3 py-2">
+                          <div className="font-medium text-slate-100">{resolution.chargedCredits} 积分</div>
+                          <div className="mt-1 text-slate-500">¥{resolution.estimatedCost.toFixed(4)} · 毛利 {(resolution.margin * 100).toFixed(0)}%</div>
+                          {!resolution.nativeUpstream && <div className="mt-1 text-amber-300/80">本地放大</div>}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                  {(adminData.overview?.aiPricingSummary?.threeDModels || []).map((row) => (
+                    <tr key={row.model} className="border-t border-white/8 align-top">
+                      <td className="px-3 py-2"><div className="font-medium text-slate-100">{row.model}</div><div className="mt-1 text-slate-500">{row.provider} · 3D</div></td>
+                      <td className="px-3 py-2 text-slate-400">共享成本表</td>
+                      <td className="px-3 py-2 text-slate-400">—</td>
+                      <td colSpan={4} className="px-3 py-2"><span className="font-medium text-slate-100">{row.chargedCredits} 积分 / 次</span><span className="ml-2 text-slate-500">¥{row.estimatedCost.toFixed(2)} · 毛利 {(row.margin * 100).toFixed(0)}%</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </div>
           <div className="rounded-md border border-white/10 bg-slate-950/35 p-4">

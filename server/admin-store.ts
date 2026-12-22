@@ -2,9 +2,10 @@ import crypto from "node:crypto";
 import { accessSync, constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { AI_BILLING_BLOCKED_MESSAGES, AI_CREDIT_GRACE_DAILY_CAP, AI_CREDIT_GRACE_LIMIT, AI_CREDIT_POLICIES, AI_IMAGE_MODEL_CREDIT_POLICIES, AI_PLAN_DISCOUNTS, estimatedAiMargin, quoteAiUsage, type AiQuoteInput, isHighQualityImageModel, isImageModelAllowedForFreePlan, resolveImageResolutionTier, type AiBillingCapability, type AiBillingPolicy, type AiPlanDiscountPolicy } from "../shared/ai-credit-policy";
+import { AI_BILLING_BLOCKED_MESSAGES, AI_CREDIT_GRACE_DAILY_CAP, AI_CREDIT_GRACE_LIMIT, AI_CREDIT_POLICIES, AI_IMAGE_MODEL_CREDIT_POLICIES, AI_IMAGE_RESOLUTION_POLICIES, AI_MARGIN_FLOOR, AI_PLAN_DISCOUNTS, AI_PRICING_CREDITS_PER_CNY, AI_THREED_MODEL_CREDIT_POLICIES, estimatedAiMargin, getAiImageModelCreditPolicy, quoteAiUsage, type AiQuoteInput, isHighQualityImageModel, isImageModelAllowedForFreePlan, resolveImageResolutionTier, type AiBillingCapability, type AiBillingPolicy, type AiPlanDiscountPolicy } from "../shared/ai-credit-policy";
 import {
   BILLING_CYCLES,
+  CREDIT_RECHARGE_TIERS,
   MEMBERSHIP_PLANS,
   FREE_PLAN,
   FREE_PLAN_ID,
@@ -79,6 +80,7 @@ async function syncUserCreditsToAuthStore(userId: string, newCredits: number): P
     // 积分已写入 admin-data，可以通过修复脚本手动同步
   }
 }
+import { isVodModelId } from "../shared/image-models";
 import { getAllProviderBilling } from "./provider-billing";
 import { DEFAULT_GIFT_EXPIRY_DAYS, GIFT_LEDGER_TYPE, grantCredits } from "./credit-gifting";
 import { settleVoiceRemainder } from "../shared/voice-input";
@@ -555,6 +557,46 @@ type PricingPlan = {
   credits: number;
   channel: string;
   status: "active" | "draft";
+};
+
+type AdminAiPriceMatrixRow = {
+  model: string;
+  capability: AiBillingCapability;
+  provider: string;
+  costSource: "vod-list" | "estimate";
+  inputCost: number;
+  originalCredits: number;
+  resolutions: Array<{
+    tier: "1k" | "2k" | "4k" | "8k";
+    label: string;
+    nativeUpstream: boolean;
+    estimatedCost: number;
+    chargedCredits: number;
+    margin: number;
+  }>;
+};
+
+type AdminAiPricingSummary = {
+  pricingCreditsPerCny: number;
+  marginFloor: number;
+  rechargeRates: Array<{ minAmount: number; creditsPerHkd: number; label: string }>;
+  membershipRates: Array<{
+    planId: string;
+    cycleId: string;
+    price: number;
+    totalCredits: number;
+    creditsPerPeriod: number;
+    creditsPerYuan: number;
+  }>;
+  imageModels: AdminAiPriceMatrixRow[];
+  threeDModels: Array<{
+    model: string;
+    capability: "text_to_3d";
+    provider: string;
+    estimatedCost: number;
+    chargedCredits: number;
+    margin: number;
+  }>;
 };
 
 type AdminData = {
@@ -3526,6 +3568,65 @@ export function summarizeSubscriptionOrders(data: AdminData, nowMs = Date.now())
   };
 }
 
+function buildAdminAiPricingSummary(): AdminAiPricingSummary {
+  const imageModels = AI_IMAGE_MODEL_CREDIT_POLICIES.map((policy) => ({
+    model: policy.model,
+    capability: "text_to_image" as const,
+    provider: isVodModelId(policy.model) ? "腾讯云 VOD" : "BKEEL",
+    costSource: policy.costSource,
+    inputCost: policy.inputCost,
+    originalCredits: policy.originalCredits,
+    resolutions: AI_IMAGE_RESOLUTION_POLICIES.map((resolution) => {
+      const quote = quoteAiUsage({
+        capability: "text_to_image",
+        model: policy.model,
+        resolutionTier: resolution.tier,
+        outputCount: 1,
+      });
+      return {
+        tier: resolution.tier,
+        label: resolution.label,
+        nativeUpstream: resolution.nativeUpstream,
+        estimatedCost: quote.estimatedCost,
+        chargedCredits: quote.chargedCredits,
+        margin: estimatedAiMargin(quote.chargedCredits, quote.estimatedCost),
+      };
+    }),
+  }));
+  const threeDModels = AI_THREED_MODEL_CREDIT_POLICIES.map((policy) => ({
+    model: policy.model,
+    capability: "text_to_3d" as const,
+    provider: "腾讯云 VOD",
+    estimatedCost: policy.estimatedCostPerGeneration,
+    chargedCredits: policy.creditsPerGeneration,
+    margin: estimatedAiMargin(policy.creditsPerGeneration, policy.estimatedCostPerGeneration),
+  }));
+  return {
+    pricingCreditsPerCny: AI_PRICING_CREDITS_PER_CNY,
+    marginFloor: AI_MARGIN_FLOOR,
+    rechargeRates: CREDIT_RECHARGE_TIERS.map((tier) => ({
+      minAmount: tier.minAmount,
+      creditsPerHkd: tier.creditsPerHkd,
+      label: tier.label,
+    })),
+    membershipRates: MEMBERSHIP_PLANS
+      .filter((plan) => SUBSCRIPTION_PLAN_IDS.includes(plan.id))
+      .flatMap((plan) => BILLING_CYCLES.map((cycle) => {
+        const quote = getPlanQuote(plan, cycle);
+        return {
+          planId: plan.id,
+          cycleId: cycle.id,
+          price: quote.price,
+          totalCredits: quote.totalCredits,
+          creditsPerPeriod: quote.creditsPerPeriod,
+          creditsPerYuan: quote.creditsPerYuan,
+        };
+      })),
+    imageModels,
+    threeDModels,
+  };
+}
+
 function dashboard(data: AdminData) {
   const paidOrders = data.orders.filter((order) => order.status === "paid");
   const paymentExceptions = data.orders.filter((order) => order.status === "failed" || order.reconciliation !== "matched").length;
@@ -3549,6 +3650,7 @@ function dashboard(data: AdminData) {
       highRiskEvents: data.riskEvents.filter((event) => event.severity === "high" && event.status !== "mitigated").length,
     },
     aiCostSummary: costSummary,
+    aiPricingSummary: buildAdminAiPricingSummary(),
     operationsQueue: data.alerts.map((alert) => ({
       title: alert.title,
       body: alert.detail,
@@ -3562,7 +3664,8 @@ function dashboard(data: AdminData) {
       { label: "AI 任务追踪", value: 74 },
       { label: "风控审计", value: 66 },
     ],
-    aiBillingPolicies: (data.aiBillingPolicies || AI_CREDIT_POLICIES).map((item) => ({
+    // 兼容旧版后台的 capability 投影；真实模型价格见 aiPricingSummary，直接来自 quoteAiUsage。
+    aiBillingPolicies: AI_CREDIT_POLICIES.map((item) => ({
       capability: item.label,
       capabilityKey: item.capability,
       unit: item.billingUnit === "per_image" ? "按张" : "按次",
@@ -4347,8 +4450,9 @@ export async function handleAdminApiRequest(
     return {
       status: 200,
       body: {
-        policies: data.aiBillingPolicies || AI_CREDIT_POLICIES,
-        planDiscounts: data.aiPlanDiscounts || AI_PLAN_DISCOUNTS,
+        policies: AI_CREDIT_POLICIES,
+        planDiscounts: AI_PLAN_DISCOUNTS,
+        pricing: buildAdminAiPricingSummary(),
       },
     };
   }
@@ -5323,36 +5427,9 @@ export async function handleAdminApiRequest(
   }
 
   if (method === "POST" && route === "ai-billing-policies/save") {
-    if (!hasConfirmation(body, "CONFIRM_AI_BILLING_POLICY")) {
-      return jsonError(409, "更新 AI 扣分策略需要二次确认");
-    }
-    const policies = Array.isArray(body.policies) ? body.policies : [];
-    const planDiscounts = Array.isArray(body.planDiscounts) ? body.planDiscounts : [];
-    data.aiBillingPolicies = policies.map((item) => ({
-      capability: String(item.capability),
-      label: String(item.label),
-      billingUnit: item.billingUnit === "per_image" ? "per_image" : "per_request",
-      baseCredits: Number(item.baseCredits) || 1,
-      perOutputCredits: Number(item.perOutputCredits) || 0,
-      estimatedCostPerUnit: Number(item.estimatedCostPerUnit) || 0,
-      providerDefault: String(item.providerDefault || item.provider || "OpenAI"),
-    })) as AiBillingPolicy[];
-    data.aiPlanDiscounts = planDiscounts.map((item) => ({
-      planId: String(item.planId),
-      multiplier: Number(item.multiplier) || 1,
-      label: String(item.label || `${item.planId}`),
-    })) as AiPlanDiscountPolicy[];
-
-    appendAuditLog(data, actor, {
-      action: "更新 AI 扣分策略",
-      target: "ai-billing-policies",
-      after: {
-        policyCount: data.aiBillingPolicies.length,
-        discountCount: data.aiPlanDiscounts.length,
-      },
-    });
-    await saveAdminData(data);
-    return { status: 200, body: fullPayload(data) };
+    // AI 价格是 shared/ai-credit-policy.ts 的代码事实源，不接受后台覆盖。
+    // 保留旧路由仅为给旧客户端明确失败，不让“保存成功但实际不生效”继续存在。
+    return jsonError(409, "AI 价格与成本由共享计价事实源管理，后台仅支持只读查看");
   }
 
   if (method === "GET" && route === "invites") {
