@@ -92,11 +92,7 @@ export type SmartCommerceBackgroundMode = "template" | "prompt";
  * 更慢的生成速度和更大的图片体积，收益却看不见。
  * 默认值的意义就在于服务那些不做选择的人，所以缺省取最实用的一档。
  *
- * ⚠️ 这里**不是**为了省用户积分，别在别处这么解释。
- *    smart_background 是 per_request 固定 480 积分（ai-credit-policy.ts:134），
- *    而分辨率系数只作用于 text_to_image（同文件 :352 的 capability 判断）——
- *    电商链路无论出 1K 还是 4K，扣的积分**一模一样**。
- *    真实收益是生成更快、传输与存储更省，以及 PicWish 侧的算力占用更低。
+ * 默认尺寸主要考虑生成速度与传输体积，积分按智能背景的整次请求报价。
  *
  * ⚠️ 只改默认值，不动可选项：2K / 4K 完整保留，
  *    用户主动点选高分辨率时行为与改动前逐位一致。
@@ -2428,7 +2424,7 @@ export function SmartCommerceProductDialog({
                   ))}
                 </div>
                 <div className="mt-2 rounded-md px-2.5 py-2 text-[10px] leading-relaxed" style={{ background: colors.surfaceStrong, border: `1px solid ${colors.border}`, color: colors.muted }}>
-                  💡 智能产品采用<span style={{ color: colors.text, fontWeight: 500 }}>批次计费</span>：生成 1 张和 9 张消耗的总积分相同。<span style={{ color: colors.accent }}>建议一次生成多张</span>，单张成本更低。
+                  智能产品按整次请求计费，<span style={{ color: colors.text, fontWeight: 500 }}>总积分可能随生成张数增加</span>。请按需选择张数。
                 </div>
               </div>
 

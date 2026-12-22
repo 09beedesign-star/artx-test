@@ -319,6 +319,7 @@ export type VodImageGenerationResult = {
   files?: VodImageFileMetadata[];
   taskId: string;
   model: string;
+  referenceImageCount?: number;
 };
 
 /**
@@ -630,7 +631,7 @@ export const __testVodRequestLimits = {
   targetBytes: VOD_PAYLOAD_TARGET_BYTES,
 };
 
-export async function createVodImageTask(input: VodImageGenerationInput): Promise<{ taskId: string }> {
+export async function createVodImageTask(input: VodImageGenerationInput): Promise<{ taskId: string; model: string; referenceImageCount: number }> {
   const config = getConfig();
   const { modelName, modelVersion } = resolveModelAndVersion(input.model, input.modelVersion);
   console.log("[vod-aigc] create task", JSON.stringify({
@@ -716,7 +717,15 @@ export async function createVodImageTask(input: VodImageGenerationInput): Promis
   const taskId = result.Response.TaskId;
   console.log("[vod-aigc] task created, taskId:", taskId);
 
-  return { taskId };
+  // 按实际提交的族和版本反查站点型号。别名取首个规范项，未知请求可能已回落 GEM/3.1。
+  const key = Object.keys(MODEL_VERSION_MAP).find(id =>
+    resolveModelName(id) === modelName && MODEL_VERSION_MAP[id] === modelVersion,
+  );
+  return {
+    taskId,
+    model: key ? `vod-${key}` : `vod-${modelName.toLowerCase()}-${modelVersion}`,
+    referenceImageCount: payload.FileInfos?.filter(file => file.ReferenceType !== "mask").length ?? 0,
+  };
 }
 
 export async function getVodTaskDetail(taskId: string): Promise<TaskDetail> {
@@ -803,7 +812,7 @@ export async function pollVodTask(taskId: string, maxAttempts = 120, intervalMs 
 }
 
 export async function generateImageWithVod(input: VodImageGenerationInput): Promise<VodImageGenerationResult> {
-  const { taskId } = await createVodImageTask(input);
+  const { taskId, model, referenceImageCount } = await createVodImageTask(input);
 
   const result = await pollVodTask(taskId);
 
@@ -821,7 +830,8 @@ export async function generateImageWithVod(input: VodImageGenerationInput): Prom
     images: result.images,
     files: result.files,
     taskId,
-    model: input.model || "gem",
+    model,
+    referenceImageCount,
   };
 }
 

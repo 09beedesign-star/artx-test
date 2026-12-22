@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertStripKeptSource, stripSourceComments } from "../shared/strip-source-comments";
-import { DEFAULT_IMAGE_MODEL_ID } from "../shared/image-models";
+import { DEFAULT_IMAGE_MODEL_ID, SMART_TEXT_EDIT_AI_MODEL_ID } from "../shared/image-models";
 
 /**
  * AI 能力「事前余额校验」回归测试。
@@ -144,7 +144,7 @@ describe("AI 事前余额校验：0 积分不得放行", () => {
     );
 
     expect(error.code).toBe("NO_SUBSCRIPTION");
-    expect(error.requiredCredits).toBe(20);
+    expect(error.requiredCredits).toBe(50);
   });
 
   it("额度不够支付多张图时，按多张的总价拦截", async () => {
@@ -212,7 +212,7 @@ describe("AI 事前余额校验：auto 模型与新用户注册积分（2026-09-
     })).resolves.toBeUndefined();
   });
 
-  it("⭐⭐ auto + 9:16 2K（1440×2560）估价 ≈ 150，350 注册积分足够", async () => {
+  it("⭐⭐ auto + 9:16 2K（1440×2560）估价 160，350 注册积分足够", async () => {
     await seedUser({ credits: 350, plan: "Free" });
     const { assertUserCanAffordAiUsage } = await loadAdminStore();
 
@@ -287,15 +287,7 @@ describe("AI 事前余额校验：容差垫付（差一点由平台补足）", (
     expect(error.availableCredits).toBe(45);
   });
 
-  /**
-   * ⭐⭐ 这条是容差策略里最容易踩的坑。
-   *
-   * text_generation 恰好 20 积分，正好等于容差上限 AI_CREDIT_GRACE_LIMIT。
-   * 只要把「用户必须自付一部分」写成 `shortfall <= LIMIT` 而不要求余额 > 0，
-   * 0 积分用户的差额就是 20 —— 全额垫付，等于把上一轮刚堵上的
-   * 「0 积分不可用 AI」原样开回来，而且是无限次。
-   */
-  it("⭐⭐ 0 积分 + 文本能力（恰好 20 积分）：不得全额垫付，必须拦截", async () => {
+  it("0 积分 + 文本能力：不得全额垫付，必须拦截", async () => {
     await seedUser({ credits: 0, plan: "Free" });
     const { assertUserCanAffordAiUsage } = await loadAdminStore();
 
@@ -621,6 +613,87 @@ describe("AI 事后扣费：平台垫付必须落账", () => {
       riskEvents: Array<Record<string, any>>;
     };
   }
+
+  it("生产入口：含输入图及记忆的报价、余额拦截、成功实扣和失败零扣一致", async () => {
+    const { routePricing } = await import("./ai-route-pricing");
+    const tracking = { capabilityKey: "text_to_image", model: "vod-og26-sunburst-medium" } as const;
+    const request = { prompt: "请导出SVG", count: 4, targetWidth: 4096, targetHeight: 4096,
+      images: [{ src: "test-image" }], maskDataUrl: "test-mask", imageBilling: { model: "vod-gg36", referenceImageCount: 0 } };
+    const { capability, ...estimate } = routePricing(tracking, request);
+    expect(estimate).toMatchObject({ model: tracking.model, outputCount: 1, referenceImageCount: 1, resolutionTier: "1k", deliverable: "svg" });
+    const userMemoryContext = "有内容";
+    await seedUser({ credits: 300 });
+    const store = await loadAdminStore();
+    const quote = await store.quoteAdminAiUsage({ ...estimate, capability, userMemoryContext });
+    expect(quote).toMatchObject({ chargedCredits: 365, estimatedCost: 0.428 });
+    const error = await expectBillingRejection(store.assertUserCanAffordAiUsage({
+      ...estimate, userId: "user-1", capabilityKey: capability, userMemoryContext,
+    }));
+    expect(error.requiredCredits).toBe(365);
+    await seedUser({ credits: 1000 });
+    const fresh = await loadAdminStore();
+    const receipt = { model: tracking.model, resolutionTier: "1k", referenceImageCount: 1, deliverable: "svg" };
+    const actual = routePricing(tracking, request, { imageBilling: receipt, images: [{ width: 1024, height: 1024 }] });
+    const input = { ...actual, userId: "user-1", username: "tester@example.com", capabilityKey: capability, capability: "图片生成",
+      model: actual.model!, provider: "VOD", outputUnits: 1, userMemoryContext };
+    const task = await fresh.recordAiUsage({ ...input, status: "success" });
+    expect(task).toMatchObject({ chargedCredits: 365, referenceImageCount: 1, estimatedCost: 0.428, deliverable: "svg" });
+    expect(task.grossMargin).toBeCloseTo(1 - 0.428 * 372 / 365, 5);
+    const failed = await fresh.recordAiUsage({ ...input, status: "failed", outputUnits: 0 });
+    expect(failed).toMatchObject({ chargedCredits: 0, estimatedCost: 0, grossMargin: 0 });
+    const persisted = await readPersisted();
+    expect(persisted.users.find(u => u.id === "user-1")?.credits).toBe(635);
+  });
+
+  it("画布智能文案：Pro 差 1 分拦截，恰好够预估时放行，未发生擦字只扣实际费用", async () => {
+    const { routePricing } = await import("./ai-route-pricing");
+    const tracking = { capabilityKey: "image_edit", model: SMART_TEXT_EDIT_AI_MODEL_ID } as const;
+    const request = { operation: "text_edit", textApplyMode: "ai", maskSrc: "mask", editedText: "新", textRegions: [{ text: "旧" }] };
+    const check = { ...routePricing(tracking, request), userId: "user-1", capabilityKey: tracking.capabilityKey };
+    const pro = { plan: "Pro", planExpiresAt: "2030-01-01 00:00:00" };
+    await seedUser({ ...pro, credits: 699 });
+    const limited = await loadAdminStore();
+    const rejected = await expectBillingRejection(limited.assertCanUseAiImageModel(check));
+    expect(rejected).toMatchObject({ requiredCredits: 700, availableCredits: 699 });
+    await seedUser({ ...pro, credits: 700 });
+    const store = await loadAdminStore();
+    await store.assertCanUseAiImageModel(check);
+    await store.assertUserCanAffordAiUsage(check);
+    const actual = routePricing(tracking, request, { imageBilling: {
+      model: tracking.model, resolutionTier: "1k", referenceImageCount: 2,
+    } });
+    const task = await store.recordAiUsage({ ...actual, ...tracking, userId: "user-1", username: "tester@example.com",
+      capability: "文字编辑", provider: "VOD", outputUnits: 1, status: "success" });
+    expect(task).toMatchObject({ chargedCredits: 430, estimatedCost: 0.516, referenceImageCount: 2 });
+    const persisted = await readPersisted();
+    expect(persisted.aiTasks.find(t => t.id === task.id)?.eraseStages).toBeUndefined();
+    expect(persisted.users.find(u => u.id === "user-1")?.credits).toBe(270);
+  });
+
+  it("分阶段实扣：按回执区分擦字与叠字输入，不重复统计独立 OCR", async () => {
+    const { routePricing } = await import("./ai-route-pricing");
+    const tracking = { capabilityKey: "image_edit", model: "auto" } as const;
+    const eraseStages = [{ model: "vod-jimeng", referenceImageCount: 1, resolutionTier: "1k" }];
+    const request = { operation: "text_edit", textApplyMode: "ai", textRegions: [{ text: "原" }], editedText: "新", maskSrc: "mask",
+      includesOcr: true, eraseStages: [{ model: "fake", referenceImageCount: 99 }], imageBilling: { model: "fake", referenceImageCount: 99 } };
+    const estimate = routePricing(tracking, request);
+    await seedUser({ credits: 320 });
+    const limited = await loadAdminStore();
+    const error = await expectBillingRejection(limited.assertUserCanAffordAiUsage({ ...estimate, userId: "user-1", capabilityKey: estimate.capability }));
+    expect(error.requiredCredits).toBe(500);
+    await seedUser({ credits: 1000 });
+    const store = await loadAdminStore();
+    expect(await store.quoteAdminAiUsage(estimate)).toMatchObject({ estimatedCost: 0.598, chargedCredits: 500 });
+    const pricing = routePricing(tracking, request, { imageBilling: {
+      model: "vod-og25-sunburst-medium", referenceImageCount: 4, resolutionTier: "1k", eraseStages,
+    } });
+    const task = await store.recordAiUsage({ ...pricing, capabilityKey: pricing.capability, capability: "文字编辑",
+      model: pricing.model!, userId: "user-1", username: "tester@example.com", provider: "VOD", outputUnits: 1, status: "success" });
+    expect(task).toMatchObject({ estimatedCost: 0.598, chargedCredits: 500, referenceImageCount: 4, eraseStages });
+    const persisted = await readPersisted();
+    expect(persisted.aiTasks.find(t => t.id === task.id)).toMatchObject({ estimatedCost: 0.598, chargedCredits: 500, eraseStages });
+    expect(persisted.users.find(u => u.id === "user-1")?.credits).toBe(500);
+  });
 
   async function runUsage(credits: number) {
     await seedUser({ credits, plan: "Pro", planExpiresAt: "2030-01-01 00:00:00" });

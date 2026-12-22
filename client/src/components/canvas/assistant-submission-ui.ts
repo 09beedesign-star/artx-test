@@ -3,7 +3,9 @@ import { parsePromptSizeIntent, resolveOutputSizeFromPromptAndSelector } from "@
 import type { AssistantHistoryMessage } from "@/lib/ai-intent";
 import { resolveImageRatio } from "@shared/image-ratios";
 import { looksLikeImagePreview, getExplicitReferenceSearchDecision, detectVisualSpecInput } from "@/lib/ai-intent";
-import { planAssistantImageOutputs, requestedImageCategories } from "@/lib/assistant-image-request";
+import { buildAssistantImagePrompt, planAssistantImageOutputs, requestedImageCategories, shouldEditAssistantReferences } from "@/lib/assistant-image-request";
+import { getAiImageModelCreditPolicy, quoteAiUsage, resolveImageResolutionTier } from "@shared/ai-credit-policy";
+import { resolveImageDeliverable } from "@shared/image-deliverable";
 
 // 只补分组句里省略的名词，数量校验仍复用真实执行规划器。
 export function planAssistantPreparationOutputs(input: { prompt: string; selectorCount: number }) {
@@ -61,6 +63,47 @@ export function resolveAssistantConversationExecution(input: {
     memorySources: input.memorySources,
   });
   return { outputPlan, sizeDecision };
+}
+
+/** 只估图片任务，不把尚未发生的意图路由算进去。独立分图逐笔取整、逐笔计输入图。 */
+export function quoteAssistantImages(input: Parameters<typeof resolveAssistantConversationExecution>[0] & {
+  model: string;
+  referenceImageCount: number;
+  isSameStyle: boolean;
+  skill?: { capability?: string; context: string };
+  userMemoryContext?: string;
+}) {
+  const model = getAiImageModelCreditPolicy(input.model)?.model;
+  if (!model) return;
+  let execution: ReturnType<typeof resolveAssistantConversationExecution>;
+  try {
+    execution = resolveAssistantConversationExecution(input);
+  } catch {
+    // 正在输入的分组/数量可能暂不合法，不能让悬停影响编辑。
+    return;
+  }
+  const { outputPlan, sizeDecision } = execution;
+  const editing = input.skill
+    ? input.skill.capability === "image_edit" && input.referenceImageCount > 0
+    : shouldEditAssistantReferences({
+        prompt: input.prompt,
+        referenceCount: input.referenceImageCount,
+        count: outputPlan.count,
+        isSameStyle: input.isSameStyle,
+      });
+  const prompt = buildAssistantImagePrompt({ userPrompt: input.prompt, historyMessages: input.historyMessages, imagePrompt: "" });
+  const deliverable = editing ? undefined : resolveImageDeliverable({ model, prompt: [prompt, input.skill?.context].join("\n") });
+  const requests = editing ? 1 : outputPlan.slots?.length ?? 1;
+  const outputCount = editing || outputPlan.slots || deliverable ? 1 : outputPlan.count;
+  const quote = quoteAiUsage({
+    capability: editing ? "image_edit" : "text_to_image",
+    model, outputCount, deliverable,
+    // 编辑只向上游传比例，同款不传目标像素；均不能用本地合成尺寸升档。
+    resolutionTier: editing || input.isSameStyle ? "1k" : resolveImageResolutionTier(sizeDecision.width, sizeDecision.height, model),
+    referenceImageCount: input.referenceImageCount,
+    userMemoryContext: input.userMemoryContext,
+  });
+  return { count: outputCount * requests, credits: quote.chargedCredits * requests, deliverable };
 }
 
 export function resolveAssistantPreparation(input: {

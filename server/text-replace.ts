@@ -33,6 +33,9 @@ export interface ReplaceImageTextInput {
 }
 
 export interface ReplaceImageTextOutput {
+  imageBilling?: import("./image-generation").ImageBilling;
+  providerTaskId?: string;
+  providerTaskIds?: string[];
   images: Array<{
     src: string;
     width: number;
@@ -304,7 +307,7 @@ export function buildComprehensiveReplacementPrompt(
 export async function replaceImageText(
   input: ReplaceImageTextInput,
   ocrResult: { text: string; regions: ImageTextRegion[] },
-  editImageWithPrompt: (editInput: any) => Promise<{ images: any[] }>,
+  editImageWithPrompt: (editInput: any) => Promise<ReplaceImageTextOutput>,
 ): Promise<ReplaceImageTextOutput> {
   if (!ocrResult.regions || ocrResult.regions.length === 0) {
     throw new Error("No text regions found in image");
@@ -340,6 +343,7 @@ export async function replaceImageText(
   }
 
   return {
+    ...result,
     images: result.images || [],
   };
 }

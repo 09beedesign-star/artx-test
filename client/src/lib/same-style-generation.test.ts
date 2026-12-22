@@ -32,8 +32,8 @@ const base = {
   hasActiveSkill: false,
 };
 
-describe("一键同款单张 ≤ 90 积分（2026-11-14 用户要求）", () => {
-  it("同款实际扣费：1k 出图 70，带长期记忆 75，均 ≤ 90", () => {
+describe("一键同款的模型基准价与提交路径", () => {
+  it("无参考图的 1K 基准价符合历史目标，不代表含模板图的实际报价", () => {
     const plain = quoteAiUsage({ capability: "text_to_image", model: INSPIRATION_SAME_STYLE_MODEL_ID, resolutionTier: "1k" });
     const withMemory = quoteAiUsage({
       capability: "text_to_image",

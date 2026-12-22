@@ -153,10 +153,7 @@ export function AssistantModelIcon({
 /**
  * 「高消耗」角标 —— 全站所有模型清单的**唯一实现**（2026-10）。
  *
- * 口径在 shared/ai-credit-policy.ts 的 isHighCostImageModel：单价高于默认档
- * （70 积分/张）即标。⚠️ 模型清单有三个渲染出口（本文件的 ModelSelector、
- * 画布 ImageGeneratorPopover、AI 助手模型菜单），必须都用这个组件，
- * 只改一处 = 另外两处用户照样无感知地选到 300 积分的模型。
+ * 以共享策略的 1K 无参考图单价和默认档对比，不代表本次请求的总价。
  */
 export function HighCostBadge({ model }: { model: string }) {
   if (!isHighCostImageModel(model)) return null;
@@ -164,7 +161,7 @@ export function HighCostBadge({ model }: { model: string }) {
   return (
     <span
       data-high-cost-badge={model}
-      title={credits ? `${credits} 积分/张，高于默认档 ${HIGH_COST_IMAGE_CREDITS_THRESHOLD} 积分/张` : undefined}
+      title={credits ? `1K 无参考图时 ${credits} 积分/张，高于默认档 ${HIGH_COST_IMAGE_CREDITS_THRESHOLD} 积分/张。实际积分按整次请求计算。` : undefined}
       className="shrink-0 rounded-full"
       style={{
         fontSize: 9,
@@ -862,7 +859,7 @@ export function AssistantModelPopover({
                       opacity: 0.85,
                     }}
                   >
-                    选中后自动出 {getImageModelDefaultOutputCount(model.id)} 张，按张计费，可在「张数」里改
+                    默认生成 {getImageModelDefaultOutputCount(model.id)} 张，可在「张数」里调整
                   </p>
                 ) : null}
               </div>

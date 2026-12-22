@@ -1,3 +1,4 @@
+import { AI_PRICING_CREDITS_PER_CNY, AI_IMAGE_MODEL_CREDIT_POLICIES } from "../shared/ai-credit-policy";
 import { describe, expect, it, vi } from "vitest";
 import {
   SIGNUP_INITIAL_CREDITS,
@@ -292,14 +293,13 @@ describe("分辨率分档计费", () => {
   });
 
   it("所有档位毛利率守住 55% 红线", () => {
-    // 最保守口径：Pro 年卡 331 积分/元人民币（全站最优惠汇率）
-    const WORST_RATE = 331;
-    for (const model of ["vod-og25-sunburst-low", "vod-og25-sunburst-medium", "vod-og25-sunburst-high"]) {
+    const WORST_RATE = AI_PRICING_CREDITS_PER_CNY;
+    for (const { model } of AI_IMAGE_MODEL_CREDIT_POLICIES) {
       for (const tier of ["1k", "2k", "4k", "8k"]) {
         const quote = quoteAiUsage({ capability: "text_to_image", model, resolutionTier: tier });
         const revenue = quote.chargedCredits / WORST_RATE;
         const margin = (revenue - quote.estimatedCost) / revenue;
-        expect(margin, `${model} @ ${tier}`).toBeGreaterThan(0.55);
+        expect(margin, `${model} @ ${tier}`).toBeGreaterThanOrEqual(0.55 - 1e-12);
       }
     }
   });

@@ -77,9 +77,9 @@ type Props = {
   generating: boolean;
   interrupted: boolean;
   results: string[];
-  /** 本次生成的总积分（单张价 × 张数，取整十） */
+  /** 本次生成的预估总积分 */
   quoteCredits: number;
-  /** 单张积分（含分辨率系数），用于把总价拆开给用户看 */
+  /** 按本次总价均摊的单张积分 */
   unitCredits: number;
   /** 当前模型的平台展示名（label，不是接口 id） */
   modelLabel: string;
@@ -291,9 +291,9 @@ export function EcommerceWorkspace({
           </p>
         </div>
 
-        {/* 生成模型（展示名来自平台 label，默认 image2.5 medium，70 积分/张） */}
+        {/* 生成模型的展示名来自平台 label */}
         <div>
-          <SectionTitle palette={palette} aside={mode === "product" ? "多张同价" : undefined}>
+          <SectionTitle palette={palette}>
             生成模型
           </SectionTitle>
           {/*
@@ -321,12 +321,14 @@ export function EcommerceWorkspace({
               size={36}
               iconSize={14}
               onClick={onGenerate}
-              title={`融合上传图、生成设置、卖点${mode === "post" ? "、模板" : "、背景模板"}与所选模型生成`}
+              title={mode === "post"
+                ? "融合上传图、生成设置、卖点、模板与所选模型生成"
+                : `按商品图和背景模板生成，本次预估 ${quoteCredits.toLocaleString("zh-CN")} 积分`}
             />
           </div>
           <div className="mt-1.5 text-[11px] leading-relaxed" style={{ color: palette.sub }}>
             {mode === "product" ? (
-              <>{modelLabel} · 批次计费，1 - 8 张总积分相同 · 按上传图与所选背景模板生成</>
+              <>智能背景 · 每次生成 1 - 8 张，按商品图与所选背景模板生成</>
             ) : (
               <>
                 {modelLabel} · 融合左侧上传图、设置、卖点与模板一起生成
@@ -564,7 +566,7 @@ export function EcommerceWorkspace({
             <div className="mt-3">
               <CountRow
                 label="生成数量"
-                desc={`1 - 8 张，${modelLabel}${draft.productTier === "1k" ? "" : `（${draft.productTier} 分辨率）`}，张数越多单张越划算。`}
+                desc={`1 - 8 张，输出分辨率 ${draft.productTier.toUpperCase()}。`}
                 value={draft.productCount}
                 min={1}
                 max={8}
@@ -572,7 +574,7 @@ export function EcommerceWorkspace({
                 palette={palette}
               />
               <div className="mt-2 rounded-md px-2.5 py-2 text-[10.5px] leading-relaxed" style={{ background: palette.panel, border: `1px solid ${palette.border}`, color: palette.sub }}>
-                💡 产品图模式采用<span style={{ color: palette.text, fontWeight: 500 }}>批次计费</span>：生成 1 张和 8 张消耗的总积分相同。<span style={{ color: isDark ? lime : "var(--color-brand-green-text)" }}>建议一次生成多张</span>，单张成本更低。
+                产品图按整次请求计费，<span style={{ color: palette.text, fontWeight: 500 }}>总积分可能随生成张数增加</span>。<span style={{ color: isDark ? lime : "var(--color-brand-green-text)" }}>请按需选择张数</span>。
               </div>
             </div>
           </div>

@@ -216,7 +216,7 @@ describe("边界：只换可点击，纯展示绿色必须原样保留", () => {
     const ws = stripSourceComments(readFileSync(resolve(SRC, "components/ecommerce/EcommerceWorkspace.tsx"), "utf-8"));
     expect(ws).toContain("rgba(197,237,71,0.42)"); // 卖点框 focus 描边
     expect(ws).toContain("rgba(197,237,71,0.08)"); // 拖拽态
-    expect(ws).toContain("建议一次生成多张"); // 提示文案仍在
+    expect(ws).toContain('<span style={{ color: isDark ? lime : "var(--color-brand-green-text)" }}>请按需选择张数</span>');
   });
 
   it("GreenTestPage 演示色板页没被批量替换", () => {

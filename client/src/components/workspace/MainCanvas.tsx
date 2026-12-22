@@ -319,7 +319,7 @@ function ChatView({
           </div>
         </div>
         <p className="text-center text-[10px] mt-2" style={{ color: "#555" }}>
-          按 Enter 发送 · Shift+Enter 换行 · 标准生图约 300 积分/张
+          按 Enter 发送 · Shift+Enter 换行
         </p>
       </div>
     </>

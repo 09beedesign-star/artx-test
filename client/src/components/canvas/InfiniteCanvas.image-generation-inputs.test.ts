@@ -2,10 +2,16 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
-import { buildAssistantImageSlotPrompt, buildAssistantTextBoundary, prepareAssistantBatchPlan } from "@/lib/assistant-image-request";
+import { buildAssistantImageSlotPrompt, buildAssistantTextBoundary, prepareAssistantBatchPlan, resolveAssistantImageContext } from "@/lib/assistant-image-request";
 import type { AssistantBatchPlan } from "@/lib/assistant-visual-plan";
 import { isAiAbortError } from "@/lib/ai";
-import { planAssistantPreparationOutputs } from "./assistant-submission-ui";
+import { getExplicitReferenceSearchDecision } from "@/lib/ai-intent";
+import { formatDocumentsForPrompt } from "@/lib/prompt-documents";
+import { INSPIRATION_SAME_STYLE_MODEL_ID } from "@shared/image-models";
+import { planAssistantPreparationOutputs, quoteAssistantImages } from "./assistant-submission-ui";
+import { isSameStyleGeneration } from "@/lib/same-style-generation";
+import { resolveImageRatio } from "@shared/image-ratios";
+import { quoteAiUsage } from "@shared/ai-credit-policy";
 import { resolveOutputSizeFromPromptAndSelector } from "@shared/prompt-size-intent";
 
 const source = readFileSync(fileURLToPath(new URL("./InfiniteCanvas.tsx", import.meta.url)), "utf8");
@@ -119,6 +125,42 @@ describe("画布生成原始输入与实际附件", () => {
     expect(prompt.match(/引用图 2：same/g)).toHaveLength(2);
     expect(prompt).not.toContain("引用图 3");
     expect(prompt).not.toContain("empty");
+  });
+
+  it("实际悬停入口去重图和注释，自动模式仅直接挂图时优先 gem", () => {
+    const helpers = loadFunctions(["getAssistantComposerVisualReferences", "getAssistantComposerImages"]);
+    const asset = { id: "same", src: "a.png", title: "主体" };
+    const image = { type: "image", asset };
+    const annotation = { type: "annotation", annotation: { ...asset, src: "b.png" } };
+    const composerSegments = [image, image, annotation, { type: "image", asset: { ...asset, id: "empty", src: " " } }];
+    const dependencies = {
+      ...helpers, quoteAssistantImages, resolveAssistantImageContext, isSameStyleGeneration, resolveImageRatio,
+      assistantModelPanelCategory: "image", assistantModelTab: "image", assistantAutoMode: true,
+      assistantImageModel: { id: "vod-mj" }, COMPOSED_REFERENCE_IMAGE_MODEL_ID: "vod-gem",
+      availableAssistantImageModels: [{ id: "vod-gem" }], activeSkill: null, assistantImageRatio: "1:1",
+      composerSegments, composerImages: helpers.getAssistantComposerImages(composerSegments),
+      composerText: "画风景", composerPrompt: "画风景", promptDocuments: { documents: [] },
+      messages: [], memorySources: [], sameStyleReferenceIdsRef: { current: new Set() },
+      getExplicitReferenceSearchDecision, formatDocumentsForPrompt, contextLabel: "",
+    };
+    const credits = (model: string, referenceImageCount: number) => quoteAiUsage({ capability: "text_to_image", model, referenceImageCount }).chargedCredits;
+    expect(loadExpression("quoteAssistantCount", dependencies)(1).credits).toBe(credits("vod-gem", 2));
+    expect(loadExpression("quoteAssistantCount", { ...dependencies, availableAssistantImageModels: [] })(1).credits).toBe(credits("auto", 2));
+    expect(loadExpression("quoteAssistantCount", { ...dependencies, composerSegments: [annotation], composerImages: [] })(1).credits).toBe(credits("auto", 1));
+    const history = { ...dependencies, composerSegments: [], composerImages: [],
+      messages: [{ role: "user", content: "画风景" }, { role: "assistant", content: "", contextImages: [{ src: "result.png" }] }],
+    };
+    expect(loadExpression("quoteAssistantCount", { ...history, composerPrompt: "继续画上一张图" })(1).credits).toBe(credits("auto", 1));
+    expect(loadExpression("quoteAssistantCount", { ...history, composerPrompt: "" })(1).credits).toBe(credits("auto", 0));
+    expect(loadExpression("quoteAssistantCount", { ...history, composerSegments: [{ type: "text", text: "帮我找一些风景参考图" }] })(1)).toBeUndefined();
+    const model = INSPIRATION_SAME_STYLE_MODEL_ID;
+    const sameStyle = { ...dependencies, assistantAutoMode: false, assistantImageModel: { id: model },
+      composerSegments: [image], sameStyleReferenceIdsRef: { current: new Set([asset.id]) },
+      memorySources: [{ layer: "project", text: "输出尺寸 2048×2048" }],
+    };
+    expect(loadExpression("quoteAssistantCount", sameStyle)(1).credits).toBe(credits(model, 1));
+    expect(loadExpression("quoteAssistantCount", { ...sameStyle, sameStyleReferenceIdsRef: { current: new Set() } })(1).credits)
+      .toBe(quoteAiUsage({ capability: "text_to_image", model, referenceImageCount: 1, resolutionTier: "2k" }).chargedCredits);
   });
 
   it("多图缺失或越界底图必须失败关闭，单图可唯一定位", () => {

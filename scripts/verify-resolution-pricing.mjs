@@ -1,63 +1,32 @@
 #!/usr/bin/env node
-/**
- * 分辨率分档计费 —— 人工对账脚本。
- *
- * 用途：把 quoteAiUsage 的分档结果打成表，供人眼复核定价是否合理。
- * 跑法：npx tsx scripts/verify-resolution-pricing.mjs
- *
- * ⚠️⚠️⚠️ 币种口径陷阱（本脚本最容易写错的地方，务必先读）：
- *   - quoteAiUsage().estimatedCost 的单位是 **人民币元**（上游腾讯云按 CNY 结算）
- *   - billing-config 里的 creditsPerHkd 单位是 **积分 / 港币**
- *   两者直接相除会算出虚高的毛利率（我第一版算出 85%，而代码注释记录的是 61.6%）。
- *   所以这里统一用 WORST_RATE = 331 积分/元人民币（Pro 年卡，全站最优惠汇率，
- *   也就是对我们最不利的口径）来折算收入。
- *
- *   自检锚点：medium 档 1K 在此口径下毛利率应 ≈ 61.6%（ai-credit-policy.ts 注释记录值）。
- *   若这个数字明显偏离，说明口径又混了，不要相信表里其他数字。
- */
-
+/** npx tsx scripts/verify-resolution-pricing.mjs — 刊例/暂估压力测试，并非实际结算。 */
 import {
-  AI_IMAGE_RESOLUTION_POLICIES,
-  quoteAiUsage,
-  resolveImageResolutionTier,
+  AI_CREDIT_POLICIES, AI_IMAGE_MODEL_CREDIT_POLICIES, AI_IMAGE_RESOLUTION_POLICIES,
+  AI_MARGIN_FLOOR, AI_PRICING_CREDITS_PER_CNY, quoteAiUsage, resolveImageResolutionTier,
 } from "../shared/ai-credit-policy.ts";
-import {
-  MEMBERSHIP_PLANS,
-  SIGNUP_INITIAL_CREDITS,
-  SIGNUP_IP_RATE_LIMIT,
-} from "../shared/billing-config.ts";
+import { IMAGE_MODEL_PRIORITY_IDS } from "../shared/image-models.ts";
+import { MEMBERSHIP_PLANS, SUBSCRIPTION_PLAN_IDS, SIGNUP_INITIAL_CREDITS, SIGNUP_IP_RATE_LIMIT } from "../shared/billing-config.ts";
 
-/** Pro 年卡汇率：积分 / 元人民币。对我们最不利，故用作红线自检口径。 */
-const WORST_RATE = 331;
-const MARGIN_FLOOR = 0.55;
-const MODELS = [
-  "vod-og25-sunburst-low",
-  "vod-og25-sunburst-medium",
-  "vod-og25-sunburst-high",
-];
-const TIERS = ["1k", "2k", "4k", "8k"];
-
+const TIERS = AI_IMAGE_RESOLUTION_POLICIES.map(p => p.tier);
+const pct = n => (n * 100).toFixed(2) + "%";
+const yuan = n => "¥" + n.toFixed(4);
 let failures = 0;
-const fail = (msg) => {
-  failures += 1;
-  console.error(`  ❌ ${msg}`);
-};
-
-const pct = (n) => `${(n * 100).toFixed(1)}%`;
-const yuan = (n) => `¥${n.toFixed(4)}`;
-
-// ── 1. 回归保护：不传分辨率必须与改造前逐位一致 ──────────────────
-console.log("\n【1】零回归检查：不传 resolutionTier 时结果必须与改造前一致");
-for (const model of MODELS) {
-  const bare = quoteAiUsage({ capability: "text_to_image", model });
-  const explicit1k = quoteAiUsage({ capability: "text_to_image", model, resolutionTier: "1k" });
-  if (bare.chargedCredits !== explicit1k.chargedCredits) {
-    fail(`${model}: 缺省档(${bare.chargedCredits}) ≠ 显式 1k(${explicit1k.chargedCredits})`);
-  } else {
-    console.log(`  ✓ ${model}: ${bare.chargedCredits} 积分（缺省 == 1k）`);
-  }
+const fail = msg => { failures++; console.error(msg); };
+const rate = AI_PRICING_CREDITS_PER_CNY;
+let checked = 0, worst = 1;
+function check(input) {
+  const q = quoteAiUsage(input);
+  const margin = 1 - q.estimatedCost * rate / q.chargedCredits;
+  if (!(Number.isFinite(margin) && q.estimatedCost > 0 && margin >= AI_MARGIN_FLOOR - 1e-12)) fail(JSON.stringify({ input, q, margin }));
+  checked++;
+  worst = Math.min(margin, worst);
+  return q;
 }
-
+console.log("【1】压力口径：", rate, "积分/CNY；底线", pct(AI_MARGIN_FLOOR));
+const ids = new Set(AI_IMAGE_MODEL_CREDIT_POLICIES.map(p => p.model));
+if (!ids.size || ids.size !== AI_IMAGE_MODEL_CREDIT_POLICIES.length || TIERS.join() !== "1k,2k,4k,8k") fail("模型表重复、为空或分辨率不完整");
+for (const model of IMAGE_MODEL_PRIORITY_IDS) if (!ids.has(model)) fail("未定价：" + model);
+for (const policy of AI_CREDIT_POLICIES) check({ capability: policy.capability });
 // ── 2. 落档判定：按短边，不按长边 ────────────────────────────────
 console.log("\n【2】落档判定（按输出短边像素）");
 const cases = [
@@ -76,57 +45,31 @@ for (const [w, h, expected] of cases) {
   else console.log(`  ✓ ${String(`${w}×${h}`).padEnd(12)} → ${got}`);
 }
 
-// ── 3. 分档报价表 ────────────────────────────────────────────────
-console.log("\n【3】分档报价表（模型 = vod-og25-sunburst-medium）");
-console.log("  档位   积分   倍率   成本        收入(331)   毛利率   上游原生");
-for (const policy of AI_IMAGE_RESOLUTION_POLICIES) {
-  const q = quoteAiUsage({
-    capability: "text_to_image",
-    model: "vod-og25-sunburst-medium",
-    resolutionTier: policy.tier,
+console.log("\n【3】每档单图原价→新价（不含参考图或记忆），成本来源为刊例或暂估");
+let changed = 0, selectableChanged = 0;
+for (const p of AI_IMAGE_MODEL_CREDIT_POLICIES) {
+  const model = p.model;
+  const base = { capability: "text_to_image", model };
+  if (check(base).chargedCredits !== p.creditsPerImage) fail(model + " 展示与缺省报价不一致");
+  const prices = AI_IMAGE_RESOLUTION_POLICIES.map(tier => {
+    const input = { ...base, resolutionTier: tier.tier };
+    const price = check(input).chargedCredits;
+    const old = Math.round(p.originalCredits * tier.creditsMultiplier / 10) * 10;
+    if (price < old) fail(model + " 不应降价");
+    if (price > old) { changed++; if (IMAGE_MODEL_PRIORITY_IDS.includes(model)) selectableChanged++; }
+    for (const planId of ["free", ...SUBSCRIPTION_PLAN_IDS]) for (const outputCount of [1, 2, 3, 4, 9]) {
+      for (const referenceImageCount of [0, 1, 3]) for (const userMemoryContext of ["", "memory"]) {
+        const args = { ...input, planId, outputCount, referenceImageCount, userMemoryContext };
+        check(args);
+        check({ ...args, capability: "image_edit" });
+        if (model.startsWith("vod-og26-")) for (const deliverable of ["svg", "gif"]) check({ ...args, deliverable });
+      }
+    }
+    return old + "→" + price;
   });
-  const revenue = q.chargedCredits / WORST_RATE;
-  const margin = (revenue - q.estimatedCost) / revenue;
-  if (margin <= MARGIN_FLOOR) fail(`${policy.tier} 毛利率 ${pct(margin)} 跌破 ${pct(MARGIN_FLOOR)} 红线`);
-  console.log(
-    `  ${policy.tier.padEnd(6)} ${String(q.chargedCredits).padStart(4)}  ` +
-      `${policy.creditsMultiplier.toFixed(2)}×  ${yuan(q.estimatedCost).padEnd(10)}  ` +
-      `${yuan(revenue).padEnd(10)}  ${pct(margin).padStart(6)}   ${policy.nativeUpstream ? "是" : "本地放大"}`,
-  );
+  console.log(model.padEnd(32), p.costSource === "vod-list" ? "刊例" : "暂估", ...prices);
 }
-
-// 口径自检锚点
-const anchor = quoteAiUsage({
-  capability: "text_to_image",
-  model: "vod-og25-sunburst-medium",
-  resolutionTier: "1k",
-});
-const anchorMargin =
-  (anchor.chargedCredits / WORST_RATE - anchor.estimatedCost) / (anchor.chargedCredits / WORST_RATE);
-console.log(
-  `\n  口径自检：medium@1k 毛利率 ${pct(anchorMargin)}（代码注释记录值 ≈61.6%，偏差应 <2pt）`,
-);
-if (Math.abs(anchorMargin - 0.616) > 0.02) {
-  fail(`口径可能混了币种：自检锚点 ${pct(anchorMargin)} 偏离 61.6% 超过 2pt`);
-}
-
-// ── 4. 积分涨幅 vs 成本涨幅 ──────────────────────────────────────
-console.log("\n【4】升档划算度（积分倍率必须低于成本倍率，让用户觉得升档不亏）");
-for (const policy of AI_IMAGE_RESOLUTION_POLICIES) {
-  if (policy.tier === "1k") continue;
-  if (!policy.nativeUpstream) {
-    console.log(`  – ${policy.tier}: 本地放大，上游成本不涨，不适用该规则`);
-    continue;
-  }
-  if (policy.creditsMultiplier >= policy.costMultiplier) {
-    fail(`${policy.tier}: 积分倍率 ${policy.creditsMultiplier} 不低于成本倍率 ${policy.costMultiplier}`);
-  } else {
-    console.log(
-      `  ✓ ${policy.tier}: 积分 ${policy.creditsMultiplier}× < 成本 ${policy.costMultiplier}×`,
-    );
-  }
-}
-
+console.log("【4】校验", checked, "组合，最低预估毛利", pct(worst), "调价", changed, "其中可选", selectableChanged);
 // ── 5. 各套餐出图张数 ────────────────────────────────────────────
 console.log("\n【5】各套餐可出图张数（medium 档）");
 const perTier = {};
@@ -139,7 +82,7 @@ for (const tier of TIERS) {
 }
 console.log(`  单张积分：${TIERS.map((t) => `${t}=${perTier[t]}`).join("  ")}`);
 console.log("\n  套餐                积分      1K     2K     4K     8K");
-for (const plan of MEMBERSHIP_PLANS) {
+for (const plan of MEMBERSHIP_PLANS.filter(p => SUBSCRIPTION_PLAN_IDS.includes(p.id))) {
   const credits = plan.monthlyCredits ?? plan.credits ?? 0;
   if (!credits) continue;
   const row = TIERS.map((t) => String(Math.floor(credits / perTier[t])).padStart(5)).join("  ");
@@ -157,9 +100,9 @@ console.log(
 console.log(`  有效期：${SIGNUP_INITIAL_CREDITS.expiryDays} 天`);
 console.log(`  活动截止：${SIGNUP_INITIAL_CREDITS.activeUntil ?? "永久（⚠️ 确认是否有意）"}`);
 const cashCost =
-  (SIGNUP_INITIAL_CREDITS.credits / perTier["1k"]) *
+  Math.floor(SIGNUP_INITIAL_CREDITS.credits / perTier["1k"]) *
   quoteAiUsage({ capability: "text_to_image", model: "vod-og25-sunburst-medium" }).estimatedCost;
-console.log(`  最坏现金成本：${yuan(cashCost)} / 人（全部烧在 1K 上）`);
+console.log(`  默认模型 1K 无参考图单张生成示例：${yuan(cashCost)} / 人（不含平台垫付，不是全场景上限）`);
 console.log(
   `  IP 限频：精确 IP ${SIGNUP_IP_RATE_LIMIT.maxPerWindow} 次 / ` +
     `网段 ${SIGNUP_IP_RATE_LIMIT.maxPerSubnetWindow} 次 / ` +
@@ -169,7 +112,7 @@ if (SIGNUP_IP_RATE_LIMIT.maxPerSubnetWindow <= SIGNUP_IP_RATE_LIMIT.maxPerWindow
   fail("网段配额未显著宽于精确 IP 配额，共享出口用户会被误伤");
 }
 console.log(
-  `  网段每日成本上限：${yuan((SIGNUP_IP_RATE_LIMIT.maxPerSubnetWindow * cashCost))} / 网段 / 天`,
+  `  同一网段满额注册的上述示例成本：${yuan(SIGNUP_IP_RATE_LIMIT.maxPerSubnetWindow * cashCost)} / ${SIGNUP_IP_RATE_LIMIT.windowHours}h`,
 );
 
 console.log(

@@ -15,7 +15,7 @@ import {
   DEFAULT_THREED_GEN_MODEL_ID,
   type ThreeDGenModelId,
 } from "@shared/model3d";
-import { HUNYUAN3D_CREDITS_PER_GENERATION } from "@shared/ai-credit-policy";
+import { quoteAiUsage } from "@shared/ai-credit-policy";
 
 export interface ThreeDGeneratorPanelProps {
   /** 参考图片的 URL（来自图片节点 localSrc） */
@@ -161,7 +161,7 @@ export function ThreeDGeneratorPanel({
           className="flex items-center justify-between gap-3 px-5 pb-5"
         >
           <p className="text-[11px] leading-5" style={{ color: sub }}>
-            {HUNYUAN3D_CREDITS_PER_GENERATION} 积分/次 · 生成约需 2–3 分钟
+            {quoteAiUsage({ capability: "text_to_3d", model }).chargedCredits} 积分/次 · 生成约需 2–3 分钟
           </p>
           <button
             type="button"

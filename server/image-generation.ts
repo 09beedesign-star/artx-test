@@ -13,11 +13,11 @@ import {
   isVodModelId,
 } from "../shared/image-models";
 import { isKnownTextModelId } from "../shared/text-models";
-import { resolveImageResolutionTier } from "../shared/ai-credit-policy";
+import { resolveImageResolutionTier, type AiEditStage } from "../shared/ai-credit-policy";
 import { coerceImageDeliverable, detectImageDeliverableFromPrompt, resolveImageDeliverable } from "../shared/image-deliverable";
 import { buildFrameGenerationPrompt, normalizeFrameGenerationTarget, resolveFrameGenerationRatio, type FrameGenerationTarget } from "../shared/canvas-frame-generation";
 import { DEFAULT_AUTO_RATIO, resolveImageRatio } from "../shared/image-ratios";
-import { clampImageExpansionPrompt, VOD_EXPANSION_PROMPT_MAX_LENGTH } from "../shared/image-expansion";
+import { clampImageExpansionPrompt, VOD_EXPANSION_PROMPT_MAX_LENGTH, VOD_IMAGE_EXPANSION_MODEL } from "../shared/image-expansion";
 import { buildTextEditGlobalPrompt, buildTextEditLanguageHint } from "../shared/text-edit-global-prompt";
 import { buildViewpointLockInstruction } from "../shared/viewpoint-lock";
 import { generateText } from "./text-generation";
@@ -318,8 +318,15 @@ type GeneratedImage = {
   height: number;
 };
 
+export type ImageBilling = AiEditStage & {
+  deliverable?: "svg" | "gif";
+  /** 擦字输入已包含在整笔张次内，明细用于区分不同阶段的真实型号。 */
+  eraseStages?: AiEditStage[];
+};
+
 type GeneratedImageResult = {
   images: GeneratedImage[];
+  imageBilling?: ImageBilling;
   providerTaskId?: string;
   providerTaskIds?: string[];
 };
@@ -338,13 +345,56 @@ function collectProviderTaskIds(...results: Array<Pick<GeneratedImageResult, "pr
   return Array.from(new Set(taskIds.filter(Boolean)));
 }
 
-function withProviderTaskIds(result: { images: GeneratedImage[] }, taskIds: string[]): GeneratedImageResult {
+// 原生尺寸只关联供应商返回的原图对象，不随交付图序列化，也不为计费重新下载。
+type ImageSize = { width?: number; height?: number };
+const nativeSizes = new WeakMap<GeneratedImage, ImageSize>();
+
+function nativeTier(model: string, images: GeneratedImage[], files?: ImageSize[], fallback?: ImageBilling["resolutionTier"]) {
+  // 同批只有一个成本档，混合尺寸取最高档。VOD 缺少 MetaData 时不能用展示用的 1024 占位值。
+  // 旧版 OG 型号不一定在当前价目表中，像素阈值仍按实际模型族判定。
+  const family = model.startsWith("vod-og") ? "vod-og" : model;
+  let highest: ImageBilling["resolutionTier"];
+  for (let i = 0; i < images.length; i++) {
+    const image = images[i];
+    const size = nativeSizes.get(image) ?? (files ? files[i] : image);
+    const tier = size?.width && size.height && size.width > 0 && size.height > 0
+      ? resolveImageResolutionTier(size.width, size.height, family)
+      : fallback;
+    if (tier === "8k" || tier === "4k") return "4k";
+    if (tier === "2k" || !highest) highest = tier;
+  }
+  return highest;
+}
+
+function picWishResult(taskType: PicWishVisualTaskType, images: GeneratedImage[], taskIds: string[]) {
+  const model = `picwish-${taskType}`;
+  return withProviderTaskIds({ images, imageBilling: { model, referenceImageCount: 1, resolutionTier: nativeTier(model, images) } }, taskIds);
+}
+
+function withProviderTaskIds(result: GeneratedImageResult, taskIds: string[]): GeneratedImageResult {
   const uniqueTaskIds = Array.from(new Set(taskIds.filter(Boolean)));
   return {
     ...result,
     providerTaskId: uniqueTaskIds[0],
     providerTaskIds: uniqueTaskIds.length > 0 ? uniqueTaskIds : undefined,
   };
+}
+
+type EditStage = Omit<GeneratedImageResult, "images">;
+
+function finalizeEditResult(result: GeneratedImageResult, images: GeneratedImage[], stages: EditStage[] = []) {
+  const billing = result.imageBilling;
+  if (!billing) return { ...result, images };
+  // VOD 编辑通常在贴回前才首次下载，届时用原图像素替换请求档；中转站已先归一化。
+  const measured = isVodModelId(billing.model) && !billing.deliverable && nativeSizes.has(result.images[0]);
+  const eraseStages = stages.flatMap(({ imageBilling }) => imageBilling ? [imageBilling] : []);
+  const imageBilling = {
+    ...billing,
+    ...(eraseStages.length ? { eraseStages } : {}),
+    referenceImageCount: billing.referenceImageCount + eraseStages.reduce((n, stage) => n + stage.referenceImageCount, 0),
+    resolutionTier: measured ? nativeTier(billing.model, result.images) : billing.resolutionTier,
+  };
+  return withProviderTaskIds({ images, imageBilling }, collectProviderTaskIds(result, ...stages));
 }
 
 type ImageGenerationResponse = {
@@ -1792,13 +1842,13 @@ async function downloadPicWishImageAsTransparentPng(url: string, fallbackSize?: 
   const normalized = await normalizeTransparentPng(buffer);
   const image = normalized.images[0];
   if (!image) return normalized;
-  return {
-    images: [{
-      ...image,
-      width: fallbackSize?.width || image.width,
-      height: fallbackSize?.height || image.height,
-    }],
+  const output = {
+    ...image,
+    width: fallbackSize?.width || image.width,
+    height: fallbackSize?.height || image.height,
   };
+  nativeSizes.set(output, { width: image.width, height: image.height });
+  return { images: [output] };
 }
 
 async function pollPicWishTask(taskType: PicWishVisualTaskType, taskId: string, apiKey: string, baseUrl: string): Promise<PicWishSegmentationResponse> {
@@ -1992,7 +2042,7 @@ async function runPicWishImageTask(
     });
     downloadedImages.push(...downloaded.images);
   }
-  return withProviderTaskIds({ images: downloadedImages }, resolvedTaskId ? [resolvedTaskId] : []);
+  return picWishResult(taskType, downloadedImages, resolvedTaskId ? [resolvedTaskId] : []);
 }
 
 async function removeBackgroundWithPicWish(buffer: Buffer, mimeType: string): Promise<GeneratedImageResult> {
@@ -2388,10 +2438,10 @@ async function runPicWishImageExpansion(
       width: created.data?.image_width,
       height: created.data?.image_height,
     });
-    return withProviderTaskIds(result, [taskId]);
+    return picWishResult("advanced-image-expand", result.images, [taskId]);
   }
   const result = await pollPicWishImageExpansionTask(taskId, apiKey, baseUrl);
-  return withProviderTaskIds(result, [taskId]);
+  return picWishResult("advanced-image-expand", result.images, [taskId]);
 }
 
 /**
@@ -2423,6 +2473,7 @@ async function erasePreferUpstream(args: {
   originalMimeType: string;
   maskBuffer: Buffer;
   localFallback: Buffer;
+  recordErase: (stage: EditStage) => void;
   textRegions: Array<{ x: number; y: number; width: number; height: number }>;
   width: number;
   height: number;
@@ -2436,6 +2487,8 @@ async function erasePreferUpstream(args: {
       maskMimeType: "image/jpeg",
       sync: true,
     });
+    // 即使质量验收改用本地结果，已经成功执行的上游任务仍有成本。
+    args.recordErase(result);
     const src = result.images[0]?.src;
     if (!src) {
       console.log("[text_edit] 佐糖 inpaint 未返回图像，回落本地扩散填充");
@@ -2527,13 +2580,13 @@ async function eraseWithPicWish(
       width: created.data?.image_width,
       height: created.data?.image_height,
     });
-    return withProviderTaskIds(result, taskId ? [taskId] : []);
+    return picWishResult("inpaint", result.images, taskId ? [taskId] : []);
   }
   if (!taskId) {
     throw new Error("PicWish inpaint did not return a task id");
   }
   const result = await pollPicWishInpaintTask(taskId, apiKey, baseUrl);
-  return withProviderTaskIds(result, [taskId]);
+  return picWishResult("inpaint", result.images, [taskId]);
 }
 
 async function createPicWishEraseMask(maskBuffer: Buffer, width: number, height: number): Promise<Buffer> {
@@ -2720,7 +2773,7 @@ async function removeWatermarkWithPicWish(src: string): Promise<GeneratedImageRe
     width: result.data?.image_width,
     height: result.data?.image_height,
   });
-  return withProviderTaskIds(downloaded, resolvedTaskId ? [resolvedTaskId] : []);
+  return picWishResult("watermark", downloaded.images, resolvedTaskId ? [resolvedTaskId] : []);
 }
 
 function getBackgroundOutputSize(input: CreateBackgroundInput, fallbackWidth: number, fallbackHeight: number) {
@@ -4007,8 +4060,9 @@ export function __testResolveHighDefinitionTargetSize(
 function resolveVodResolutionParam(
   targetWidth?: number,
   targetHeight?: number,
+  model?: string,
 ): "1K" | "2K" | "4K" {
-  const tier = resolveImageResolutionTier(targetWidth, targetHeight);
+  const tier = resolveImageResolutionTier(targetWidth, targetHeight, model);
   if (tier === "2k") return "2K";
   if (tier === "4k" || tier === "8k") return "4K";
   return "1K";
@@ -4059,7 +4113,10 @@ export async function __testNormalizeGeneratedImagesToTargetAspect(
 
   return Promise.all(images.map(async (image) => {
     const { buffer } = await imageSrcToBuffer(image.src);
-    const png = await sharp(buffer, { limitInputPixels: false })
+    const source = sharp(buffer, { limitInputPixels: false });
+    const { width, height } = await source.metadata();
+    nativeSizes.set(image, { width, height });
+    const png = await source
       .rotate()
       .resize(targetWidth, targetHeight, preserveFullFrame
         ? { fit: "fill" }
@@ -4111,6 +4168,7 @@ export async function __testCropGeneratedImagesToAspectLock(
     const { buffer } = await imageSrcToBuffer(image.src);
     const rotated = await sharp(buffer, { limitInputPixels: false }).rotate().toBuffer();
     const meta = await sharp(rotated).metadata();
+    nativeSizes.set(image, { width: meta.width, height: meta.height });
     const sourceWidth = meta.width || image.width;
     const sourceHeight = meta.height || image.height;
     if (!sourceWidth || !sourceHeight) return image;
@@ -4137,6 +4195,7 @@ async function containGeneratedImagesInFrame(
     const { buffer } = await imageSrcToBuffer(image.src);
     const source = sharp(buffer);
     const metadata = await source.metadata();
+    nativeSizes.set(image, { width: metadata.width, height: metadata.height });
     if (metadata.format === "svg" || metadata.format === "gif") {
       throw new Error("frame 生图暂不支持 SVG/GIF，请选择普通图片生成");
     }
@@ -4853,7 +4912,7 @@ function getSmartAnnotationReferenceEditModels(selectedModel: string, prompt: st
   return Array.from(new Set([vodReferenceModels[0], ...preferredModel, ...vodReferenceModels]));
 }
 
-async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images: GeneratedImage[] }> {
+async function editSmartAnnotationImage(input: EditImageInput): Promise<GeneratedImageResult> {
   const maskSource = input.maskSrc?.trim() || (input.maskUrl || input.mask_url || "").trim();
   __testAssertSourcePreservingMask(input.operation, maskSource);
   console.log("[智能注释] enter", JSON.stringify({
@@ -5141,7 +5200,7 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
         //    字段分流，不要试图找一个"两边都对"的统一行为。
         if (isVodMaskModel && input.regionSelectEdit !== true) {
           const normalized = await __testNormalizeGeneratedImagesToTargetAspect(result.images.slice(0, 1), targetWidth, targetHeight);
-          return { images: normalized };
+          return finalizeEditResult(result, normalized);
         }
         /**
          * 非 mask 模型（chat/GEM 等）需要自己用扩展蒙版做 source-preserving 合成。
@@ -5151,10 +5210,11 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
          * 等于悄悄放大用户框的区域；而羽化 alpha 本身就是"边缘融合"的实现手段，
          * 换成膨胀蒙版会让过渡带失真。零报错，只是框大了一圈。
          */
-        return finalizeAnnotationImages(
+        const { images } = await finalizeAnnotationImages(
           result.images,
           input.regionSelectEdit === true ? maskImageData.buffer : ogCompositeMaskBuffer,
         );
+        return finalizeEditResult(result, images);
       } catch (error) {
         await assertAiTaskTracePersistence(error);
         console.log("[智能注释] model FAIL:", fallbackModel, "->", error instanceof Error ? error.message : String(error));
@@ -5188,7 +5248,11 @@ async function editSmartAnnotationImage(input: EditImageInput): Promise<{ images
   if (rawImages.length === 0) {
     throw new Error("智能注释模型未返回可用编辑结果");
   }
-  return finalizeAnnotationImages(rawImages);
+  const { images } = await finalizeAnnotationImages(rawImages);
+  return withProviderTaskIds({
+    images,
+    imageBilling: { model: selectedModel, referenceImageCount: 1, resolutionTier: nativeTier(selectedModel, rawImages.slice(0, 1)) },
+  }, asyncTaskId ? [asyncTaskId] : []);
 }
 
 /**
@@ -5313,7 +5377,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
        * 拿它去落档会把普通请求误判成高分辨率。
        */
       resolution: hasPromptSizeTarget
-        ? resolveVodResolutionParam(targetSize.width, targetSize.height)
+        ? resolveVodResolutionParam(targetSize.width, targetSize.height, vodModelId)
         : "1K",
       count,
       // 智能注释等场景会传入 source + edit guide 多张参考图；用 imageUrls 全部传给 VOD OG。
@@ -5363,10 +5427,18 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
         ? await __testCropGeneratedImagesToAspectLock(rawVodImages, aspectLock.width, aspectLock.height)
         : rawVodImages;
     console.log("[generate] VOD success:", vodModelId, "| count:", images.length, "| targetSize:", hasPromptSizeTarget ? `${targetSize.width}x${targetSize.height}` : "(default)", "| upstreamResolution:", vodInput.resolution, "| src:", (images[0]?.src || "").slice(0, 100));
+    const model = result.model || vodModelId;
+    const submittedTier = vodInput.resolution === "4K" ? "4k" : vodInput.resolution === "2K" ? "2k" : "1k";
+    const imageBilling: ImageBilling = {
+      model,
+      referenceImageCount: result.referenceImageCount ?? nonMaskImages.length,
+      ...(deliverable ? { deliverable } : {}),
+      resolutionTier: deliverable ? "1k" : nativeTier(model, rawVodImages, result.files, submittedTier),
+    };
     // ⚠️ 必须把腾讯返回的 TaskId 透出去。这里曾经直接 `return { images }`，
     // 把 result.taskId 丢掉，导致所有 VOD 任务在后台追踪里的上游任务号
     // 恒为占位符 "provider-task-missing"，出问题时无法向腾讯提工单核查。
-    return withProviderTaskIds({ images: images.slice(0, deliverable ? 1 : count) }, result.taskId ? [result.taskId] : []);
+    return withProviderTaskIds({ images: images.slice(0, deliverable ? 1 : count), imageBilling }, result.taskId ? [result.taskId] : []);
   };
 
   // 用户显式选中某个 vod-* 模型时，失败就直接报错，不静默改用别的模型 ——
@@ -5477,6 +5549,11 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
         ? await __testCropGeneratedImagesToAspectLock(images, aspectLock.width, aspectLock.height)
         : await __testNormalizeGeneratedImagesToTargetAspect(images, targetSize.width, targetSize.height);
       if (normalizedImages.length > 0) {
+        const imageBilling: ImageBilling = {
+          model: providerModel,
+          referenceImageCount: requestBody.images.length,
+          resolutionTier: nativeTier(providerModel, images),
+        };
         if (normalizedImages.length < count) {
           const remainingCount = count - normalizedImages.length;
           const remaining = await Promise.all(
@@ -5491,6 +5568,13 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
               }),
             ),
           );
+          for (const { imageBilling: extra } of remaining) {
+            if (!extra) continue;
+            imageBilling.referenceImageCount += extra.referenceImageCount;
+            if (extra.resolutionTier && (!imageBilling.resolutionTier || extra.resolutionTier > imageBilling.resolutionTier)) {
+              imageBilling.resolutionTier = extra.resolutionTier;
+            }
+          }
           // 拆批补张时，把上游任务号汇总（主批次 + 补张批次）。
           const allTaskIds = [
             providerData.task_id,
@@ -5498,7 +5582,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
             ...remaining.flatMap(r => [r.providerTaskId, ...(r.providerTaskIds || [])]),
           ].filter((id): id is string => typeof id === "string" && id.trim().length > 0);
           return withProviderTaskIds(
-            { images: [...normalizedImages, ...remaining.flatMap(result => result.images)].slice(0, count) },
+            { images: [...normalizedImages, ...remaining.flatMap(result => result.images)].slice(0, count), imageBilling },
             allTaskIds,
           );
         }
@@ -5507,7 +5591,7 @@ export async function generateImages(input: ImageGenerateInput): Promise<Generat
         // 追踪里的上游任务号恒为占位符 "provider-task-missing"，出问题时无法
         // 向中转站提工单核查。
         return withProviderTaskIds(
-          { images: normalizedImages },
+          { images: normalizedImages, imageBilling },
           [providerData.task_id, providerData.taskId].filter((id): id is string => typeof id === "string" && id.trim().length > 0),
         );
       }
@@ -5669,6 +5753,7 @@ export async function createProductBackground(input: CreateBackgroundInput): Pro
 
   const outputs: GeneratedImage[] = [];
   const taskIds: string[] = collectProviderTaskIds(productCutout);
+  let referenceImageCount = productCutout.imageBilling?.referenceImageCount ?? 0;
   for (let index = 0; index < count && outputs.length < count; index += 1) {
     const result = await createBackgroundWithPicWish({
       imageSrc: preparedProductImage.imageSrc,
@@ -5680,6 +5765,7 @@ export async function createProductBackground(input: CreateBackgroundInput): Pro
       customWidth: output.width,
       customHeight: output.height,
     });
+    referenceImageCount += result.imageBilling?.referenceImageCount ?? 0;
     outputs.push(...result.images.slice(0, 1));
     taskIds.push(...collectProviderTaskIds(result));
   }
@@ -5688,7 +5774,8 @@ export async function createProductBackground(input: CreateBackgroundInput): Pro
   if (images.length === 0) {
     throw new Error("PicWish background generator did not return any images");
   }
-  return withProviderTaskIds({ images }, taskIds);
+  const model = "picwish-r-background";
+  return withProviderTaskIds({ images, imageBilling: { model, referenceImageCount, resolutionTier: nativeTier(model, images) } }, taskIds);
 }
 
 // ⚠️ 返回类型必须是 GeneratedImageResult 而不是 `{ images }`。
@@ -5868,6 +5955,10 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
    * 用 { buffer, mimeType } 而非裸 Buffer，避免与 Buffer 自带的 .buffer(ArrayBuffer) 混淆。
    */
   let textEditDilatedMaskBuffer: { buffer: Buffer; mimeType: string } | null = null;
+  const eraseStages: EditStage[] = [];
+  const recordErase = ({ imageBilling, providerTaskId, providerTaskIds }: EditStage) => {
+    eraseStages.push({ imageBilling, providerTaskId, providerTaskIds });
+  };
 
   /**
    * 实际下发给叠字模型的目标文案（只含被改动区域），供自证日志复用。
@@ -6043,6 +6134,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
             maskMimeType: "image/jpeg",
             sync: true,
           });
+          recordErase(result);
           const src = result.images[0]?.src;
           if (!src) throw new Error("佐糖物体擦除未返回有效图片，已停止自动切换付费通道");
           return (await imageSrcToBuffer(src)).buffer;
@@ -6144,6 +6236,8 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
            * 用 alpha 语义蒙版合成（蒙版内 = 即梦结果，蒙版外 = 原图）把风险关回蒙版内。
            */
           const edited = await imageSrcToBuffer(src);
+          nativeSizes.set(result.images[0], await getImageBufferDimensions(edited.buffer));
+          recordErase(finalizeEditResult(result, result.images));
           return __testCompositeSourcePreservingImageEdit(
             sourceImageData.buffer,
             edited.buffer,
@@ -6193,6 +6287,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
               height: item.region.height,
             })),
           });
+          recordErase({ imageBilling: { model: "text-engine", referenceImageCount: 1 } });
           return result.buffer;
         },
       };
@@ -6546,6 +6641,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
               originalMimeType: originalSourceImageData.mimeType,
               maskBuffer: maskImageData.buffer,
               localFallback: localCleaned,
+              recordErase,
               textRegions: input.textRegions,
               width: targetWidth,
               height: targetHeight,
@@ -6619,15 +6715,14 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
       console.log(
         `[text_edit] 确定性文字绘制完成（${input.textRegions.length} 个区域，走方案 B）`,
       );
-      return {
-        images: [
-          {
-            src: `data:image/png;base64,${composited.toString("base64")}`,
-            width: targetWidth,
-            height: targetHeight,
-          },
-        ],
-      };
+      const images = [{
+        src: `data:image/png;base64,${composited.toString("base64")}`,
+        width: targetWidth,
+        height: targetHeight,
+      }];
+      return finalizeEditResult({
+        images, imageBilling: { model: "local-text-edit", referenceImageCount: 0 },
+      }, images, eraseStages);
     } catch (error) {
       await assertAiTaskTracePersistence(error);
       // 局部确定性绘制失败时**不再**静默降级到 AI 兜底：
@@ -6877,7 +6972,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
         }))
         .filter(item => item.text.length > 0);
     })();
-    let bestTextEditResult: { images: Awaited<ReturnType<typeof finalizeImages>>; score: number } | null = null;
+    let bestTextEditResult: { result: GeneratedImageResult; score: number } | null = null;
 
     for (const referenceModel of referenceModels) {
       if (isVodModelId(referenceModel) && !isVodAigcConfigured()) continue;
@@ -6983,6 +7078,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
          * （与下发给模型的白区同一张），裁字问题随之消失。
          */
         const images = await finalizeImages(result.images);
+        const finalized = finalizeEditResult(result, images, eraseStages);
         if (requiresVisibleLocalChange && maskImageData && images[0]) {
           const editedImageData = await imageSrcToBuffer(images[0].src);
           if (!await hasVisibleLocalEdit(
@@ -7037,15 +7133,15 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
             );
             allAccepted = true;
           }
-          if (allAccepted) return { images };
+          if (allAccepted) return finalized;
           const avgScore = scoreSum / Math.max(1, placementChecks.length);
           console.log(`[text_edit] 位置验收未过（${failedReasons.join("；")}）`);
-          bestTextEditResult = { images, score: avgScore };
+          bestTextEditResult = { result: finalized, score: avgScore };
           lastError = new Error(`text_edit 位置验收未过: ${failedReasons.join("；")}`);
           // 已完成付费生成，位置验收不再触发新任务；沿用当前最佳结果。
           break;
         }
-        return { images };
+        return finalized;
       } catch (error) {
         await assertAiTaskTracePersistence(error);
         throw error;
@@ -7056,7 +7152,7 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
       console.log(
         `[text_edit] 所有尝试位置验收均未过，返回最优候选（score=${bestTextEditResult.score.toFixed(2)}）`,
       );
-      return { images: bestTextEditResult.images };
+      return bestTextEditResult.result;
     }
     throw lastError || new Error("图片模型未返回可用局部编辑结果");
   };
@@ -7132,9 +7228,8 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
     providerData = await pollAsyncImageTask(asyncTaskId, apiKey, baseUrl);
   }
 
-  const images = await finalizeImages(
-    extractGeneratedImages(providerData, baseUrl, targetWidth, targetHeight)
-  );
+  const rawImages = extractGeneratedImages(providerData, baseUrl, targetWidth, targetHeight);
+  const images = await finalizeImages(rawImages);
 
   if (images.length === 0) {
     if (isTextEditOperation) {
@@ -7160,7 +7255,15 @@ export async function editImageWithPrompt(input: EditImageInput): Promise<Genera
     }
   }
 
-  return { images };
+  const edited = withProviderTaskIds({
+    images: rawImages,
+    imageBilling: {
+      model: selectedModel,
+      referenceImageCount: 1 + referenceImages.length,
+      resolutionTier: nativeTier(selectedModel, rawImages),
+    },
+  }, asyncTaskId ? [asyncTaskId] : []);
+  return finalizeEditResult(edited, images, eraseStages);
 }
 
 export async function eraseImageObjects(input: EraseImageInput): Promise<GeneratedImageResult> {
@@ -7209,7 +7312,7 @@ export async function eraseImageObjects(input: EraseImageInput): Promise<Generat
   if (normalized.length === 0) {
     throw new Error("AI 擦除未返回可用内容，请稍后重试");
   }
-  return withProviderTaskIds({ images: normalized }, collectProviderTaskIds(picWishResult));
+  return { ...picWishResult, images: normalized };
 }
 
 export async function createElementBackgroundLayer(input: ElementBackgroundInput): Promise<GeneratedImageResult> {
@@ -7257,7 +7360,7 @@ export async function createElementBackgroundLayer(input: ElementBackgroundInput
   if (normalized.length === 0) {
     throw new Error("背景层未返回可用图片");
   }
-  return withProviderTaskIds({ images: normalized }, collectProviderTaskIds(picWishResult));
+  return { ...picWishResult, images: normalized };
 }
 
 /**
@@ -7351,7 +7454,14 @@ export async function expandImageWithVodKling(input: ExpandImageInput): Promise<
   if (normalized.length === 0) {
     throw new Error("AI 扩图未返回可用内容，请稍后重试");
   }
-  return withProviderTaskIds({ images: normalized }, [taskId]);
+  return withProviderTaskIds({
+    images: normalized,
+    imageBilling: {
+      model: VOD_IMAGE_EXPANSION_MODEL,
+      referenceImageCount: 1,
+      resolutionTier: nativeTier(VOD_IMAGE_EXPANSION_MODEL, polled.images, polled.files, "1k"),
+    },
+  }, [taskId]);
 }
 
 export async function expandImageWithPicWish(input: ExpandImageInput): Promise<GeneratedImageResult> {
@@ -7411,5 +7521,5 @@ export async function expandImageWithPicWish(input: ExpandImageInput): Promise<G
   if (normalized.length === 0) {
     throw new Error("AI 扩图未返回可用内容，请稍后重试");
   }
-  return withProviderTaskIds({ images: normalized }, collectProviderTaskIds(picWishResult));
+  return { ...picWishResult, images: normalized };
 }

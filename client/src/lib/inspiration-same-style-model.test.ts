@@ -14,7 +14,7 @@ const canvas = readFileSync("client/src/components/canvas/InfiniteCanvas.tsx", "
 const lib = readFileSync("client/src/lib/inspiration-same-style.ts", "utf8");
 
 describe("灵感模板一键同款默认模型（2026-11-13 用户拍板：≤90 积分内质量最好）", () => {
-  it("单张积分不超过 90，且是可选模型", () => {
+  it("无参考图的 1K 基准价不超过 90，且是可选模型", () => {
     expect(getAiImageModelCreditPolicy(INSPIRATION_SAME_STYLE_MODEL_ID)!.creditsPerImage).toBeLessThanOrEqual(90);
     expect(IMAGE_MODEL_PRIORITY_IDS as readonly string[]).toContain(INSPIRATION_SAME_STYLE_MODEL_ID);
   });
@@ -31,7 +31,7 @@ describe("灵感模板一键同款默认模型（2026-11-13 用户拍板：≤90
     expect(INSPIRATION_SAME_STYLE_MODEL_ID).toBe(FREE_PLAN_LOCKED_IMAGE_MODEL_ID);
   });
 
-  it("切模型时必须关 auto（auto+引用图会改道 300 积分的 gem）", () => {
+  it("切模型时必须关 auto，避免直挂模板图改道 gem", () => {
     const start = canvas.indexOf("const applyInspirationSameStyleModel = useCallback(");
     const body = canvas.slice(start, canvas.indexOf("}, [availableAssistantImageModels]);", start));
     expect(body).toContain("setAssistantImageModelId(INSPIRATION_SAME_STYLE_MODEL_ID)");

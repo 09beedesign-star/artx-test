@@ -24,10 +24,9 @@
  *    背景模板直接复用 PicwishBackgroundSelector（同一条
  *    listPicWishBackgroundTemplates 链路，不另起数据源）。
  *
- * 计价：走 shared/ai-credit-policy 的 quoteAiUsage（模型每张积分 ×
- * 张数 × 分辨率系数，取整十），与全站口径一致，不在此页自定义价格。
+ * 计价：按实际请求拆分后调用共享报价，不在此页自定义价格。
  *
- * 模型：默认全站默认档 image2.5 medium（70 积分/张），banana 2.1 可手选。展示名一律来自 IMAGE_AI_MODELS
+ * 模型：默认全站默认档 image2.5 medium，展示名一律来自 IMAGE_AI_MODELS
  * 的 label（ModelSelector 内部处理），页面不硬编码模型文案。
  *
  * ⚠️ 图片生成逻辑（2026-10-17 修复）：
@@ -41,7 +40,7 @@ import { useTheme } from "@/contexts/ThemeContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { createProductBackground, editImageWithPrompt, waitForImageGenerationTask } from "@/lib/ai";
 import { IMAGE_AI_MODELS } from "@/lib/workspace-data";
-import { getMemoryContextSurcharge, quoteAiUsage } from "@shared/ai-credit-policy";
+import { getMemoryContextSurcharge } from "@shared/ai-credit-policy";
 import { DEFAULT_IMAGE_MODEL_ID } from "@shared/image-models";
 import {
   broadcastUserMemoryChange,
@@ -61,6 +60,7 @@ import {
 } from "@/data/ecommerce-canvas-templates";
 import {
   ecommercePalette,
+  quoteEcommerceImages,
   pixelSize,
   splitFlow,
   type EcommerceDraft,
@@ -102,8 +102,7 @@ import {
   recoveryBatchSignature,
 } from "@/lib/task-recovery-window";
 
-// 2026-10-17 用户拍板：电商板块默认用 70 积分/张的全站默认档（image2.5 medium）。
-// banana 2.1（vod-gg36）300 积分/张、按 70 收会亏本，只作可选项。
+// 电商板块沿用全站默认模型。
 const DEFAULT_MODEL_ID = DEFAULT_IMAGE_MODEL_ID;
 const ROOT = "/ecommerce-canvas";
 const TEMPLATE_PREFIX = "templates/";
@@ -485,47 +484,17 @@ export default function EcommerceCanvasPage() {
   );
 
   const count = mode === "post" ? draft.postCount : draft.productCount;
-  /**
-   * 计价能力（2026-10-17 修复）：
-   * - 产品图模式：createProductBackground（smart_background），480/请求（flat）
-   * - 带货图文模式：editImageWithPrompt × N 次（image_edit），180/次 × 张数
-   */
   const billingCapability = mode === "product" ? "smart_background" : "image_edit";
-  const quote = useMemo(() => {
-    const single = quoteAiUsage({
+  const quote = useMemo(
+    () => quoteEcommerceImages({
       capability: billingCapability,
       model: draft.model,
-      outputCount: count,
+      uploads: draft.uploads,
+      count,
       userMemoryContext: memoryContext,
-    });
-    // 产品图：一次请求出 N 张，服务端只扣一次 → 直接用。
-    // 带货图文：image_edit 一次 1 张、调用 N 次，服务端扣 N 次 → 乘以张数。
-    return mode === "product"
-      ? single
-      : { ...single, chargedCredits: single.chargedCredits * count };
-  }, [billingCapability, draft.model, count, mode, memoryContext]);
-  /**
-   * 单张价（含分辨率系数）。按钮上的总价 = 单张价 × 张数再取整十，
-   * 只在按钮上写一个总数会让用户误读成「一张 1200 积分」，
-   * 所以这里单独算一份单张价，UI 上把算式摊开写。
-   * ⚠️ smart_background 是 per_request（480/次），这里除以 count 得到的「均摊单价」
-   * 只是为了 UI 公式展示（让用户理解总价怎么来的），不代表实际按张计费。
-   */
-  const unitCredits = useMemo(() => {
-    if (mode === "product") {
-      // smart_background 按请求计（resolutionTier 会影响单价），UI 均摊到张数给用户看算式。
-      // 均摊可能出现 480/7 这类小数 → 保留 1 位，避免 UI 出现 68.57142857。
-      const perImage = quoteAiUsage({
-        capability: "smart_background",
-        model: draft.model,
-        outputCount: count,
-        resolutionTier: draft.productTier,
-      }).chargedCredits / count;
-      return Math.round(perImage * 10) / 10;
-    }
-    // 带货图文：image_edit 基础 180/次，真的按张计（循环 N 次调用）。
-    return quoteAiUsage({ capability: "image_edit", model: draft.model, outputCount: 1 }).chargedCredits;
-  }, [draft.model, mode, draft.productTier, count]);
+    }),
+    [billingCapability, draft.model, draft.uploads, count, memoryContext],
+  );
   const modelLabel = useMemo(
     () => IMAGE_AI_MODELS.find(item => item.id === draft.model)?.label || draft.model,
     [draft.model],
@@ -597,7 +566,7 @@ export default function EcommerceCanvasPage() {
         /*
          * 🔧 产品图模式（2026-10-18）：走异步任务（smart_background），可断点恢复。
          * createProductBackground + generationId → 走 runImageGenerationTask（等同智能产品的模板模式）。
-         * 一次调用带 count，per_request 计费（480/次）。
+         * 一次调用带 count，由智能背景按整笔请求计费。
          * 参数与 InfiniteCanvas smart-commerce-product-create 逐项一致，计费也一致。
          */
         const productSize = draft.productTier !== "1k" ? pixelSize(draft.productRatio, draft.productTier) : null;
@@ -664,7 +633,7 @@ export default function EcommerceCanvasPage() {
         /*
          * 🔧 带货图文模式（2026-10-18）：走异步任务（image_edit），可断点恢复。
          * editImageWithPrompt 逐张传 generationId → 走 runImageGenerationTask。
-         * 每张 180 积分，真的按张计。逐张容错：失败的跳过，至少拿到 1 张就算成功。
+         * 每张独立计费。逐张容错：失败的跳过，至少拿到 1 张就算成功。
          */
         const tpl = ECOMMERCE_TEMPLATES.find(item => item.id === draft.tplId);
         const shots = tpl ? splitFlow(tpl.flow) : [];
@@ -761,8 +730,8 @@ export default function EcommerceCanvasPage() {
         id: `ec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         mode: startedMode,
         model: draft.model,
-        count: startedCount,
-        credits: startedCredits,
+        count: urls.length,
+        credits: startedMode === "post" ? startedCredits / startedCount * urls.length : startedCredits,
         templateName: startedTemplateName,
         backgroundName: startedBackgroundName,
         prompt: startedPrompt,
@@ -839,7 +808,7 @@ export default function EcommerceCanvasPage() {
            interrupted={interrupted}
            results={results}
           quoteCredits={quote.chargedCredits}
-          unitCredits={unitCredits}
+          unitCredits={quote.unitCredits}
           modelLabel={modelLabel}
           memoryActive={memoryActive}
           memorySurcharge={getMemoryContextSurcharge(billingCapability, memoryContext)}

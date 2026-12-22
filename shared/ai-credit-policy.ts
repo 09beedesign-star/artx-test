@@ -1,3 +1,5 @@
+import { BILLING_CYCLES, CREDIT_RECHARGE_TIERS, FIRST_RECHARGE_BONUS, MEMBERSHIP_PLANS, SUBSCRIPTION_PLAN_IDS, getPlanQuote } from "./billing-config";
+import { resolveImageDeliverable } from "./image-deliverable";
 import { IMAGE_MODEL_PRIORITY_IDS, normalizeImageModelId } from "./image-models";
 
 export type AiBillingCapability =
@@ -34,6 +36,11 @@ export type AiImageModelCreditPolicy = {
   model: string;
   creditsPerImage: number;
   estimatedCostPerImage: number;
+  /** 调整前的积分锚点，不把 1K 毛利补差重复乘到高分辨率。 */
+  originalCredits: number;
+  outputCosts: readonly [number, number, number];
+  inputCost: number;
+  costSource: "vod-list" | "estimate";
   qualityTier?: "standard" | "high";
   applyPlanDiscount?: boolean;
 };
@@ -49,27 +56,7 @@ export type AiImageModelCreditPolicy = {
  */
 export type AiImageResolutionTier = "1k" | "2k" | "4k" | "8k";
 
-/**
- * 分辨率计费系数。
- *
- * 【2026-09-18 新增】此前分辨率**完全不参与计费**：quoteAiUsage 只看 model，
- * 2K/4K 与 1K 收同样的积分。当时这么做没出问题，是因为
- * image-generation.ts 恒向 VOD 传 `Resolution: "1K"`，高分辨率靠本地 sharp
- * 放大实现，上游成本确实没有差别。
- *
- * 本次改造让高分辨率**真的向 VOD 下发 2K/4K**（画质真实提升），
- * 上游成本随之上涨，必须同步分档计费，否则 2K/4K 的毛利会被直接吃穿。
- *
- * ⚠️ creditsMultiplier **刻意低于** costMultiplier：
- *   2K 成本 2.33× 只收 2.14×，4K 成本 2.91× 只收 2.71×。
- *   让「往上买一档」显得划算，引导用户使用高分辨率，
- *   同时毛利率仍守在 58% 以上（高于 55% 红线）。
- *
- * ⚠️ 8K 上游**没有这一档**（官方报价止于 4K）。8K = 4K 出图 + 本地放大，
- *   所以 costMultiplier 与 4K 相同，但 creditsMultiplier 更高 ——
- *   多出来的部分是本地算力与存储溢价，同时抑制无意义的滥用
- *   （8K 相比 4K 没有真实画质收益，纯插值）。
- */
+/** 原始售价倍率；成本倍率只在无型号时兜底。具体模型使用逐档成本，不重复放大。 */
 export type AiImageResolutionPolicy = {
   tier: AiImageResolutionTier;
   label: string;
@@ -99,7 +86,7 @@ export const DEFAULT_IMAGE_RESOLUTION_TIER: AiImageResolutionTier = "1k";
  * ⚠️ 三条硬约束，缺一条就会退化成无门槛白嫖：
  *
  * 1. **用户必须自付一部分**（`availableCredits > 0`）。
- *    否则 text_generation 恰好 20 积分，0 余额用户的差额正好等于容差上限，
+ *    否则当低价能力的单价不高于容差上限时，
  *    「0 积分用不了 AI」这条保证会被自己打穿。
  *
  * 2. **单笔上限 = AI_CREDIT_GRACE_LIMIT**，超了就正常走 402 引导充值。
@@ -143,7 +130,30 @@ export function isAiBillingBlockedMessage(message?: string | null): boolean {
   return Object.values(AI_BILLING_BLOCKED_MESSAGES).some((item) => item === text);
 }
 
-export const AI_CREDIT_POLICIES: AiBillingPolicy[] = [
+// 定价压力测试，不是实时汇率：原 Pro 年付 336000 积分 / HK$1187 按 331 积分/CNY。
+// 固定历史换算锚点，不能随 Pro 改价反向抵消；从在售货架和充值重新求最大积分/HKD。
+const STRESS_HKD_PER_CNY = 331 * 1187 / 336000;
+const paidRates = MEMBERSHIP_PLANS.filter(p => SUBSCRIPTION_PLAN_IDS.includes(p.id))
+  .flatMap(plan => BILLING_CYCLES.map(cycle => getPlanQuote(plan, cycle).creditsPerYuan));
+const rechargeRates = CREDIT_RECHARGE_TIERS.map(tier =>
+  tier.creditsPerHkd + FIRST_RECHARGE_BONUS.credits / Math.max(tier.minAmount, FIRST_RECHARGE_BONUS.minAmount));
+export const AI_PRICING_CREDITS_PER_CNY = Math.ceil(Math.max(...paidRates, ...rechargeRates) * STRESS_HKD_PER_CNY);
+export const AI_MARGIN_FLOOR = 0.55;
+
+export function estimatedAiMargin(credits: number, costCny: number) {
+  return credits > 0 ? 1 - costCny * AI_PRICING_CREDITS_PER_CNY / credits : 0;
+}
+
+function protectedCredits(original: number, costCny: number) {
+  // 以百万分之一元计算，避免 3 元刚好 2480 积分时浮点误差多收十积分。
+  const micros = Math.round(costCny * 1e6);
+  const minimum = Math.ceil(micros * AI_PRICING_CREDITS_PER_CNY / Math.round(1e7 * (1 - AI_MARGIN_FLOOR))) * 10;
+  return Math.max(original, minimum);
+}
+
+export const HUNYUAN3D_COST_PER_GENERATION_CNY = 3.0;
+export const HUNYUAN3D_CREDITS_PER_GENERATION = protectedCredits(2400, HUNYUAN3D_COST_PER_GENERATION_CNY);
+const originalPolicies: AiBillingPolicy[] = [
   {
     capability: "text_generation",
     label: "提示词优化 / 文案生成",
@@ -214,23 +224,7 @@ export const AI_CREDIT_POLICIES: AiBillingPolicy[] = [
     label: "扩图 / 外延生成",
     billingUnit: "per_request",
     baseCredits: 200,
-    /**
-     * 腾讯云 VOD Kling expand 官方刊例 0.028 美元/张（1K）≈ 0.199 元。
-     * 2026-09-13 从佐糖切换至 Kling，单次成本由 0.118 元升至约 0.199 元（+69%）。
-     *
-     * ✅ 2026-09-13 已完成毛利核算，结论是 **200 不需要上调**，别再被「+69%」吓到：
-     *   充值最优惠档是「大额补充」170 积分/元，即 200 积分 ≈ 1.176 元，
-     *   扣掉 0.199 元成本后毛利 0.977 元，**毛利率 83.1%**（最坏档；
-     *   轻量档 130 积分/元时毛利率 87.1%）。
-     *   涨价前后的差别只是毛利率从 90.0% 降到 83.1%，仍远高于健康线。
-     *
-     * 📌 反过来说，若哪天想把毛利率主动压到 50%/60%/70% 让利用户，
-     *    对应的 baseCredits 约为 70 / 80 / 110（按最坏档 170 积分/元换算）。
-     *
-     * ⚠️ 改这个数 = 改钱，属产品决策。任何调整都必须先把影响换算成积分/人民币
-     *    报给用户确认，不要因为「上游涨价了」就自动跟涨。
-     */
-    estimatedCostPerUnit: 0.199,
+    estimatedCostPerUnit: 0.20,
     providerDefault: "腾讯云 VOD Kling",
   },
   {
@@ -255,17 +249,21 @@ export const AI_CREDIT_POLICIES: AiBillingPolicy[] = [
    * ⚠️ quoteAiUsage 对 text_to_3d 能力会优先查 AI_THREED_MODEL_CREDIT_POLICIES
    *    按模型精确计费；只有完全找不到模型 id 时才落到这里。
    *
-   * 与混元生 3D 同价（2400 积分 / 成本 ¥3.0），定价推导见文件末尾 3D 策略注释。
+   * 与混元生 3D 同价，定价推导见文件末尾 3D 策略注释。
    */
   {
     capability: "text_to_3d",
     label: "3D 模型生成",
     billingUnit: "per_request",
-    baseCredits: 2400,
-    estimatedCostPerUnit: 3.0,
+    baseCredits: HUNYUAN3D_CREDITS_PER_GENERATION,
+    estimatedCostPerUnit: HUNYUAN3D_COST_PER_GENERATION_CNY,
     providerDefault: "混元3D",
   },
 ];
+
+export const AI_CREDIT_POLICIES = originalPolicies.map(policy => ({
+  ...policy, baseCredits: protectedCredits(policy.baseCredits, policy.estimatedCostPerUnit),
+}));
 
 /**
  * 档位折扣系数 —— **全部为 1.0 是刻意的产品决策（用户 2026-09-13 拍板），不是没填完。**
@@ -293,100 +291,53 @@ export const AI_PLAN_DISCOUNTS: AiPlanDiscountPolicy[] = [
   { planId: "business", multiplier: 1.0, label: "标准" },
 ];
 
+/**
+ * 公开按量刊例（不是账户结算单）：https://cloud.tencent.com/document/product/266/95125
+ * outputCosts = 1K / 2K / 4K 人民币每张，8K 本地放大沿用 4K。inputCost 按实际输入张次。
+ * 未核价的型号保留原成本作为各档暂估，不将 GEM 等同 GG，也不再将 4K 成本翻倍。
+ */
+function imagePrice(model: string, originalCredits: number, costs: number | AiImageModelCreditPolicy["outputCosts"],
+  inputCost = 0, costSource: AiImageModelCreditPolicy["costSource"] = "estimate"): AiImageModelCreditPolicy {
+  const outputCosts = typeof costs === "number" ? [costs, costs, costs] as const : costs;
+  return {
+    model, originalCredits, outputCosts, inputCost, costSource,
+    estimatedCostPerImage: outputCosts[0], creditsPerImage: protectedCredits(originalCredits, outputCosts[0]),
+    ...(model.endsWith("-high") ? { qualityTier: "high" as const } : {}),
+  };
+}
+
 export const AI_IMAGE_MODEL_CREDIT_POLICIES: AiImageModelCreditPolicy[] = [
-  /**
-   * OG image2.5（腾讯 VOD 直连）—— 2026-09-11 起 sunburst medium 为全站默认。
-   *
-   * 【2026-09-12 定价重制】estimatedCostPerImage 口径从 4K 改为 **1K**。
-   *
-   * 原因：站点实际出图请求绝大多数落在 1K 档（短边 ≤1088px），
-   * 此前存 4K 价（low 0.100 / medium 0.227 / high 0.890）导致
-   * 后台 grossMargin 统计系统性失真约 3 倍，看起来像是在亏钱。
-   * image2.5 官方 1K 价：low 0.036 / medium 0.078 / high 0.316。
-   *
-   * creditsPerImage 按 55% 毛利红线反推后取整十：
-   * low 40 / medium 70 / high 300，对应毛利率 69.0% / 61.6% / 63.7%。
-   * medium 为全站默认档，70 积分/张是所有套餐额度换算的基准。
-   * sunburst 与 flare 两系官方价格完全相同，因此计费完全一致。
-   */
-  { model: "vod-og25-sunburst-low", creditsPerImage: 40, estimatedCostPerImage: 0.036 },
-  { model: "vod-og25-flare-low", creditsPerImage: 40, estimatedCostPerImage: 0.036 },
-  { model: "vod-og25-sunburst-medium", creditsPerImage: 70, estimatedCostPerImage: 0.078 },
-  { model: "vod-og25-flare-medium", creditsPerImage: 70, estimatedCostPerImage: 0.078 },
-  { model: "vod-og25-sunburst-high", creditsPerImage: 300, estimatedCostPerImage: 0.316, qualityTier: "high" },
-  { model: "vod-og25-flare-high", creditsPerImage: 300, estimatedCostPerImage: 0.316, qualityTier: "high" },
-  /**
-   * OG image2.6（2026-10 接入）。
-   * ⚠️ 腾讯截至接入日**没有 image2.6 公开报价**，按同系 image2.5 1K 价暂代
-   * （low 0.036 / medium 0.078 / high 0.316），积分沿用 40 / 70 / 300（毛利 69.0% / 61.6% / 63.7%）。
-   * 拿到官方单价后按 55% 毛利红线复核（signup-initial-credits.test.ts 的毛利循环会自动覆盖）。
-   * SVG / GIF 交付物的加价见下方 IMAGE_DELIVERABLE_BILLING。
-   */
-  { model: "vod-og26-sunburst-low", creditsPerImage: 40, estimatedCostPerImage: 0.036 },
-  { model: "vod-og26-flare-low", creditsPerImage: 40, estimatedCostPerImage: 0.036 },
-  { model: "vod-og26-sunburst-medium", creditsPerImage: 70, estimatedCostPerImage: 0.078 },
-  { model: "vod-og26-flare-medium", creditsPerImage: 70, estimatedCostPerImage: 0.078 },
-  { model: "vod-og26-sunburst-high", creditsPerImage: 300, estimatedCostPerImage: 0.316, qualityTier: "high" },
-  { model: "vod-og26-flare-high", creditsPerImage: 300, estimatedCostPerImage: 0.316, qualityTier: "high" },
-  /**
-   * 2026-09-12 中转站图片模型下线，已移除
-   * og-image2-low/medium/high、jimeng-4.0、mj-v7、mj-v8.1 六条。
-   *
-   * 它们的等价 VOD 模型（vod-og25-* / vod-jimeng / vod-mj）由
-   * getAiImageModelCreditPolicy 内的归一化自动命中，历史订单不受影响。
-   *
-   * 下面保留的非 vod- 条目是**固定后端能力**（不在选择器里，内部流程调用），
-   * 不属于中转站图片模型，不能一起删。
-   */
-  { model: "gpt-image-2", creditsPerImage: 300, estimatedCostPerImage: 1.335 },
-  { model: "gem-3.1-lite", creditsPerImage: 150, estimatedCostPerImage: 0.42 },
-  { model: "gem-3.1", creditsPerImage: 300, estimatedCostPerImage: 1.3 },
-  { model: "gemini-3.1-flash-image-preview", creditsPerImage: 150, estimatedCostPerImage: 0.42 },
-  { model: "gemini-3.1-flash-image", creditsPerImage: 300, estimatedCostPerImage: 1.3 },
-  { model: "kling-2.1", creditsPerImage: 200, estimatedCostPerImage: 0.56 },
-  /**
-   * 其余 VOD 直连模型。此前**整组缺失**，导致 vod-gem / vod-mj / vod-kling /
-   * vod-si / vod-qwen / vod-jimeng / vod-og 落不到任何条目，
-   * quoteAiUsage 会回落到 policy.baseCredits（通用价），与真实成本脱钩。
-   *
-   * 单价口径与本表其余条目一致（4K 档），数值取自
-   * 《腾讯VOD-AIGC生图定价对照》。gem 族腾讯尚未给出公开报价，
-   * 此处按同档位的 GG 3.1 / 3.1-lite 价格暂代，待商务确认后修正。
-   */
-  { model: "vod-og", creditsPerImage: 300, estimatedCostPerImage: 1.335 },
-  { model: "vod-gem", creditsPerImage: 300, estimatedCostPerImage: 1.3 },
-  { model: "vod-gem-lite", creditsPerImage: 150, estimatedCostPerImage: 0.42 },
-  /**
-   * NanoBanana 3.0（GG 3.0，2026-12-19 生产探活确认）。
-   * 腾讯公开文档确认 GG 3.0 可用，但本次未取得独立的 NanoBanana 3.0 计费项；
-   * 暂按同族 3.1 的 300 积分/张预估，并标记高消耗，正式定价前不允许把它设为默认或免费档。
-   */
-  { model: "vod-nano-banana-3", creditsPerImage: 300, estimatedCostPerImage: 1.3 },
-  /**
-   * nano banana 2.1（GG 3.6，2026-10-11 接入）。
-   * ⚠️ 腾讯《计费项抵扣比例说明》截至接入日只列到 GG 3.1（1K 0.50 / 2K 0.75 / 4K 1.12 元），
-   * **3.6 尚无公开报价**。按同族旗舰 vod-gem 的口径暂代（300 积分/张），
-   * 待商务给出 3.6 单价后按 55% 毛利红线复核。>70 积分 → 自动标「高消耗」、免费版锁定。
-   */
-  { model: "vod-gg36", creditsPerImage: 300, estimatedCostPerImage: 1.3 },
-  { model: "vod-jimeng", creditsPerImage: 120, estimatedCostPerImage: 0.22 },
-  { model: "vod-mj", creditsPerImage: 180, estimatedCostPerImage: 0.46 },
-  { model: "vod-kling", creditsPerImage: 200, estimatedCostPerImage: 0.56 },
-  { model: "vod-si", creditsPerImage: 200, estimatedCostPerImage: 0.56 },
-  { model: "vod-qwen", creditsPerImage: 180, estimatedCostPerImage: 0.46 },
+  ...["25", "26"].flatMap(version => {
+    // 2.6 尚无匹配刊例，暂以 2.5 同档含输入成本估算。
+    const source = version === "25" ? "vod-list" : "estimate";
+    return ["sunburst", "flare"].flatMap(style => {
+      const prefix = "vod-og" + version + "-" + style;
+      return [
+        imagePrice(prefix + "-low", 40, [0.036, 0.080, 0.100], 0.1, source),
+        imagePrice(prefix + "-medium", 70, [0.078, 0.182, 0.227], 0.1, source),
+        imagePrice(prefix + "-high", 300, [0.316, 0.710, 0.890], 0.1, source),
+      ];
+    });
+  }),
+  imagePrice("gpt-image-2", 300, 1.335),
+  imagePrice("gem-3.1-lite", 150, 0.42),
+  imagePrice("gem-3.1", 300, 1.3),
+  imagePrice("gemini-3.1-flash-image-preview", 150, 0.42),
+  imagePrice("gemini-3.1-flash-image", 300, 1.3),
+  imagePrice("kling-2.1", 200, 0.56),
+  imagePrice("vod-og", 300, [0.398, 0.803, 1.335], 0.1, "vod-list"),
+  imagePrice("vod-gem", 300, 1.3),
+  imagePrice("vod-gem-lite", 150, 0.42),
+  imagePrice("vod-nano-banana-3", 300, [1, 1, 1.8], 0, "vod-list"), // GG 3.0
+  imagePrice("vod-gg36", 300, [0.314, 0.440, 0.912], 0.0125, "vod-list"),
+  imagePrice("vod-jimeng", 120, 0.22),
+  imagePrice("vod-mj", 180, 0.46),
+  imagePrice("vod-kling", 200, [0.2, 0.2, 0.4], 0, "vod-list"), // 3.0-Omni
+  imagePrice("vod-si", 200, 0.56),
+  imagePrice("vod-qwen", 180, 0.46),
 ];
 
-/**
- * image2.6 交付物（SVG / GIF）计费。**shared/quoteAiUsage 与 server quoteAiUsageFromData 必须都调
- * applyImageDeliverableBilling**，只改一份 = 界面报价和真实扣费不一致。
- *
- * - SVG：出图后腾讯再调一次 gpt-5 做矢量化（svg.model 必填）。按约 3k 输出 token 估成本
- *   ≈ 0.25 元/次，固定加收 180 积分。low 220 / medium 250 / high 480，毛利 57.0% / 56.6% / 61.0%。
- * - GIF：固定 9 帧（512~768px），像素总量约为一张 1K 图的 2.3 倍，保守按 **3 倍**成本估，
- *   积分同比 ×3（low 120 / medium 210 / high 900），毛利与单图档位完全相同。
- * ⚠️ 两项都是**暂估成本**（腾讯无公开价），拿到账单后复核。
- * 交付物恒按 1k 档计（svg 1024² / gif 短边 ≤512，实际输出也落 1k 档）。
- */
+/** 2.6 的 SVG 矢量化、GIF 多帧均为暂估，先按原规则换算，再对整笔应用毛利底线。 */
 export const IMAGE_DELIVERABLE_BILLING: Record<"svg" | "gif", {
   creditsMultiplier: number;
   creditsSurcharge: number;
@@ -487,7 +438,7 @@ export const FREE_PLAN_LOCKED_IMAGE_MODEL_ID = IMAGE_MODEL_PRIORITY_IDS[0];
  *    抠图/扩图/去水印等固定后端能力（picwish-* / vod-kling-image-expand）、
  *    文本模型、auto / 空值一律放行 —— 它们不是用户选的，锁了等于把
  *    免费用户的整条功能链砍断，且零报错地表现为「什么都用不了」。
- * auto 放行的理由：计费按 tracking.model（auto → 默认档 70）计，用户付费恒为 70。
+ * auto 以默认模型预估，参考图、分辨率和记忆按任务另计。
  */
 export function isImageModelAllowedForFreePlan(model?: string) {
   const trimmed = (model || "").trim();
@@ -511,11 +462,13 @@ export function getAiImageResolutionPolicy(tier?: string) {
  * 但 1080×3840 这种极端长条也会被算成 4K —— 而它的实际像素量还不到 1K 图的两倍。
  * 腾讯按短边计费，我们也必须按短边，否则计费口径与成本口径不一致。
  */
-export function resolveImageResolutionTier(width?: number, height?: number): AiImageResolutionTier {
+export function resolveImageResolutionTier(width?: number, height?: number, model?: string): AiImageResolutionTier {
   const w = Math.max(0, Math.round(width || 0));
   const h = Math.max(0, Math.round(height || 0));
   if (!w || !h) return DEFAULT_IMAGE_RESOLUTION_TIER;
   const shortSide = Math.min(w, h);
+  const id = getAiImageModelCreditPolicy(model || "auto")?.model;
+  if (shortSide > 1024 && shortSide <= 1088 && !id?.startsWith("vod-og")) return "2k";
   const matched = AI_IMAGE_RESOLUTION_POLICIES.find((item) => shortSide <= item.maxShortSide);
   return matched?.tier || DEFAULT_IMAGE_RESOLUTION_TIER;
 }
@@ -550,121 +503,97 @@ export const MEMORY_CONSUMING_CAPABILITIES: readonly AiBillingCapability[] = [
 ];
 
 /**
- * 记忆附加费的唯一计算口径。shared/quoteAiUsage 与 server 的
- * quoteAiUsageFromData（生产链路）必须都调它 —— 只改一份等于没改。
+ * 记忆附加费的唯一计算口径。客户端与服务端都经 quoteAiUsage 按请求加收一次。
  */
 export function getMemoryContextSurcharge(capability: AiBillingCapability, userMemoryContext?: string) {
   if (!userMemoryContext?.trim()) return 0;
   return MEMORY_CONSUMING_CAPABILITIES.includes(capability) ? MEMORY_CONTEXT_SURCHARGE_CREDITS : 0;
 }
 
-export function quoteAiUsage(input: {
+export type AiEditStage = { model: string; referenceImageCount: number; resolutionTier?: AiImageResolutionTier };
+
+export type AiQuoteInput = {
+  /** 仅来自路由定义和服务端实际执行记录，不接收客户端自报的工序。 */
+  includesOcr?: boolean;
+  eraseStages?: AiEditStage[];
   capability: AiBillingCapability;
   outputCount?: number;
   planId?: string;
   model?: string;
-  /**
-   * 出图分辨率档位。**只对 text_to_image 生效**。
-   *
-   * ⚠️ 不传时恒为 1k（系数 1），与本次改造前的计费结果**逐位一致**。
-   * 这是刻意的：没有声明分辨率的历史调用点一分钱都不该变。
-   */
   resolutionTier?: string;
-  /**
-   * 用户的长期记忆上下文。有内容且 `contextEnabled` 时加收固定附加费。
-   * 
-   * ⚠️ 服务端注入，客户端不要传这个字段。
-   */
+  /** 仅服务端从实际输出取得；本地缩放不应改变供应商成本。 */
+  upstreamResolutionTier?: string;
+  /** 整笔提交的输入张次，不含单独的蒙版，不随同批输出数重复计。 */
+  referenceImageCount?: number;
   userMemoryContext?: string;
-  /**
-   * image2.6 交付物。调用方须先用 shared/image-deliverable.ts 的 resolveImageDeliverable
-   * 裁决（非 og26 模型恒为 undefined）。传了就强制 1 张、1k 档。
-   */
   deliverable?: "svg" | "gif";
-}) {
-  const policy = getAiBillingPolicy(input.capability);
-  const discount = getAiPlanDiscount(input.planId);
-  const rawModelPolicy = input.capability === "text_to_image"
-    ? getAiImageModelCreditPolicy(input.model)
-    : null;
-  /**
-   * 3D 生成按模型精确计费（类似 text_to_image 查 AI_IMAGE_MODEL_CREDIT_POLICIES）。
-   * 找不到具体模型 id 时返回 null，后续落回 text_to_3d 兜底 baseCredits。
-   */
-  const threeDModelPolicy = input.capability === "text_to_3d"
-    ? getAiThreeDModelCreditPolicy(input.model)
-    : null;
-  const deliverable = rawModelPolicy ? input.deliverable : undefined;
-  const outputCount = deliverable ? 1 : Math.max(1, Math.round(input.outputCount || 1));
-  const modelPolicy = rawModelPolicy && deliverable
-    ? (() => {
-        const applied = applyImageDeliverableBilling(deliverable, rawModelPolicy.creditsPerImage, rawModelPolicy.estimatedCostPerImage);
-        return { ...rawModelPolicy, creditsPerImage: applied.creditsPerImage, estimatedCostPerImage: applied.costPerImage };
-      })()
-    : rawModelPolicy;
-  /**
-   * 分辨率只对出图生效。抠图/擦除/OCR 这些能力的上游报价与分辨率无关，
-   * 给它们乘系数等于凭空加价。3D 生成同理，不受分辨率影响。
-   */
-  const resolutionPolicy = input.capability === "text_to_image" && !deliverable
-    ? getAiImageResolutionPolicy(input.resolutionTier)
-    : AI_IMAGE_RESOLUTION_POLICIES[0];
-  /**
-   * 计费优先级：
-   * 1. 3D 模型精确策略（text_to_3d + 能匹配到具体模型）
-   * 2. 图片模型精确策略（text_to_image + 能匹配到具体模型）
-   * 3. 兜底 billingUnit / baseCredits
-   */
-  const rawCredits = threeDModelPolicy
-    ? threeDModelPolicy.creditsPerGeneration
-    : modelPolicy
-      ? modelPolicy.creditsPerImage * outputCount
-      : policy.billingUnit === "per_image"
-        ? policy.baseCredits * outputCount + (policy.perOutputCredits || 0) * Math.max(0, outputCount - 1)
-        : policy.baseCredits;
-  const discountMultiplier = modelPolicy?.applyPlanDiscount === false ? 1 : discount.multiplier;
-  /**
-   * 取整到十位，与 creditsPerImage 的定价口径保持一致（low 40 / medium 70 / high 300）。
-   * 不取整会出现 150.something 这种数字，展示到前端很难看，
-   * 也让用户无法心算「我还能出几张」。
-   * 3D 本身已是 50 的倍数（300/350/400/500），取整不改变数字，只统一口径。
-   */
-  const scaledCredits = rawCredits * discountMultiplier * resolutionPolicy.creditsMultiplier;
-  const memorySurcharge = getMemoryContextSurcharge(input.capability, input.userMemoryContext);
-  const chargedCredits = Math.max(1, Math.round(scaledCredits / 10) * 10) + memorySurcharge;
-  const estimatedCost = Number((
-    (threeDModelPolicy?.estimatedCostPerGeneration
-      || modelPolicy?.estimatedCostPerImage
-      || policy.estimatedCostPerUnit)
-    * (policy.billingUnit === "per_image" ? outputCount : 1)
-    * resolutionPolicy.costMultiplier
-  ).toFixed(2));
+};
 
-  return {
-    policy,
-    discount,
-    resolutionPolicy,
-    chargedCredits,
-    estimatedCost,
-    deliverable,
-  };
+// 仅用于 AI 叠字的事前余额检查与界面估价，不能写入结算记录。
+// 有 OCR 区域时有原图、引导图、可选字样样本；独立蒙版不计费。
+export function estimateTextEditInput(model: string, extraImages = 0, hasRegions = true, deletingLine = false): AiQuoteInput {
+  const referenceImageCount = extraImages + 2 + Number(hasRegions);
+  const base: AiQuoteInput = { capability: "image_edit", model, outputCount: 1, resolutionTier: "1k", referenceImageCount };
+  if (deletingLine) return base;
+  // 即梦与引擎/佐糖是不同路径，不能把两条都加进去。取可选路径中较贵的预检。
+  const paths: AiEditStage[][] = [[{ model: "picwish-inpaint", referenceImageCount: 1 }]];
+  if (hasRegions) {
+    paths[0].unshift({ model: "text-engine", referenceImageCount: 1 });
+    paths.push([{ model: "vod-jimeng", referenceImageCount: 1, resolutionTier: "1k" }]);
+  }
+  return paths.map(eraseStages => ({ ...base, eraseStages,
+    referenceImageCount: referenceImageCount + eraseStages.reduce((sum, step) => sum + step.referenceImageCount, 0),
+  })).sort((a, b) => quoteAiUsage(b).estimatedCost - quoteAiUsage(a).estimatedCost)[0];
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 3D 生成积分策略（2026-11-17 接入腾讯云 VOD 混元生 3D 真实上游后重新定价）
-// 按次计费（per_request）。
-//
-// 成本：混元生 3D「Normal」（带纹理）= 20–25 混元积分/次，后付费 ¥0.12/积分
-//       → ¥2.4–3.0/次，按上限 ¥3.0 计；失败不计费。
-// 定价：沿用 3D 原有毛利口径——最坏充值档（Pro 年卡 331 积分/元）毛利 58.6%，
-//       轻量档（130 积分/元）毛利 84%（与主力能力 83–91% 对齐）。
-//       → 3.0 / (1 − 0.586) × 331 ≈ 2400 积分/次。
-// ⚠️ 旧的 tripo3d / meshy / stability3d 三个 id 未签约、后端一律走混元，
-//    必须与混元同价：便宜档 = 用户挑旧 id 就能低价吃到混元成本。
-// ─────────────────────────────────────────────────────────────────────────────
+export function quoteAiUsage(input: AiQuoteInput) {
+  const policy = getAiBillingPolicy(input.capability);
+  const discount = getAiPlanDiscount(input.planId);
+  const generating = input.capability === "text_to_image";
+  const editing = input.capability === "image_edit";
+  const image = generating || editing ? getAiImageModelCreditPolicy(input.model) : null;
+  const threeD = input.capability === "text_to_3d" ? getAiThreeDModelCreditPolicy(input.model) : null;
+  const deliverable = generating ? resolveImageDeliverable({ model: image?.model, deliverable: input.deliverable }) : undefined;
+  const count = deliverable || !Number.isFinite(input.outputCount) ? 1 : Math.max(1, Math.round(input.outputCount!));
+  const references = Number.isFinite(input.referenceImageCount) ? Math.max(0, Math.trunc(input.referenceImageCount!)) : 0;
+  const resolutionPolicy = getAiImageResolutionPolicy((generating || editing) && !deliverable ? input.resolutionTier : undefined);
+  const upstream = getAiImageResolutionPolicy(deliverable ? "1k" : input.upstreamResolutionTier || resolutionPolicy.tier);
+  const costIndex = upstream.tier === "1k" ? 0 : upstream.tier === "2k" ? 1 : 2;
+  const original = originalPolicies.find(p => p.capability === input.capability) ?? policy;
+  let price = threeD?.creditsPerGeneration ?? original.baseCredits;
+  let cost = threeD?.estimatedCostPerGeneration ?? policy.estimatedCostPerUnit;
+  if (image) {
+    const unit = applyImageDeliverableBilling(deliverable, image.originalCredits, image.outputCosts[costIndex]);
+    // 回执汇总所有上传张次；擦字与叠字可能属于不同供应商，不能全部套用最终模型的输入单价。
+    const previousInputs = editing ? input.eraseStages?.reduce((sum, step) => sum + step.referenceImageCount, 0) ?? 0 : 0;
+    cost = unit.costPerImage * count + image.inputCost * Math.max(0, references - previousInputs);
+    if (generating) price = unit.creditsPerImage * count;
+    // 编辑按请求保留原起价；仅按实际成本补差，不再额外叠一笔生图费。
+  } else if (generating) {
+    price = price * count + (policy.perOutputCredits || 0) * (count - 1);
+    cost *= count * upstream.costMultiplier;
+  } else if (input.capability === "smart_background") {
+    // createProductBackground 固定一次抠图，随后每张独立调用佐糖，不能按选择器里的 VOD 型号收费。
+    cost = getAiBillingPolicy("background_removal").estimatedCostPerUnit + count * policy.estimatedCostPerUnit;
+  }
+  if (editing) {
+    if (input.includesOcr) cost += getAiBillingPolicy("image_ocr").estimatedCostPerUnit;
+    for (const step of input.eraseStages ?? []) {
+      const eraser = getAiImageModelCreditPolicy(step.model);
+      const index = step.resolutionTier === "2k" ? 1 : step.resolutionTier === "4k" || step.resolutionTier === "8k" ? 2 : 0;
+      cost += eraser ? eraser.outputCosts[index] + eraser.inputCost * step.referenceImageCount
+        : getAiBillingPolicy("image_erase").estimatedCostPerUnit;
+    }
+  }
+  const multiplier = image?.applyPlanDiscount === false ? 1 : discount.multiplier;
+  const scaled = price * multiplier * (generating ? resolutionPolicy.creditsMultiplier : 1);
+  const estimatedCost = Number(cost.toFixed(6));
+  const chargedCredits = protectedCredits(Math.max(1, Math.round(scaled / 10) * 10), estimatedCost)
+    + getMemoryContextSurcharge(input.capability, input.userMemoryContext);
+  return { policy, discount, resolutionPolicy, chargedCredits, estimatedCost, deliverable };
+}
 
-export const HUNYUAN3D_COST_PER_GENERATION_CNY = 3.0;
-export const HUNYUAN3D_CREDITS_PER_GENERATION = 2400;
+// 旧 3D ID 后端同样使用混元 Normal，按成本上限 ¥3/次统一保护。
 const THREED_POLICY_MODEL_IDS = ["hunyuan3d-2.5", "tripo3d-v2.5", "meshy-4", "stability3d-fast"];
 
 export type AiThreeDModelCreditPolicy = {

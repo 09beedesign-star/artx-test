@@ -3,7 +3,7 @@
  *
  * 布局：左侧工具面板（手动编辑 + AI 生成）+ 右侧 SVG 节点画布。
  * 不依赖 InfiniteCanvas，自包含拖拽与节点逻辑。
- * 积分：AI 生成消耗 40 积分（text_to_mindmap capability）。
+ * callLLM 发送 chat 请求，按文本生成计费；text_to_mindmap 只是技能标识。
  *
  * 新增功能：
  * - 导出：SVG / PNG / JPG / PDF
@@ -43,6 +43,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { callLLM } from "@/lib/ai";
+import { quoteAiUsage } from "@shared/ai-credit-policy";
 import { readCreationHistory, type CreationHistoryRecord } from "@/lib/creation-history";
 import { communityAuthHeaders } from "@/lib/community-client";
 import { fetchInspirationFeed, type InspirationFeedItem } from "@/lib/inspiration-feed";
@@ -1786,7 +1787,7 @@ export default function MindMapPage() {
                     AI 生成思维导图
                   </span>
                   <span className="text-xs" style={{ color: subText }}>
-                    40 积分
+                    {quoteAiUsage({ capability: "text_generation" }).chargedCredits} 积分起
                   </span>
                 </div>
                 <button

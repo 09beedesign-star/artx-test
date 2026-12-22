@@ -1,5 +1,5 @@
 import { brandKitToPrompt, getBrandKit } from "./brand-kit";
-import { editImageWithPrompt, eraseImageObjects, expandImageWithVodKling, generateImages, removeImageBackground } from "./image-generation";
+import { editImageWithPrompt, eraseImageObjects, expandImageWithVodKling, generateImages, removeImageBackground, type ImageBilling } from "./image-generation";
 import { DEFAULT_IMAGE_EXPANSION_PROMPT } from "../shared/image-expansion";
 import { normalizeFrameGenerationTarget, resolveFrameGenerationRatio, type FrameGenerationTarget } from "../shared/canvas-frame-generation";
 import { isSelectableTextModelId } from "../shared/text-models";
@@ -101,6 +101,7 @@ export type OrchestrateResponse = {
   image_base64?: string;
   providerTaskId?: string;
   providerTaskIds?: string[];
+  imageBilling?: ImageBilling;
   route: string;
   skill?: string;
   /**
@@ -245,6 +246,7 @@ export class AIOrchestrator {
         image_base64: firstImageBase64(result.images),
         providerTaskId: result.providerTaskId,
         providerTaskIds: result.providerTaskIds,
+        imageBilling: result.imageBilling,
         route: route.provider,
         skill: skill?.id,
       };
@@ -272,6 +274,7 @@ export class AIOrchestrator {
         image_base64: firstImageBase64(result.images),
         providerTaskId: result.providerTaskId,
         providerTaskIds: result.providerTaskIds,
+        imageBilling: result.imageBilling,
         route: route.provider,
         skill: skill?.id,
       };
@@ -296,6 +299,7 @@ export class AIOrchestrator {
         image_base64: firstImageBase64(result.images),
         providerTaskId: result.providerTaskId,
         providerTaskIds: result.providerTaskIds,
+        imageBilling: result.imageBilling,
         route: route.provider,
         skill: skill?.id,
       };
@@ -327,6 +331,7 @@ export class AIOrchestrator {
         image_base64: firstImageBase64(result.images),
         providerTaskId: result.providerTaskId,
         providerTaskIds: result.providerTaskIds,
+        imageBilling: result.imageBilling,
         route: route.provider,
         skill: skill?.id,
       };
@@ -369,6 +374,7 @@ export class AIOrchestrator {
       // 新增 image 分支时务必同步带上，测试会逐个返回体做断言。
       providerTaskId: result.providerTaskId,
       providerTaskIds: result.providerTaskIds,
+      imageBilling: result.imageBilling,
     };
   }
 }

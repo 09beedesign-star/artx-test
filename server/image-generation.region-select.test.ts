@@ -97,6 +97,7 @@ describe("服务端精确选区蒙版", () => {
     const f = await fixture();
     const provider = vi.mocked(vod.generateImageWithVod).mockResolvedValue({ images: [{ src: dataUrl(f.edited) }] });
     const result = await request(f, { prompt, promptKind });
+    expect(result.imageBilling).toEqual({ model: "vod-jimeng", referenceImageCount: 2, resolutionTier: "1k" });
     expect(provider).toHaveBeenCalledTimes(1);
     const input = provider.mock.calls[0][0];
     expect(input).toMatchObject({ model: "vod-jimeng", count: 1, resolution: "1K", enhancePrompt: false });

@@ -319,7 +319,7 @@ export default function CreditRulesBoard({
           <SectionTitle
             icon={Coins}
             title="一次操作花多少积分"
-            desc="出图只是起点，改图、抠图、扩图都更省 —— 与其重出一张，不如改现有的。"
+            desc="下方列出各项功能的基础用量。生图和改图的实际积分还取决于模型、尺寸和输入图片。"
             theme={theme}
           />
           <div className="grid gap-2 sm:grid-cols-2">
@@ -353,7 +353,7 @@ export default function CreditRulesBoard({
           <SectionTitle
             icon={Layers}
             title="同一句提示词，三档价位任挑"
-            desc={`选哪一档，直接决定 ${formatCredits(welcome.credits)} 积分能出多少张。`}
+            desc="按 1K、无参考图的单张生图估算，不含特殊交付物及记忆附加费。"
             theme={theme}
           />
           <div className="flex flex-col gap-3">
@@ -371,27 +371,21 @@ export default function CreditRulesBoard({
           </div>
         </article>
 
-        {/* ③ 分辨率：越大越值，因为平台替你多付了 */}
+        {/* ③ 默认模型的分辨率报价 */}
         <article className="rounded-[var(--radius-lg-design)] border p-4" style={cardStyle}>
           <SectionTitle
             icon={TrendingUp}
-            title="分辨率往上走，是平台在补贴"
-            desc="下面的倍率不是随手定的：你多付的倍数，刻意低于上游成本上涨的倍数。"
+            title="不同分辨率需要多少积分？"
+            desc="以默认模型生成一张无参考图的图片为例，倍率相对于 1K 报价。"
             theme={theme}
           />
           <div className="flex flex-col gap-3">
             {resolutionLadder.map(rung => (
               <BarRow
                 key={rung.id}
-                label={`${rung.label} · 计费 ×${rung.creditsMultiplier} / 成本 ×${rung.costMultiplier}`}
+                label={`${rung.label} · 计费 ×${rung.creditsMultiplier}`}
                 valueLabel={`${formatCredits(rung.credits)} 积分/张`}
-                hint={
-                  rung.isSubsidized
-                    ? "平台补贴档：成本涨得比你多付的更多"
-                    : rung.id === "1k"
-                      ? "基准档：日常创作足够用"
-                      : "本地算力放大档：含溢价，真要极限尺寸才动它"
-                }
+                hint={rung.nativeUpstream ? "原生输出" : "由 4K 图片本地放大"}
                 ratio={rung.credits / maxResolution}
                 tone={rung.isSubsidized || rung.id === "1k" ? "green" : "purple"}
                 theme={theme}

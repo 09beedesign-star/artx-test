@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { accessSync, constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { AI_BILLING_BLOCKED_MESSAGES, AI_CREDIT_GRACE_DAILY_CAP, AI_CREDIT_GRACE_LIMIT, AI_CREDIT_POLICIES, AI_IMAGE_MODEL_CREDIT_POLICIES, AI_IMAGE_RESOLUTION_POLICIES, AI_PLAN_DISCOUNTS, applyImageDeliverableBilling, getAiImageModelCreditPolicy, getAiImageResolutionPolicy, getMemoryContextSurcharge, isHighQualityImageModel, isImageModelAllowedForFreePlan, resolveImageResolutionTier, type AiBillingCapability, type AiBillingPolicy, type AiPlanDiscountPolicy } from "../shared/ai-credit-policy";
+import { AI_BILLING_BLOCKED_MESSAGES, AI_CREDIT_GRACE_DAILY_CAP, AI_CREDIT_GRACE_LIMIT, AI_CREDIT_POLICIES, AI_IMAGE_MODEL_CREDIT_POLICIES, AI_PLAN_DISCOUNTS, estimatedAiMargin, quoteAiUsage, type AiQuoteInput, isHighQualityImageModel, isImageModelAllowedForFreePlan, resolveImageResolutionTier, type AiBillingCapability, type AiBillingPolicy, type AiPlanDiscountPolicy } from "../shared/ai-credit-policy";
 import {
   BILLING_CYCLES,
   MEMBERSHIP_PLANS,
@@ -340,6 +340,11 @@ type AiTaskRecord = {
    * ⚠️ 历史记录没有这个字段，读取时必须容忍 undefined（视作 "1k"）。
    */
   resolutionTier?: string;
+  upstreamResolutionTier?: string;
+  referenceImageCount?: number;
+  includesOcr?: boolean;
+  eraseStages?: AiQuoteInput["eraseStages"];
+  deliverable?: "svg" | "gif";
   estimatedCost: number;
   chargedCredits: number;
   grossMargin: number;
@@ -403,6 +408,10 @@ type AiUsageRecordInput = {
    * 不传视作 "1k"（与分档计费上线前的行为一致）。
    */
   resolutionTier?: string;
+  upstreamResolutionTier?: string;
+  referenceImageCount?: number;
+  includesOcr?: boolean;
+  eraseStages?: AiQuoteInput["eraseStages"];
   /** 用户开启记忆时的上下文，有内容时计费加收附加费。 */
   userMemoryContext?: string;
   /** image2.6 交付物（svg/gif），由路由层按 resolveImageDeliverable 裁决后传入。 */
@@ -1730,15 +1739,12 @@ function countHighQualityImageUsageThisMonth(data: AdminData, userId: string) {
 
 /** 免费版锁模型的报错文案。index.ts 的 aiRequestErrorStatus 按前缀映射成 403。 */
 export const FREE_PLAN_MODEL_LOCK_MESSAGE =
-  "免费版仅可使用默认模型 image2.5 medium（70 积分/张），升级套餐即可解锁全部模型。";
+  `免费版仅可使用默认模型 image2.5 medium（1K 无参考图单张 ${quoteAiUsage({ capability: "text_to_image", model: "auto" }).chargedCredits} 积分），升级套餐即可解锁全部模型。`;
 
 /**
  * Free 用户文生图锁定默认档（70 积分/张）。
  *
- * ⚠️ 只拦 text_to_image：它是唯一「换模型 = 换价格」的能力
- *    （quoteAiUsage 只在 text_to_image 取模型单价，image_edit 是固定 180/次）。
- *    若连 image_edit 一起拦，智能文案编辑（内部固定 sunburst-high）、
- *    局部重绘（默认即梦）会对免费用户全线 403，而用户付的钱根本不变。
+ * 仅对可选生图模型限制权限，编辑内部路由按成本计价，不改变免费版的工具权限。
  * ⚠️ 测试账号放行（与 assertUserCanAffordAiUsage 同口径）。
  */
 function assertFreePlanImageModelLock(
@@ -1757,7 +1763,13 @@ export async function assertCanUseAiImageModel(input: {
   userId: string;
   model?: string;
   outputCount?: number;
-  capabilityKey?: string;
+  capabilityKey?: AiBillingCapability;
+  referenceImageCount?: number;
+  includesOcr?: boolean;
+  eraseStages?: AiQuoteInput["eraseStages"];
+  resolutionTier?: string;
+  userMemoryContext?: string;
+  deliverable?: "svg" | "gif";
 }) {
   const needsFreeLockCheck = !isImageModelAllowedForFreePlan(input.model);
   if (!needsFreeLockCheck && !isHighQualityImageModel(input.model)) return;
@@ -1770,8 +1782,14 @@ export async function assertCanUseAiImageModel(input: {
   if (limit <= 0) {
     throw new Error("高质量图片模型仅限 Pro 和 Studio 会员使用");
   }
-  const chargedCredits = quoteAiUsageFromData(data, {
-    capability: "text_to_image",
+  const chargedCredits = quoteAiUsage({
+    capability: input.capabilityKey || "text_to_image",
+    resolutionTier: input.resolutionTier,
+    referenceImageCount: input.referenceImageCount,
+    includesOcr: input.includesOcr,
+    eraseStages: input.eraseStages,
+    userMemoryContext: input.userMemoryContext,
+    deliverable: input.deliverable,
     outputCount: input.outputCount || 1,
     planId,
     model: input.model,
@@ -1867,6 +1885,10 @@ export async function assertUserCanAffordAiUsage(input: {
   capabilityKey?: AiBillingCapability;
   outputCount?: number;
   model?: string;
+  resolutionTier?: string;
+  referenceImageCount?: number;
+  includesOcr?: boolean;
+  eraseStages?: AiQuoteInput["eraseStages"];
   /** 用户选的目标像素；有则按真实档位估价，无则按 1K 保底。 */
   targetWidth?: number;
   targetHeight?: number;
@@ -1880,22 +1902,17 @@ export async function assertUserCanAffordAiUsage(input: {
 
   if (user?.testProfile && user.accountType === "test") return;
 
-  const quote = quoteAiUsageFromData(data, {
+  const quote = quoteAiUsage({
     capability: input.capabilityKey || "text_to_image",
     outputCount: input.outputCount || 1,
     planId: getPlanIdFromUserPlan(user?.plan),
     model: input.model,
     userMemoryContext: input.userMemoryContext,
     deliverable: input.deliverable,
-    /**
-     * 出图单价受分辨率影响（2K ×2.14 / 4K ×2.71）。
-     * 事前阶段拿不到成品的真实像素，只能用用户选的目标尺寸估 ——
-     * 估不到就退回 1K。这是「保底门槛」而非最终扣费：
-     * 实际扣费仍以 recordAiUsage 按交付像素落档为准。
-     */
-    resolutionTier: input.targetWidth && input.targetHeight
-      ? resolveImageResolutionTier(input.targetWidth, input.targetHeight)
-      : undefined,
+    referenceImageCount: input.referenceImageCount,
+    includesOcr: input.includesOcr,
+    eraseStages: input.eraseStages,
+    resolutionTier: input.resolutionTier ?? resolveImageResolutionTier(input.targetWidth, input.targetHeight, input.model),
   });
 
   const requiredCredits = quote.chargedCredits;
@@ -2097,71 +2114,6 @@ function normalizePlanDisplayName(planName?: string | null) {
 
   // 兜底落 Free：认不出来的档位名不应该被升级成付费档。
   return FREE_PLAN_DISPLAY_NAME;
-}
-
-function quoteAiUsageFromData(data: AdminData, input: {
-  capability: AiBillingCapability;
-  outputCount?: number;
-  planId?: string;
-  model?: string;
-  /** 出图分辨率档位，只对 text_to_image 生效。不传恒按 1k 计（与改造前一致）。 */
-  resolutionTier?: string;
-  /** 用户的长期记忆上下文，有内容时加收固定附加费。 */
-  userMemoryContext?: string;
-  /** image2.6 交付物（svg/gif）。与 shared/quoteAiUsage 同口径：applyImageDeliverableBilling。 */
-  deliverable?: "svg" | "gif";
-}) {
-  const policies = data.aiBillingPolicies?.length ? data.aiBillingPolicies : AI_CREDIT_POLICIES;
-  const discounts = data.aiPlanDiscounts?.length ? data.aiPlanDiscounts : AI_PLAN_DISCOUNTS;
-  const policy = policies.find((item) => item.capability === input.capability)
-    || AI_CREDIT_POLICIES.find((item) => item.capability === input.capability)
-    || AI_CREDIT_POLICIES[0];
-  const discount = discounts.find((item) => item.planId === input.planId)
-    || AI_PLAN_DISCOUNTS.find((item) => item.planId === input.planId)
-    || AI_PLAN_DISCOUNTS[1];
-  const rawModelPolicy = input.capability === "text_to_image"
-    ? getAiImageModelCreditPolicy(input.model)
-    : null;
-  // ⚠️ 交付物加价必须在这份生产副本里也做，否则「界面报 250、实扣 70」。
-  const deliverable = rawModelPolicy ? input.deliverable : undefined;
-  const outputCount = deliverable ? 1 : Math.max(1, Math.round(input.outputCount || 1));
-  const modelPolicy = rawModelPolicy && deliverable
-    ? (() => {
-        const applied = applyImageDeliverableBilling(deliverable, rawModelPolicy.creditsPerImage, rawModelPolicy.estimatedCostPerImage);
-        return { ...rawModelPolicy, creditsPerImage: applied.creditsPerImage, estimatedCostPerImage: applied.costPerImage };
-      })()
-    : rawModelPolicy;
-  /**
-   * ⚠️⚠️ 这个函数是 shared/quoteAiUsage 的「读库版」副本，**生产链路走的是这条**。
-   * 分辨率系数必须在这里也实现一遍，只改 shared 那份等于没改 ——
-   * 参见 ai-billing-policy-snapshot.test.ts:32 记录的同类事故
-   * （测试用 quoteAiUsage、生产用 quoteAiUsageFromData，库为空时两者恒等，
-   *   于是差异在测试里永远暴露不出来）。
-   */
-  const resolutionPolicy = input.capability === "text_to_image" && !deliverable
-    ? getAiImageResolutionPolicy(input.resolutionTier)
-    : AI_IMAGE_RESOLUTION_POLICIES[0];
-  const rawCredits = modelPolicy
-    ? modelPolicy.creditsPerImage * outputCount
-    : policy.billingUnit === "per_image"
-      ? policy.baseCredits * outputCount + (policy.perOutputCredits || 0) * Math.max(0, outputCount - 1)
-      : policy.baseCredits;
-  const discountMultiplier = modelPolicy?.applyPlanDiscount === false ? 1 : discount.multiplier;
-  const scaledCredits = rawCredits * discountMultiplier * resolutionPolicy.creditsMultiplier;
-
-  return {
-    deliverable,
-    policy,
-    discount,
-    resolutionPolicy,
-    chargedCredits: Math.max(1, Math.round(scaledCredits / 10) * 10)
-      + getMemoryContextSurcharge(input.capability, input.userMemoryContext),
-    estimatedCost: Number((
-      (modelPolicy?.estimatedCostPerImage || policy.estimatedCostPerUnit)
-      * (policy.billingUnit === "per_image" ? outputCount : 1)
-      * resolutionPolicy.costMultiplier
-    ).toFixed(2)),
-  };
 }
 
 function displayNameFromUsername(username: string) {
@@ -6185,17 +6137,9 @@ export async function recordBillingPaymentFailure(params: {
   return { status: order ? 200 : 404, body: order ? { order, paymentEvent } : { paymentEvent } };
 }
 
-export async function quoteAdminAiUsage(input: {
-  capability: AiBillingCapability;
-  outputCount?: number;
-  planId?: string;
-  model?: string;
-  userMemoryContext?: string;
-  resolutionTier?: string;
-  deliverable?: "svg" | "gif";
-}) {
-  const data = await loadAdminData();
-  return quoteAiUsageFromData(data, input);
+export async function quoteAdminAiUsage(input: AiQuoteInput) {
+  // 不读持久化的旧价格快照，所有报价、余额校验和 AI 消耗共用唯一公式。
+  return quoteAiUsage(input);
 }
 
 function shanghaiDay(iso = nowIso()) {
@@ -6301,12 +6245,16 @@ export async function recordAiUsage(input: AiUsageRecordInput) {
 
   const createdAt = nowIso();
   const quote = input.capabilityKey
-    ? quoteAiUsageFromData(data, {
+    ? quoteAiUsage({
       capability: input.capabilityKey,
       outputCount: input.outputUnits || 1,
       planId: getPlanIdFromUserPlan(user.plan),
       model: input.model,
       resolutionTier: input.resolutionTier,
+      upstreamResolutionTier: input.upstreamResolutionTier,
+      referenceImageCount: input.referenceImageCount,
+      includesOcr: input.includesOcr,
+      eraseStages: input.eraseStages,
       userMemoryContext: input.userMemoryContext,
       deliverable: input.deliverable,
     })
@@ -6353,15 +6301,17 @@ export async function recordAiUsage(input: AiUsageRecordInput) {
     failureReason: input.failureReason || "",
     inputUnits: input.inputUnits ?? input.inputTokens ?? 0,
     outputUnits: input.outputUnits || 0,
-    // 只对出图记录分辨率档；其他能力与分辨率无关，留空避免误导统计。
-    resolutionTier: input.capabilityKey === "text_to_image"
+    upstreamResolutionTier: input.upstreamResolutionTier,
+    referenceImageCount: input.referenceImageCount,
+    includesOcr: input.includesOcr,
+    eraseStages: input.eraseStages,
+    deliverable: quote?.deliverable,
+    resolutionTier: input.capabilityKey === "text_to_image" || input.capabilityKey === "image_edit"
       ? (quote?.resolutionPolicy.tier || input.resolutionTier || "1k")
       : undefined,
     estimatedCost,
     chargedCredits,
-    grossMargin: input.status === "success" && chargedCredits
-      ? Number(((chargedCredits - (estimatedCost * 100)) / Math.max(chargedCredits, 1)).toFixed(2))
-      : 0,
+    grossMargin: 0,
     usage,
     // 指令下发时间：优先用路由层传进来的真实时间戳，
     // 没传就用「结束时间 - 耗时」反推，保证字段一定有值。
@@ -6395,6 +6345,8 @@ export async function recordAiUsage(input: AiUsageRecordInput) {
     const creditsToDeduct = Math.min(record.chargedCredits, eligibleBalance);
     const subsidizedCredits = Math.max(0, record.chargedCredits - creditsToDeduct);
     record.platformSubsidizedCredits = subsidizedCredits || undefined;
+    // 只按实际扣回的积分估算本次毛利，排除平台垫付，不回写历史账目。
+    record.grossMargin = Number(estimatedAiMargin(creditsToDeduct, estimatedCost).toFixed(6));
     deductCreditBatchesForUsage(data, user.id, creditsToDeduct, createdAt, { excludeKinds });
     user.credits = Math.max(0, user.credits - creditsToDeduct);
     if (creditsToDeduct > 0) {

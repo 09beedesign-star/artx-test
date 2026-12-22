@@ -7,16 +7,15 @@
  *   请在左侧边栏的长期记忆中编辑。
  *   （2026-10-17 二次调整：个人中心的长期记忆卡片已移除，唯一入口是侧栏 /memory）
  * - memoryActive = contextEnabled 或 longTerm 非空
- * - 报价加上记忆附加费（本页面锁结构，EcommerceCanvasPage 负责计费逻辑）
+ * - 附加费由共享能力策略决定，记忆开启不等于收费。
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "fs";
-import { stripSourceComments } from "@shared/strip-source-comments";
+import { assertStripKeptSource, stripSourceComments } from "@shared/strip-source-comments";
 
-const source = readFileSync(
-  "client/src/components/ecommerce/EcommerceWorkspace.tsx",
-  "utf8",
-);
+const source = readFileSync(new URL("./EcommerceWorkspace.tsx", import.meta.url), "utf8");
+const workspace = stripSourceComments(source);
+assertStripKeptSource(source, workspace);
 
 describe("电商画布长期记忆提示条结构", () => {
   it("Props 必须包含记忆状态与附加费", () => {
@@ -57,12 +56,21 @@ describe("电商画布长期记忆提示条结构", () => {
     expect(source).not.toMatch(/<Link\s+href="\/profile"/);
   });
 
-  it("带货图文不向用户展示积分（用户 2026-10-18 指定隐藏）", () => {
-    // 模型标题旁、报价行、张数说明三处都不得再出现积分数字
-    expect(source).not.toMatch(/\$\{unitCredits\}\s*积分/);
-    expect(source).not.toMatch(/\{unitCredits\}\s*积分/);
-    expect(source).not.toContain("= {quoteCredits} 积分");
-    expect(source).toContain('aside={mode === "product" ? "多张同价" : undefined}');
+  it("整笔积分只在产品图生成按钮悬停时显示，带货图文不显示", () => {
+    const buttons = workspace.match(/<SendActionButton\s+data-testid="ecommerce-generate"[\s\S]*?\/>/g);
+    expect(buttons).toHaveLength(1);
+    const title = buttons![0].match(/title=\{mode === "post"\s*\? "([^"]*)"\s*:\s*`([^`]*)`\}/);
+    expect(title).toBeTruthy();
+    expect(title![1]).not.toContain("积分");
+    expect(title![2]).toContain('本次预估 ${quoteCredits.toLocaleString("zh-CN")} 积分');
+    const body = workspace.split("export function EcommerceWorkspace({")[1]?.split("}: Props) {")[1];
+    expect(body).toContain(buttons![0]);
+    expect(body!.replace(title![0], "")).not.toMatch(/\b(?:quoteCredits|unitCredits)\b/);
+  });
+
+  it("产品图提示整次计费，不承诺多张同价", () => {
+    expect(workspace).toContain("产品图按整次请求计费");
+    expect(workspace).not.toMatch(/多张同价|总积分相同|张数越多单张越划算/);
   });
 });
 

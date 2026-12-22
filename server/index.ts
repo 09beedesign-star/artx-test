@@ -90,7 +90,8 @@ import { classifyApplicationSecuritySignal, createSecurityEventDetector, validat
 import { InMemoryRateLimiter, readRuleFromEnv, resolveClientIp } from "./ai-rate-limit";
 import { assertUserCanUseSelectableModel, resolveRequestAccessModel } from "./user-model-access";
 import { exportImageProviderFailureLog } from "./image-provider-failure-log";
-import { resolveImageResolutionTier, type AiBillingCapability } from "../shared/ai-credit-policy";
+import { routePricing } from "./ai-route-pricing";
+import type { AiBillingCapability } from "../shared/ai-credit-policy";
 import {
   CROSS_BORDER_CATEGORIES,
   CROSS_BORDER_COMMERCE_VERSION,
@@ -132,6 +133,8 @@ type SessionUser = {
 type AuthAction = "register" | "login" | "me" | "logout" | "social" | "forgot-password" | "reset-password" | "change-password" | "sms-send-code" | "sms-login" | "email-send-code" | "email-login";
 
 type AiRouteTracking = {
+  includesOcr?: boolean;
+  orchestrated?: boolean;
   capabilityKey: AiBillingCapability;
   capability: string;
   provider: string;
@@ -589,37 +592,6 @@ function getImageOutputUnits(result: unknown) {
   return Math.max(1, Array.isArray(record.images) ? record.images.length : 1);
 }
 
-/**
- * 从出图结果里取**实际输出像素**，判定分辨率计费档位。
- *
- * ⚠️ 为什么取实际输出而不是用户请求的尺寸：
- * 上游可能因比例归一化、模型能力上限而给出与请求不完全一致的尺寸。
- * 按用户「要的」计费而不是「拿到的」计费，一旦上游降档就会变成多收钱 ——
- * 这类账最难解释，也最伤信任。以实际交付为准，宁可少收。
- *
- * 多图时取**最大**的那张：同一次请求里的图规格一致，
- * 取最大可避免个别缩略图把整单拉低一档。
- */
-function getImageResolutionTier(result: unknown): string | undefined {
-  const record = result && typeof result === "object" ? result as { images?: unknown[] } : {};
-  if (!Array.isArray(record.images) || record.images.length === 0) return undefined;
-  let best: string | undefined;
-  let bestShortSide = 0;
-  for (const image of record.images) {
-    if (!image || typeof image !== "object") continue;
-    const { width, height } = image as { width?: unknown; height?: unknown };
-    const w = typeof width === "number" ? width : 0;
-    const h = typeof height === "number" ? height : 0;
-    if (!w || !h) continue;
-    const shortSide = Math.min(w, h);
-    if (shortSide > bestShortSide) {
-      bestShortSide = shortSide;
-      best = resolveImageResolutionTier(w, h);
-    }
-  }
-  return best;
-}
-
 function getProviderTaskIds(result: unknown) {
   const record = result && typeof result === "object"
     ? result as { providerTaskId?: unknown; providerTaskIds?: unknown[] }
@@ -766,6 +738,7 @@ function getBackgroundImageTaskPreflightTracking(input: Record<string, unknown>,
       };
     case "text_to_image":
       return {
+        orchestrated: true,
         capabilityKey: "text_to_image",
         capability: "text_to_image",
         provider: getRouteImageProvider(input),
@@ -781,30 +754,6 @@ function getBackgroundImageTaskPreflightTracking(input: Record<string, unknown>,
         failureMessage: "Image generation failed",
       };
   }
-}
-
-function requestedAiOutputCount(input: unknown) {
-  if (!input || typeof input !== "object") return 1;
-  const body = input as Record<string, unknown>;
-  const raw = body.count ?? body.imageCount ?? body.outputCount;
-  const count = typeof raw === "number" ? raw : Number(raw);
-  return Number.isFinite(count) ? Math.max(1, Math.min(9, Math.round(count))) : 1;
-}
-
-/**
- * 读请求里声明的目标像素，供**事前**估价用。
- *
- * ⚠️ 拿不到就返回 null 让下游按 1K 保底，千万别兜底成 1024×1024：
- * 用户点名要 4K 时只按 1K 收门槛费，交付后却按 2.71 倍扣，差额就是漏进去的成本。
- */
-function requestedTargetSize(input: unknown): { width: number; height: number } | null {
-  if (!input || typeof input !== "object") return null;
-  const body = input as Record<string, unknown>;
-  const width = Number(body.targetWidth);
-  const height = Number(body.targetHeight);
-  if (!Number.isFinite(width) || !Number.isFinite(height)) return null;
-  if (width <= 0 || height <= 0) return null;
-  return { width, height };
 }
 
 function requestedOrchestratorCapability(input: unknown) {
@@ -933,35 +882,12 @@ async function reserveAiRouteUsage(input: {
   request: unknown;
   taskId?: string;
 }): Promise<AiUsageReservation> {
-  const outputCount = requestedAiOutputCount(input.request);
-  await assertCanUseAiImageModel({
-    userId: input.user.id,
-    model: input.tracking.model,
-    outputCount,
-    capabilityKey: input.tracking.capabilityKey,
-  });
+  const { capability, ...pricing } = routePricing(input.tracking, input.request);
   const userMemoryContext = requestedUserMemoryContext(input.request);
-  const quote = await quoteAdminAiUsage({
-    capability: input.tracking.capabilityKey,
-    outputCount,
-    model: input.tracking.model,
-    userMemoryContext,
-  });
-  /**
-   * ⚠️ 事前余额校验，必须夹在报价之后、发请求之前。
-   * 缺这一步时，0 积分账号可以无限调用 AI（扣费发生在上游返回之后，
-   * 且 `Math.max(0, credits - x)` 扣到 0 就算完）。完整 rationale 见
-   * admin-store.ts 的 assertUserCanAffordAiUsage。
-   */
-  const targetSize = requestedTargetSize(input.request);
-  await assertUserCanAffordAiUsage({
-    userId: input.user.id,
-    capabilityKey: input.tracking.capabilityKey,
-    outputCount,
-    model: input.tracking.model,
-    userMemoryContext,
-    ...(targetSize ? { targetWidth: targetSize.width, targetHeight: targetSize.height } : {}),
-  });
+  const check = { ...pricing, userMemoryContext, userId: input.user.id, capabilityKey: capability };
+  await assertCanUseAiImageModel(check);
+  const quote = await quoteAdminAiUsage({ ...pricing, capability, userMemoryContext });
+  await assertUserCanAffordAiUsage(check);
   const taskId = input.taskId || createAiReservationId("ai-request");
   const reservation = await reserveTestAccountAiUsage({
     userId: input.user.id,
@@ -1036,13 +962,23 @@ async function recordAiRouteUsage(input: {
 
   const tokenUsage = providerTokenUsage(input.result);
   const userMemoryContext = requestedUserMemoryContext(input.request);
+  const pricing = input.status === "success" ? routePricing(input.tracking, input.request, input.result ?? {}) : undefined;
+  const model = pricing?.model || input.tracking.model || "auto";
+  let provider = input.tracking.provider;
+  if (pricing?.capability === "text_to_image" || pricing?.capability === "image_edit") {
+    provider = model === "local-text-edit" ? "local" : resolveImageProviderLabel(model);
+  } else if (pricing?.capability === "image_expansion") {
+    provider = VOD_IMAGE_EXPANSION_PROVIDER;
+  } else if (pricing?.referenceImageCount !== undefined && model.startsWith("picwish-")) {
+    provider = pricing.capability === "smart_background" ? "PicWish/佐糖 r-background" : "PicWish/佐糖";
+  }
   const record = await recordAiUsage({
     userId: input.user.id,
     username: input.user.username,
     capability: input.tracking.capability,
     capabilityKey: input.tracking.capabilityKey,
-    provider: input.tracking.provider,
-    model: input.tracking.model || "auto",
+    provider,
+    model,
     status: input.status,
     latencyMs: Date.now() - input.startedAt,
     // 把指令下发时刻透传下去，让任务追踪能展示真实的开始时间，
@@ -1056,10 +992,12 @@ async function recordAiRouteUsage(input: {
     providerRequestId: snapshot.providerRequestId,
     providerRequestIds: snapshot.providerRequestIds,
     outputUnits,
-    // 按实际交付像素落档计费。失败的任务不计费，也就无需判定档位。
-    resolutionTier: input.status === "success"
-      ? getImageResolutionTier(input.result)
-      : undefined,
+    resolutionTier: pricing?.resolutionTier,
+    upstreamResolutionTier: pricing?.upstreamResolutionTier,
+    referenceImageCount: pricing?.referenceImageCount,
+    includesOcr: pricing?.includesOcr,
+    eraseStages: pricing?.eraseStages,
+    deliverable: pricing?.deliverable,
     providerTaskId: providerTaskIds?.[0],
     providerTaskIds,
     inputTokens: tokenUsage.promptTokens,
@@ -1555,11 +1493,9 @@ async function startServer() {
             : DEFAULT_IMAGE_EXPANSION_PROMPT,
         });
         const stored = await storeImageResultForUser({
-          images: result.images || [],
+          ...result,
           image_base64: result.images?.[0]?.src?.split(";base64,")[1],
           model: VOD_IMAGE_EXPANSION_MODEL,
-          providerTaskId: result.providerTaskId,
-          providerTaskIds: result.providerTaskIds,
         }, user.username);
         return {
           result: stored,
@@ -2127,8 +2063,9 @@ async function startServer() {
     await handleTrackedAiRequest(req, res, {
       capabilityKey: "image_edit",
       capability: "图片文字替换",
+      includesOcr: true,
       provider: getRouteImageProvider(req.body),
-      model: getDefaultRouteImageModel(req.body),
+      model: getRouteModel(req.body, "auto"),
       failureMessage: "Text replacement failed",
     }, async (user) => {
       // First extract text from image
@@ -2178,11 +2115,9 @@ async function startServer() {
         prompt: req.body?.prompt || DEFAULT_IMAGE_EXPANSION_PROMPT,
       });
       const stored = await storeImageResultForUser({
-        images: result.images || [],
+        ...result,
         image_base64: result.images?.[0]?.src?.split(";base64,")[1],
         model: VOD_IMAGE_EXPANSION_MODEL,
-        providerTaskId: result.providerTaskId,
-        providerTaskIds: result.providerTaskIds,
       }, user.username);
       return stored;
     });
@@ -2311,6 +2246,7 @@ async function startServer() {
         ? DEFAULT_TEXT_MODEL
         : getRouteModel(req.body, "auto");
       preflightTracking = {
+        orchestrated: true,
         capabilityKey: preflightCapabilityKey,
         capability: typeof req.body?.capability === "string" ? req.body.capability : "AI 编排",
         // 原来硬编码 "AI"，与健康度列表里任何一个厂商名都不相等，

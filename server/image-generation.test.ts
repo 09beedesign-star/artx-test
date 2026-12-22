@@ -1858,17 +1858,23 @@ describe("text_edit 擦除通道：即梦背景修复", () => {
     }).png().toBuffer();
 
     stubVodCredentials();
-    const vodCalls: Array<{ model: string; maskDataUrl?: string; prompt: string }> = [];
-    vodGenerateSpy.mockImplementation(async (input: { model: string; maskDataUrl?: string; prompt: string }) => {
+    const vodCalls: tencentVodAigc.VodImageGenerationInput[] = [];
+    vodGenerateSpy.mockImplementation(async (input: tencentVodAigc.VodImageGenerationInput) => {
       vodCalls.push(input);
-      return { images: [{ src: `data:image/png;base64,${erased.toString("base64")}` }] };
+      return {
+        model: input.model,
+        taskId: `edit-${vodCalls.length}`,
+        referenceImageCount: input.imageUrls?.length,
+        files: [{ width: 2048, height: 2048 }],
+        images: [{ src: `data:image/png;base64,${erased.toString("base64")}`, width: 2048, height: 2048 }],
+      };
     });
     // 这条链路除 VOD 外不该碰任何 HTTP：中转站图片模型已整体下线。
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
       throw new Error(`Unexpected fetch ${String(url)}`);
     });
 
-    await editImageWithPrompt({
+    const edited = await editImageWithPrompt({
       imageSrc: `data:image/png;base64,${source.toString("base64")}`,
       maskSrc: `data:image/png;base64,${mask.toString("base64")}`,
       prompt: "把标题替换成 NEW ARRIVAL",
@@ -1883,8 +1889,16 @@ describe("text_edit 擦除通道：即梦背景修复", () => {
       targetHeight: height,
     });
 
-    // 第 1 次调用 = 擦字通道（即梦背景修复）；后续是叠字阶段，这里只校验擦字那次。
-    expect(vodCalls.length).toBeGreaterThanOrEqual(1);
+    // 即梦擦字和最终叠字各创建一次，分别上传的原图都计入，独立蒙版不计。
+    expect(vodCalls).toHaveLength(2);
+    expect(vodCalls.map(call => call.imageUrls?.length)).toEqual([1, 3]);
+    expect(edited.providerTaskIds).toEqual(["edit-2", "edit-1"]);
+    expect(edited.imageBilling).toEqual({
+      model: vodCalls[1].model,
+      eraseStages: [{ model: "vod-jimeng", referenceImageCount: 1, resolutionTier: "1k" }],
+      referenceImageCount: 4,
+      resolutionTier: "1k",
+    });
     expect(vodCalls[0].model).toBe("vod-jimeng");
     expect(String(vodCalls[0].maskDataUrl || "")).toMatch(/^data:image\/png;base64,/);
     // 擦除阶段的提示词必须表达「抹掉文字」，不能出现待写入的新文案 ——

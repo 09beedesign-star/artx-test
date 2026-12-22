@@ -8,7 +8,9 @@ import {
   getImageModelDefaultOutputCount,
   hasCustomDefaultOutputCount,
 } from "../../../../shared/image-models";
-import { getAiImageModelCreditPolicy } from "../../../../shared/ai-credit-policy";
+import { quoteAiUsage, resolveImageResolutionTier } from "../../../../shared/ai-credit-policy";
+import { assertStripKeptSource, stripSourceComments } from "@shared/strip-source-comments";
+import { quoteAssistantImages } from "./assistant-submission-ui";
 
 const REPO_ROOT = resolve(__dirname, "../../../..");
 
@@ -51,9 +53,8 @@ describe("模型默认出图张数", () => {
   it("登记表只能包含经过定价确认的模型，且张数在 UI 可选范围内", () => {
     const entries = Object.entries(IMAGE_MODEL_DEFAULT_OUTPUT_COUNTS);
     const costs = entries.map(([modelId, count]) => {
-      const creditsPerImage =
-        getAiImageModelCreditPolicy(modelId)?.creditsPerImage ?? 0;
-      return `${modelId}=${count}张×${creditsPerImage}积分=${creditsPerImage * count}积分/次`;
+      const { chargedCredits } = quoteAiUsage({ capability: "text_to_image", model: modelId, outputCount: count });
+      return `${modelId}=${count}张，${chargedCredits}积分/次`;
     });
 
     expect(
@@ -144,24 +145,68 @@ describe("画布张数选择器与模型的联动", () => {
     expect(source).toContain("默认{recommendedCount}张");
   });
 
-  it("价格信息仍可触达（2026-09-13 起改为只在 hover 提示里）", () => {
-    // ⚠️ 用户 2026-09-13 要求去掉弹层里那行常驻的
-    //   「按张计费 X 积分/张，N 张约 Y 积分。调低张数可减少消耗。」
-    // 但**价格不能彻底消失** —— vod-mj 是 180 积分/张、默认 4 张 = 720 积分/次点击，
-    // 用户完全看不到单价就会在不知情的情况下放大消耗。
-    // 所以这里从「断言常驻文案存在」改为「断言 hover title 里仍算得出总价」。
-    // 徽标 title：默认张数 + 单价 + 总价
-    expect(source).toContain("按张计费");
-    // 每个张数按钮的 title：该张数对应的实际消耗
-    expect(source).toContain("约消耗 ${(creditsPerImage * count).toLocaleString(\"zh-CN\")} 积分");
-    // 反向断言：不得退回那行常驻文案（用户明确要求去掉的）。
-    // ⚠️ 不能直接 not.toContain("调低张数可减少消耗") —— 会命中源码里解释
-    //    「为什么删掉」的那段注释，断言恒挂（已踩过一次）。
-    // ⚠️ 也不能锚 `{(creditsPerImage * recommendedCount)...}` —— hover title 的
-    //    模板字符串 `${...}` 和 JSX 插值 `{...}` 在纯文本里长得一样，区分不开。
-    // ✅ 锚被删那句**独有**的 JSX 文本片段：常驻文案里价格后面紧跟「积分。」再换行接
-    //    「调低张数」，而注释和 title 都不是这个形态。
-    const strippedComments = source.replace(/\{\/\*[\s\S]*?\*\/\}/g, "");
-    expect(strippedComments).not.toContain("调低张数可减少消耗");
+  it("助手接入整笔报价，数量按钮和默认徽标只在悬停时显示积分", () => {
+    const selectors = source.match(/function ImageCountSelector\([\s\S]*?^\}$/gm);
+    expect(selectors).toHaveLength(1);
+    const selector = stripSourceComments(selectors![0]);
+    assertStripKeptSource(selectors![0], selector);
+    const assistants = source.match(/<ImageCountSelector\s+value=\{assistantImageCount\}[\s\S]*?\/>/g);
+    expect(assistants).toHaveLength(1);
+    const assistant = stripSourceComments(assistants![0]);
+    assertStripKeptSource(assistants![0], assistant);
+    expect(assistant).toContain("quoteCount={quoteAssistantCount}");
+    expect(selector).toContain("const quote = quoteCount?.(count)");
+    expect(selector).toContain("title={hovered ? countTitle(value,");
+    expect(selector).toContain('约消耗 ${quote.credits.toLocaleString("zh-CN")} 积分');
+    expect(selector).toContain("title={countTitle(recommendedCount,");
+    expect(selector).toContain("title={countTitle(count,");
+    expect(selector).not.toContain("creditsPerImage");
+    const markup = selector.match(/<div ref=\{selectorRef\}[\s\S]+/)?.[0];
+    expect(markup).toBeTruthy();
+    expect(markup).not.toContain("积分");
+  });
+});
+
+describe("助手图片任务报价", () => {
+  const base = { model: "auto", prompt: "画山水风景", selectorCount: 4, referenceImageCount: 1, isSameStyle: false };
+  const capability = "text_to_image";
+
+  it("同批四张只算一次参考图和实际注入的记忆，分图按独立请求报价", () => {
+    const input = { ...base, userMemoryContext: "实际注入的记忆" };
+    const batch = quoteAssistantImages(input);
+    const split = quoteAssistantImages({ ...input, prompt: "分开生成4张图" });
+    const expected = (outputCount: number) => quoteAiUsage({ capability, model: "auto", outputCount, referenceImageCount: 1, userMemoryContext: input.userMemoryContext }).chargedCredits;
+    expect(batch?.credits).toBe(expected(4));
+    expect(split?.credits).toBe(expected(1) * 4);
+    expect(split?.credits).not.toBe(batch?.credits);
+  });
+
+  it.each(["vod-gg36", "vod-og25-sunburst-medium"])("%s 按模型识别 1088 像素档位，提示词张数覆盖选择器", model => {
+    const result = quoteAssistantImages({ ...base, model, prompt: "生成2张图，1088×1088" });
+    const resolutionTier = resolveImageResolutionTier(1088, 1088, model);
+    expect(result).toMatchObject({ count: 2, credits: quoteAiUsage({ capability, model, outputCount: 2, resolutionTier, referenceImageCount: 1 }).chargedCredits });
+  });
+
+  it.each(["svg", "gif"] as const)("特殊交付物 %s 按单份报价", deliverable => {
+    const model = "vod-og26-sunburst-medium";
+    const result = quoteAssistantImages({ ...base, model, prompt: `导出${deliverable}` });
+    expect(result).toEqual({ count: 1, deliverable, credits: quoteAiUsage({ capability, model, deliverable, referenceImageCount: 1 }).chargedCredits });
+  });
+
+  it("记忆来源可决定尺寸但不等于收费记忆，同款不发送目标像素", () => {
+    const input = { ...base, memorySources: [{ layer: "project" as const, text: "输出尺寸 2048×2048" }] };
+    expect(quoteAssistantImages(input)?.credits).toBe(quoteAiUsage({ capability, model: "auto", resolutionTier: "2k", outputCount: 4, referenceImageCount: 1 }).chargedCredits);
+    expect(quoteAssistantImages({ ...input, isSameStyle: true })).toEqual(quoteAssistantImages(base));
+  });
+
+  it("多图修改与编辑技能按单次编辑计入底图，不按生图张数或合成画幅计价", () => {
+    const input = { ...base, prompt: "替换背景，4096×4096", referenceImageCount: 4 };
+    const expected = { count: 1, credits: quoteAiUsage({ capability: "image_edit", model: "auto", referenceImageCount: 4 }).chargedCredits };
+    expect(quoteAssistantImages({ ...input, selectorCount: 1 })).toMatchObject(expected);
+    expect(quoteAssistantImages({ ...input, skill: { capability: "image_edit", context: "" } })).toMatchObject(expected);
+  });
+
+  it("非法分组不在渲染时抛出，也不展示虚假报价", () => {
+    expect(quoteAssistantImages({ ...base, prompt: "生成12张图" })).toBeUndefined();
   });
 });

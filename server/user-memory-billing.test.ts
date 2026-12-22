@@ -2,8 +2,7 @@
  * 记忆附加费计费测试 —— 锁定「开启记忆时由用户承担成本」（2026-10-17 用户拍板）。
  *
  * 判据：没有记忆内容 / 能力不消费提示词 → 不收；有记忆 + 能力会消费 → 收附加费。
- * 📌 生产扣费走 server/admin-store.ts 的 quoteAiUsageFromData，不是 shared 的 quoteAiUsage ——
- *    两份都必须调 getMemoryContextSurcharge，这里用源码断言锁住生产那份。
+ * 生产报价与共享计价共用公式；对生产入口做行为验证，并检查预检、实扣的参数传递。
  */
 
 import { readFileSync } from "node:fs";
@@ -73,10 +72,12 @@ describe("生产扣费链路必须全部带上记忆", () => {
   const store = readFileSync(resolve(__dirname, "admin-store.ts"), "utf-8");
   const index = readFileSync(resolve(__dirname, "index.ts"), "utf-8");
 
-  it("生产报价函数调用了附加费", () => {
-    const start = store.indexOf("function quoteAiUsageFromData");
-    const body = store.slice(start, store.indexOf("\n}\n", start));
-    expect(body).toContain("getMemoryContextSurcharge(input.capability, input.userMemoryContext)");
+  it("生产报价按实际记忆加收一次，和没有记忆的整单比较", async () => {
+    const { quoteAdminAiUsage } = await import("./admin-store");
+    const input = { capability: "text_to_image", model: MODEL, outputCount: 3, resolutionTier: "4k" } as const;
+    const base = await quoteAdminAiUsage(input);
+    const withMemory = await quoteAdminAiUsage({ ...input, userMemoryContext: MEMORY });
+    expect(withMemory.chargedCredits - base.chargedCredits).toBe(5);
   });
 
   it("余额校验和真实扣费都把记忆传进报价", () => {

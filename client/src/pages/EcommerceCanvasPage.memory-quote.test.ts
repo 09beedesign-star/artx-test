@@ -1,20 +1,24 @@
-/**
- * 电商画布报价必须和服务端扣费同口径：
- * 服务端 /api/images/generate → withUserMemory → buildUserMemoryContext 非空即 +5。
- * 前端若不带 userMemoryContext，按钮写 70、实扣 75，零报错。
- */
+/** 电商记忆开关独立，智能背景、图片编辑均不另收记忆费。 */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "fs";
-import { quoteAiUsage } from "../../../shared/ai-credit-policy";
-import { buildUserMemoryContext, createEmptyUserMemoryDocument } from "../../../shared/user-memory";
+import { quoteEcommerceImages } from "@/components/ecommerce/shared";
+import { assertStripKeptSource, stripSourceComments } from "@shared/strip-source-comments";
 
-const source = readFileSync("client/src/pages/EcommerceCanvasPage.tsx", "utf8");
+const source = readFileSync(new URL("./EcommerceCanvasPage.tsx", import.meta.url), "utf8");
 
-describe("电商画布报价带记忆附加费", () => {
-  it("主报价 quoteAiUsage 传了 userMemoryContext", () => {
-    const quoteBlock = source.match(/const quote = useMemo\([\s\S]*?\n  \);/)?.[0] || "";
+describe("电商画布记忆与报价", () => {
+  it("主报价随上传图、模型、张数和记忆上下文更新", () => {
+    const blocks = source.match(/const quote = useMemo\([\s\S]*?\n  \);/g);
+    expect(blocks).toHaveLength(1);
+    const quoteBlock = stripSourceComments(blocks![0]);
+    assertStripKeptSource(blocks![0], quoteBlock);
+    expect(quoteBlock).toContain("quoteEcommerceImages({");
+    expect(quoteBlock).toContain("model: draft.model,");
+    expect(quoteBlock).toMatch(/\n\s+count,/);
+    expect(quoteBlock).toContain("uploads: draft.uploads");
+    expect(quoteBlock).toContain("[billingCapability, draft.model, draft.uploads, count, memoryContext]");
     expect(quoteBlock).toContain("userMemoryContext: memoryContext");
-    expect(quoteBlock).toMatch(/\[[^\]]*memoryContext[^\]]*\]/);
+    expect(quoteBlock).toContain("capability: billingCapability");
   });
 
   it("memoryContext 与服务端同一函数、同一开关口径（电商专属作用域 + 电商开关）", () => {
@@ -35,19 +39,8 @@ describe("电商画布报价带记忆附加费", () => {
     expect(source).toContain("memorySurcharge={");
   });
 
-  it("行为：只写了长期记忆（开关关）也收附加费，与服务端一致", () => {
-    const doc = { ...createEmptyUserMemoryDocument(), longTerm: "我习惯暖色调" };
-    const ctx = buildUserMemoryContext({ document: doc, includeRecentPrompts: doc.contextEnabled });
-    const base = quoteAiUsage({ capability: "text_to_image", outputCount: 2 }).chargedCredits;
-    const withMem = quoteAiUsage({ capability: "text_to_image", outputCount: 2, userMemoryContext: ctx }).chargedCredits;
-    expect(withMem - base).toBe(5);
-  });
-
-  it("行为：空记忆不收附加费", () => {
-    const doc = createEmptyUserMemoryDocument();
-    const ctx = buildUserMemoryContext({ document: doc, includeRecentPrompts: true });
-    expect(ctx).toBe("");
-    const base = quoteAiUsage({ capability: "text_to_image", outputCount: 1 }).chargedCredits;
-    expect(quoteAiUsage({ capability: "text_to_image", outputCount: 1, userMemoryContext: ctx }).chargedCredits).toBe(base);
+  it.each(["image_edit", "smart_background"] as const)("%s 即使有长期记忆也不加收", capability => {
+    const input = { capability, model: "auto", uploads: ["商品图"], count: 3 };
+    expect(quoteEcommerceImages({ ...input, userMemoryContext: "我习惯暖色调" })).toEqual(quoteEcommerceImages(input));
   });
 });

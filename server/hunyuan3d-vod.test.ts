@@ -1,3 +1,4 @@
+import { AI_PRICING_CREDITS_PER_CNY } from "../shared/ai-credit-policy";
 import { describe, expect, it } from "vitest";
 import {
   HUNYUAN3D_POLL_TIMEOUT_MS,
@@ -92,13 +93,13 @@ describe("3D 计费：真实上游成本下守住毛利红线", () => {
     }
   });
 
-  it("成本按混元 Normal 上限 ¥3.0 计，最坏充值档 331 积分/元毛利 > 55%", () => {
+  it("成本按混元 Normal 上限 ¥3.0 计，在售套餐压力口径毛利不低于 55%", () => {
     expect(HUNYUAN3D_COST_PER_GENERATION_CNY).toBeGreaterThanOrEqual(3);
-    const WORST_RATE = 331;
+    const WORST_RATE = AI_PRICING_CREDITS_PER_CNY;
     for (const model of [...THREED_GEN_MODEL_IDS, "unknown-3d"]) {
       const q = quoteAiUsage({ capability: "text_to_3d", model });
       const revenue = q.chargedCredits / WORST_RATE;
-      expect((revenue - q.estimatedCost) / revenue, model).toBeGreaterThan(0.55);
+      expect((revenue - q.estimatedCost) / revenue, model).toBeGreaterThanOrEqual(0.55 - 1e-12);
     }
   });
 

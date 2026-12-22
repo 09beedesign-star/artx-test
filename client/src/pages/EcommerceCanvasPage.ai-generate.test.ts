@@ -13,10 +13,12 @@
  *   2. 带货图文模式循环调用 editImageWithPrompt，传入商品图作为源图
  *   3. 带货图文逐张追加差异化指令（分镜角度），避免出一样的图
  *   4. buildPrompt 包含产品保护规则（不能重绘、换色、替换商品主体）
- *   5. 计费逻辑：产品图 smart_background（480/请求），带货图文 image_edit（180/次 × N）
+ *   5. 计费逻辑：产品图一次智能背景，带货图文多次单张编辑。
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
+import { quoteAiUsage } from "@shared/ai-credit-policy";
+import { quoteEcommerceImages } from "@/components/ecommerce/shared";
 
 const pageSource = readFileSync(
   new URL("./EcommerceCanvasPage.tsx", import.meta.url),
@@ -112,22 +114,17 @@ describe("EcommerceCanvasPage — AI 生成底层逻辑（2026-10-17 修复）",
     expect(pageSource).toContain('const billingCapability = mode === "product" ? "smart_background" : "image_edit";');
   });
 
-  it("10. 计费逻辑：产品图 smart_background 一次请求（flat），带货图文 image_edit 循环 N 次 × chargedCredits", () => {
-    const quoteBlock = pageSource.match(
-      /const quote = useMemo\(\(\) => \{[\s\S]*?\}, \[[\s\S]*?\]\);/m,
-    )?.[0];
-    expect(quoteBlock).toBeTruthy();
-    expect(quoteBlock).toContain('mode === "product"');
-    expect(quoteBlock).toContain("single.chargedCredits * count");
+  it.each([1, 7, 8])("产品图 %i 张只报一次智能背景，均价来自整笔总价", count => {
+    const capability = "smart_background";
+    const total = quoteAiUsage({ capability, model: "picwish-r-background", outputCount: count }).chargedCredits;
+    const quote = quoteEcommerceImages({ capability, model: "vod-gem", count, uploads: ["商品", "其他角度"] });
+    expect(quote).toEqual({ chargedCredits: total, unitCredits: Math.round(total / count * 10) / 10 });
   });
 
-  it("11. unitCredits：产品图均摊（480 / count），带货图文真按张计（180）", () => {
-    const unitBlock = pageSource.match(
-      /const unitCredits = useMemo\(\(\) => \{[\s\S]*?\}, \[[\s\S]*?\]\);/m,
-    )?.[0];
-    expect(unitBlock).toBeTruthy();
-    expect(unitBlock).toContain('if (mode === "product")');
-    expect(unitBlock).toContain("chargedCredits / count");
-    expect(unitBlock).toContain('capability: "image_edit"');
+  it.each(["vod-gem", "vod-og25-sunburst-medium"])("带货图文 %s 按每次一张、底图和所有补充角度计算", model => {
+    const capability = "image_edit";
+    const uploads = ["商品", "左", "右", "背", " "];
+    const unitCredits = quoteAiUsage({ capability, model, outputCount: 1, referenceImageCount: 4 }).chargedCredits;
+    expect(quoteEcommerceImages({ capability, model, uploads, count: 3 })).toEqual({ chargedCredits: unitCredits * 3, unitCredits });
   });
 });

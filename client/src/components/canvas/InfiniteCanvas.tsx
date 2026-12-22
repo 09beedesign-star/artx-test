@@ -67,7 +67,7 @@ import {
   captureModel3DSnapshot,
 } from "./Model3DNode";
 import { toast } from "sonner";
-import { ASSISTANT_PREPARATION_EVENT, beginAssistantPreparation, resolveAssistantPreparation, resolveAssistantConversationExecution, buildAssistantVisualRequirementContext, planAssistantPreparationOutputs as planAssistantImageOutputs, mergeAssistantPreparationNodes, updateAssistantPreparationNodes, type AssistantPreparationEvent } from "./assistant-submission-ui";
+import { ASSISTANT_PREPARATION_EVENT, beginAssistantPreparation, resolveAssistantPreparation, resolveAssistantConversationExecution, quoteAssistantImages, buildAssistantVisualRequirementContext, planAssistantPreparationOutputs as planAssistantImageOutputs, mergeAssistantPreparationNodes, updateAssistantPreparationNodes, type AssistantPreparationEvent } from "./assistant-submission-ui";
 import {
   DEFAULT_IMAGE_MODEL_ID,
   normalizeImageModelId,
@@ -622,6 +622,7 @@ import {
   type Project,
 } from "@/lib/workspace-data";
 import { modelPopoverTokens } from "./model-popover-tokens";
+import { estimateTextEditInput, quoteAiUsage } from "@shared/ai-credit-policy";
 import {
   DEFAULT_IMAGE_OUTPUT_COUNT,
   getImageModelDefaultOutputCount,
@@ -665,9 +666,6 @@ import { computeFrameAutoArrange } from "@shared/frame-auto-arrange";
 import { resolveOutputSizeFromPromptAndSelector } from "@shared/prompt-size-intent";
 import { resolveImageCountFromPromptAndSelector } from "@shared/prompt-count-intent";
 import { TOUR_ANCHORS } from "@shared/onboarding-steps";
-import {
-  getAiImageModelCreditPolicy,
-} from "@shared/ai-credit-policy";
 import { filterAllowedAiModelOptions, resolveAllowedAiModelId, textModelOptionsForAccess } from "@/lib/model-access";
 import {
   SOCIAL_MEDIA_SIZE_PRESETS,
@@ -1375,7 +1373,7 @@ function ImageCountSelector({
   ghost,
   recommendedCount = DEFAULT_IMAGE_OUTPUT_COUNT,
   modelLabel,
-  creditsPerImage = 0,
+  quoteCount,
 }: {
   value: number;
   onChange: (count: number) => void;
@@ -1386,8 +1384,7 @@ function ImageCountSelector({
   recommendedCount?: number;
   /** 当前模型名，用于说明文案。 */
   modelLabel?: string;
-  /** 单张积分单价，为 0 表示取不到，此时隐去价格文案而不是显示「0 积分」。 */
-  creditsPerImage?: number;
+  quoteCount?: (count: number) => ReturnType<typeof quoteAssistantImages>;
 }) {
   const [open, setOpen] = useState(false);
   const [hovered, setHovered] = useState(false);
@@ -1411,6 +1408,12 @@ function ImageCountSelector({
    * 只有模型推荐值与全站默认（1 张）不同才显示，避免给所有模型都挂一句废话。
    */
   const showRecommendation = recommendedCount !== DEFAULT_IMAGE_OUTPUT_COUNT;
+  const countTitle = (count: number, fallback: string) => {
+    const quote = quoteCount?.(count);
+    if (!quote) return fallback;
+    const output = quote.deliverable ? `${quote.count} 份 ${quote.deliverable.toUpperCase()}` : `${quote.count} 张`;
+    return `${fallback}。预计出图 ${output}，约消耗 ${quote.credits.toLocaleString("zh-CN")} 积分`;
+  };
 
   const updatePopoverPosition = useCallback(() => {
     const trigger = selectorRef.current;
@@ -1455,7 +1458,7 @@ function ImageCountSelector({
     <div ref={selectorRef} className="relative nodrag nopan" style={{ zIndex: open ? 1200 : 100 }}>
       <button
         type="button"
-        title="选择生成数量"
+        title={hovered ? countTitle(value, "选择生成数量") : "选择生成数量"}
         aria-label="选择生成数量"
         className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-[var(--radius-md-design)] px-2 transition-colors"
         style={{
@@ -1504,11 +1507,7 @@ function ImageCountSelector({
       */}
       {showRecommendation && !compact && !ghost && (
         <span
-          title={
-            creditsPerImage > 0
-              ? `${modelLabel || "该模型"}默认生成 ${recommendedCount} 张，按张计费 ${creditsPerImage.toLocaleString("zh-CN")} 积分/张，共约 ${(creditsPerImage * recommendedCount).toLocaleString("zh-CN")} 积分。可点击左侧调整张数。`
-              : `${modelLabel || "该模型"}默认生成 ${recommendedCount} 张，可点击左侧调整。`
-          }
+          title={countTitle(recommendedCount, `${modelLabel || "该模型"}默认生成 ${recommendedCount} 张，可点击左侧调整`)}
           style={{
             position: "absolute",
             top: -6,
@@ -1553,11 +1552,7 @@ function ImageCountSelector({
                   <button
                     key={count}
                     type="button"
-                    title={
-                      creditsPerImage > 0
-                        ? `${count} 张，约消耗 ${(creditsPerImage * count).toLocaleString("zh-CN")} 积分`
-                        : `生成 ${count} 张`
-                    }
+                    title={countTitle(count, `选择 ${count} 张`)}
                     className="relative h-8 rounded-[var(--radius-sm-design)] type-caption transition-colors"
                     style={{
                       color: active ? "var(--artx-action-active-fg)" : text,
@@ -1607,12 +1602,7 @@ function ImageCountSelector({
                 >
                   一次出 {recommendedCount} 张不同构图供挑选，这是该模型的常规用法。
                 </p>
-                {/*
-                  ⚠️ 这里原本有一行常驻的单价/总价说明，2026-09-13 按用户要求移除。
-                  价格信息**没有消失**，仍在「默认N张」徽标和每个张数按钮的 hover title
-                  里（本文件约 :1341 与 :1390）—— 改那两处前先确认用户是否也要一起去掉。
-                  vod-mj 是 180 积分/张、默认 4 张，看不到单价会让人无意识放大消耗。
-                */}
+                {/* 按用户要求，报价只放在悬停提示中。 */}
               </div>
             )}
           </div>,
@@ -11110,7 +11100,7 @@ function AssetNodeComponent({
                 }
                 title={
                   canApplyExtractedText
-                    ? undefined
+                    ? `应用到新图预估 ${quoteAiUsage(estimateTextEditInput(SMART_TEXT_EDIT_AI_MODEL_ID, 0, true, deletedTextIndexes.size > 0)).chargedCredits} 积分（按 1K 估算，按实际模型、输入图和擦字工序结算，不含已单独计费的文字提取）`
                     : "这张图没有取到文字坐标，无法定位要替换的位置；可以重新提取一次再试"
                 }
               >
@@ -15124,8 +15114,7 @@ const REVERSE_PROMPT_LOADING_MESSAGE = "正在识别图中文案并反推可用�
 /**
  * 反推是否先跑一次 OCR 取文案。
  *
- * 关掉可以省下 image_ocr 的 40 积分（反推本身是 text_generation 20 积分，
- * 合计 60 → 20），代价是文案只能靠反推模型顺带读出来，
+ * 关掉可以省下 image_ocr 的费用，代价是文案只能靠反推模型顺带读出来，
  * 实测会被「不得臆造文字」这条约束整段略掉。默认开启。
  */
 const REVERSE_PROMPT_WITH_OCR = true;
@@ -22815,8 +22804,7 @@ function CanvasAssistantPanel({
    *
    * ⚠️ 不要把它并进 assistantModelTab：那个值会一路传到 AI 意图判断、
    *    一键同款计费护栏和 modelTab 持久化，扩成三值等于同时改到扣费路径。
-   *    这里只决定下拉面板展示哪一批模型。3D 模型单价 300~500 积分/次，
-   *    擅自拿它当 3D 生成面板的默认模型 = 悄悄改用户每次的花费，需用户拍板。
+   *    这里只决定下拉面板展示哪一批模型，不改独立 3D 生成面板的默认模型。
    */
   const [assistant3DModelId, setAssistant3DModelId] = useState(() => {
     if (typeof window === "undefined") return THREED_AI_MODEL_OPTIONS[0]?.id || "";
@@ -22911,14 +22899,6 @@ function CanvasAssistantPanel({
     const recommended = getImageModelDefaultOutputCount(assistantImageModelId);
     setAssistantImageCount(current => (current === recommended ? current : recommended));
   }, [assistantImageModelId]);
-  /**
-   * 当前图片模型的单张积分单价，用于在数量选择器里提示总消耗。
-   * 取不到就返回 0，UI 侧会隐去价格文案而不是显示「0 积分」误导用户。
-   */
-  const assistantModelCreditsPerImage = useMemo(
-    () => getAiImageModelCreditPolicy(assistantImageModelId)?.creditsPerImage || 0,
-    [assistantImageModelId]
-  );
   const canTryAssistantTransparentBackground = isPromptTransparentBackgroundModel(assistantImageModelId);
   useEffect(() => {
     if (!canTryAssistantTransparentBackground) setAssistantTransparentBackground(false);
@@ -22954,10 +22934,10 @@ function CanvasAssistantPanel({
   }, [availableAssistantImageModels.length]);
   /**
    * 灵感模板「一键同款」落进画布后，右侧助手切到同款专用模型（2026-11-13 用户拍板，
-   * 选型依据见 INSPIRATION_SAME_STYLE_MODEL_ID 注释：≤90 积分/张内质量最好）。
+   * 选型依据见 INSPIRATION_SAME_STYLE_MODEL_ID；模板图也参与整笔报价）。
    *
    * ⚠️ 必须同时关掉 auto：auto + 引用图会被 preferGemForComposedReferences
-   * 改道 gem（300 积分/张），等于这里白设。
+   * 改道 gem，等于这里白设。
    * ⚠️ 两个入口（首页/灵感页交接、画布内灵感弹窗）都必须调它 —— 只接一个 = 另一个
    * 入口静默走 gem（多出口事故族）。
    * 账号白名单里没有该模型时不硬切（会被 resolveAllowedAiModelId 立刻改回且关掉 auto
@@ -22965,7 +22945,7 @@ function CanvasAssistantPanel({
    */
   /**
    * 本会话里由「一键同款」导入的模板图（画布节点 id）。
-   * handleSubmit 用它判定 isSameStyleGeneration → 走 ≤90 积分的同款计费护栏
+   * handleSubmit 用它判定 isSameStyleGeneration，跳过额外路由并保留同款画幅
    * （见 client/src/lib/same-style-generation.ts）。
    */
   const sameStyleReferenceIdsRef = useRef<Set<string>>(new Set());
@@ -24857,6 +24837,37 @@ function CanvasAssistantPanel({
     ? buildSkillPromptContext(activeSkill)
     : "";
 
+  const quoteAssistantCount = (selectorCount: number) => {
+    if (assistantModelPanelCategory === "3d" || (!assistantAutoMode && assistantModelTab !== "image" && !activeSkill)) return;
+    if (promptDocuments.busy || promptDocuments.hasErrors) return;
+    const searchText = composerSegments.map(segment => segment.type === "text" ? segment.text : "").join(" ").trim();
+    if (getExplicitReferenceSearchDecision(searchText)) return;
+    const prompt = (composerPrompt || (contextLabel || activeSkill ? `请基于${contextLabel || "当前画布"}继续处理。` : ""))
+      + formatDocumentsForPrompt(promptDocuments.documents);
+    const referencedAssets = getAssistantComposerVisualReferences(composerSegments);
+    const context = resolveAssistantImageContext({ prompt, messages, referencedAssets });
+    if (context.missingContext) return;
+    const references = activeSkill ? referencedAssets : context.references;
+    const composed = !activeSkill && assistantAutoMode && composerImages.length > 0 &&
+      availableAssistantImageModels.some(model => model.id === COMPOSED_REFERENCE_IMAGE_MODEL_ID);
+    const ratio = activeSkill && isAutoRatio(assistantImageRatio)
+      ? getSkillPreferredRatio(activeSkill, DEFAULT_AUTO_RATIO) : assistantImageRatio;
+    return quoteAssistantImages({
+      prompt, selectorCount, historyMessages: context.historyMessages,
+      selectorRatio: assistantImageRatio, resolvedSelectorRatio: resolveImageRatio(ratio),
+      // 视觉请求不注入账号记忆；记忆只参与尺寸裁决，不因打开开关就增加附加费。
+      memorySources,
+      model: composed ? COMPOSED_REFERENCE_IMAGE_MODEL_ID : assistantAutoMode ? "auto" : assistantImageModel.id,
+      referenceImageCount: references.filter(asset => asset.src.trim()).length,
+      skill: activeSkill ? { capability: activeSkill.capability, context: activeSkillContext } : undefined,
+      isSameStyle: isSameStyleGeneration({
+        modelTab: assistantModelTab, autoMode: assistantAutoMode, imageModelId: assistantImageModel.id,
+        referenceIds: references.map(asset => asset.id), sameStyleReferenceIds: sameStyleReferenceIdsRef.current,
+        hasActiveSkill: Boolean(activeSkill),
+      }),
+    });
+  };
+
   const handleReferenceSelectionToggle = useCallback((referenceId: string) => {
     setSelectedReferenceIds(prev =>
       prev.includes(referenceId)
@@ -26253,8 +26264,7 @@ function CanvasAssistantPanel({
      *
      * ⚠️ 复用 @/lib/ai 的 3D 任务收口（与「图片右键 → 生成 3D 模型」同一条
      *    /api/threed/generate + 轮询链路），不另写一套 fetch。
-     * ⚠️ 3D 模型单价 300~500 积分/次且各不相同，模型由用户在下拉里显式
-     *    选定并带积分角标，这里不改动任何默认模型或计费口径。
+     * 3D 模型由用户在下拉里显式选定，角标由共享模型策略提供。
      */
     if (assistantModelPanelCategory === "3d" && !explicitReferenceDecision) {
       const threeDPrompt = submittedComposerPrompt.trim();
@@ -26664,9 +26674,8 @@ function CanvasAssistantPanel({
         throw new Error("这条延伸要求缺少可对应的原图，请引用包含编号方案的图片后再生成。本次未提交图片任务。");
       }
       /**
-       * 「一键同款」计费护栏（2026-11-14 用户要求：同款单张 ≤ 90 积分）。
-       * 命中时：不走大模型路由（省 20）、不下发目标像素（锁 1k）、不走 image_edit（避开 180），
-       * 单张恒为同款模型单价 70（带长期记忆 75）。详见 same-style-generation.ts 头注释。
+       * 同款不走大模型路由、不下发目标像素、不走 image_edit。
+       * 模板图参与整笔报价，不能把无参考图基准价当作单张上限。
        */
       const isSameStyle = isSameStyleGeneration({
         modelTab: assistantModelTab,
@@ -26835,7 +26844,7 @@ function CanvasAssistantPanel({
           ? buildAssistantCombinedCategoryPrompt(categoryPrompts)
           : unnumberedImagePrompt;
         const generationId = `right-assistant-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        // 同款模式下多图也不走 image_edit（按能力固定价 180），改按文生图 + 参考图（模型单价 70）。
+        // 同款模式下多图也不走 image_edit，按文生图和实际参考图报价。
         const shouldEditTargetReference = shouldEditAssistantReferences({ prompt: rawSubmittedComposerPrompt, referenceCount: assistantImages.length, count: outputPlan.count, isSameStyle });
         // 多图底图必须由有效读图规划明确指定，缺失或越界时停止，不猜最后一张。
         const targetReferenceIndex = shouldEditTargetReference
@@ -26988,13 +26997,13 @@ function CanvasAssistantPanel({
           ratio: shouldEditTargetReference
             ? referenceEditAspectLock.ratio
             : sameStyleAspectLock?.ratio ?? promptSizeDecision.ratio,
-          // 同款画幅锁：服务端只裁不放大，档位保持 1k（≤90 积分护栏不破）。
+          // 同款画幅锁：服务端只裁不放大，不因此升档；模板图仍计入输入成本。
           aspectLockWidth: sameStyleAspectLock?.aspectLockWidth,
           aspectLockHeight: sameStyleAspectLock?.aspectLockHeight,
           // 提示词提到尺寸时才带像素；没提到就是 undefined，
           // 服务端行为与改造前逐位一致（不做任何多余重编码）。
           // ⚠️ 同款模式不下发目标像素：服务端只在收到 targetWidth/Height 时才向上游要
-          // 2K/4K（image-generation.ts hasPromptSizeTarget），出图档位 1k → 70 积分不翻倍。
+          // 2K/4K（image-generation.ts hasPromptSizeTarget）。
           targetWidth: shouldEditTargetReference || isSameStyle
             ? undefined
             : promptSizeDecision.width,
@@ -28928,8 +28937,8 @@ function CanvasAssistantPanel({
                     isDark={isDark}
                     compact={compactAssistantControls}
                     recommendedCount={getImageModelDefaultOutputCount(assistantImageModelId)}
-                    modelLabel={assistantModel.label}
-                    creditsPerImage={assistantModelCreditsPerImage}
+                    modelLabel={assistantImageModel.label}
+                    quoteCount={quoteAssistantCount}
                   />
                   {canTryAssistantTransparentBackground && (
                     <div
@@ -32941,7 +32950,7 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
             maskSrc,
             prompt: finalPrompt,
             /**
-             * 固定走 SMART_TEXT_EDIT_AI_MODEL_ID（当前 = vod-jimeng，即梦 4.0），
+             * 固定走 SMART_TEXT_EDIT_AI_MODEL_ID，
              * 而不是 "auto"。
              *
              * auto 表达的是**全局出图优先级**，会随其他需求调整；而智能文案编辑
@@ -32950,11 +32959,8 @@ function InnerCanvas({ projectId = "p1" }: { projectId?: string }) {
              */
             model: SMART_TEXT_EDIT_AI_MODEL_ID,
             /**
-             * 2026-09-13 起**优先走即梦**：显式传 "ai"，服务端据此跳过本地
-             * 确定性绘制（阶段 B），把「擦字后的叠字」交给 vod-jimeng 完成。
-             *
-             * 必须显式传：不传时服务端默认 "local"，阶段 B 会直接 return，
-             * 即梦根本不会被调用（这是最容易踩空的一处）。
+             * 显式传 "ai" 才进入所选模型的叠字路径。背景修复是独立的可选工序，
+             * 不应将擦字型号当成最终叠字型号。
              */
             textApplyMode: "ai",
             preserveSource: true,

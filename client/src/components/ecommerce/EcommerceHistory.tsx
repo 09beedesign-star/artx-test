@@ -201,13 +201,13 @@ export function EcommerceHistory({
                           : `产品图 · ${entry.backgroundName || "默认电商背景"}`}
                       </div>
                       <div className="mt-0.5 flex items-center gap-2 text-[11px]" style={{ color: palette.sub }}>
-                        <span>{entry.model}</span>
+                        <span>{entry.mode === "product" ? "智能背景" : entry.model}</span>
                         <span>·</span>
                         <span>{entry.count} 张</span>
                         {entry.credits > 0 && (
                           <>
                             <span>·</span>
-                            <span>{entry.credits} 积分</span>
+                            <span>预估 {entry.credits} 积分</span>
                           </>
                         )}
                         <span>·</span>

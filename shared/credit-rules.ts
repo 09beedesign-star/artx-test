@@ -76,15 +76,15 @@ const UNIT_CAPABILITY_ORDER: Array<{
     hint: "默认档 · 1K 分辨率",
     model: REFERENCE_IMAGE_MODEL_ID,
   },
-  { capability: "image_edit", label: "局部重绘 / 编辑改图", hint: "只改一处，不再整张重出" },
+  { capability: "image_edit", label: "局部重绘 / 编辑改图", hint: "基础价，实际按模型和输入图等计费" },
   { capability: "background_removal", label: "智能抠图 / 去背景", hint: "电商主图刚需" },
   { capability: "image_expansion", label: "扩图 / 智能补边", hint: "改横版竖版不重画" },
   { capability: "watermark_removal", label: "去水印", hint: "素材二次处理" },
   { capability: "image_erase", label: "杂物擦除", hint: "抹掉画面里的多余元素" },
   { capability: "image_enhance", label: "画质增强 / 高清重绘", hint: "把草图抬到可交付画质" },
   { capability: "image_ocr", label: "图片文字识别", hint: "图上文案一键提取" },
-  { capability: "text_generation", label: "提示词优化 / AI 文案", hint: "最便宜的起点" },
-  { capability: "smart_background", label: "商品图 / 海报一键合成", hint: "一次成片的最高阶玩法" },
+  { capability: "text_generation", label: "提示词优化 / AI 文案", hint: "按次计费，使用记忆另计" },
+  { capability: "smart_background", label: "商品图 / 海报一键合成", hint: "基础价，多张按整次请求估算" },
 ];
 
 export function buildUnitCreditRows(): UnitCreditRow[] {
@@ -154,12 +154,7 @@ export type ResolutionRung = {
   id: AiImageResolutionTier;
   label: string;
   credits: number;
-  /**
-   * 相对 1K 的**积分**倍率（保留两位）。
-   *
-   * ⚠️ 刻意低于成本倍率：2K 上游成本 ×2.33 只收 ×2.14，
-   * 这部分是平台替用户承担的，文案里要如实说清楚。
-   */
+  /** 默认参考模型单张实际报价相对 1K 的倍率。 */
   creditsMultiplier: number;
   /** 相对 1K 的**成本**倍率。 */
   costMultiplier: number;
@@ -176,6 +171,7 @@ export type ResolutionRung = {
 };
 
 export function buildResolutionLadder(): ResolutionRung[] {
+  const base = quoteAiUsage({ capability: "text_to_image", model: REFERENCE_IMAGE_MODEL_ID });
   return AI_IMAGE_RESOLUTION_POLICIES.map(policy => {
     const quote = quoteAiUsage({
       capability: "text_to_image",
@@ -186,10 +182,10 @@ export function buildResolutionLadder(): ResolutionRung[] {
       id: policy.tier,
       label: policy.label,
       credits: quote.chargedCredits,
-      creditsMultiplier: policy.creditsMultiplier,
-      costMultiplier: policy.costMultiplier,
+      creditsMultiplier: Number((quote.chargedCredits / base.chargedCredits).toFixed(2)),
+      costMultiplier: Number((quote.estimatedCost / base.estimatedCost).toFixed(2)),
       nativeUpstream: policy.nativeUpstream,
-      isSubsidized: policy.creditsMultiplier < policy.costMultiplier,
+      isSubsidized: quote.chargedCredits / base.chargedCredits < quote.estimatedCost / base.estimatedCost,
     };
   });
 }

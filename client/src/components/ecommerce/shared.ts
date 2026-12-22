@@ -15,7 +15,7 @@
  *
  * ⚠️ 这个文件不能 import 任何组件，只许有纯数据和纯函数。
  */
-import type { AiImageResolutionTier } from "@shared/ai-credit-policy";
+import { quoteAiUsage, type AiImageResolutionTier } from "@shared/ai-credit-policy";
 import type { PicWishBackgroundTemplate } from "@/lib/ai";
 
 /** 全站统一的柠檬绿强调色（与画布智能电商面板同源） */
@@ -140,7 +140,27 @@ export function ecommercePresetMenuTokens(isDark: boolean, border: string): Ecom
   };
 }
 
-/** 按比例与分辨率档换算目标像素（short side 对齐 AI_IMAGE_RESOLUTION_POLICIES） */
+export function quoteEcommerceImages(input: {
+  capability: "smart_background" | "image_edit";
+  count: number;
+  model: string;
+  uploads: string[];
+  userMemoryContext?: string;
+}) {
+  const product = input.capability === "smart_background";
+  // 产品图一次抠图、按份生成背景；带货图文每次单独提交底图和全部补充角度。
+  const request = quoteAiUsage({
+    capability: input.capability,
+    model: product ? "picwish-r-background" : input.model,
+    outputCount: product ? input.count : 1,
+    referenceImageCount: product ? undefined : input.uploads.filter(src => src.trim()).length,
+    userMemoryContext: input.userMemoryContext,
+  });
+  const chargedCredits = request.chargedCredits * (product ? 1 : input.count);
+  return { chargedCredits, unitCredits: Math.round(chargedCredits / input.count * 10) / 10 };
+}
+
+/** 按比例与分辨率档换算目标像素。 */
 export function pixelSize(ratio: string, tier: AiImageResolutionTier) {
   const short = tier === "1k" ? 1088 : tier === "2k" ? 2048 : 4096;
   const [rw, rh] = ratio.split(":").map(Number);
